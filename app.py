@@ -107,6 +107,7 @@ class Window(QMainWindow):
         self.worker = None
         self.root = None
         self.repos = {}
+        self.worktrees = []
         self.rows = {}
         self.events = {}
         self.panel = QWidget()
@@ -114,7 +115,7 @@ class Window(QMainWindow):
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.1.0"), None,
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.2.0"), None,
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
         self.folder.setPlaceholderText("选择包含各个项目的 code 目录")
@@ -171,6 +172,7 @@ class Window(QMainWindow):
     def invalidate(self):
         self.root = None
         self.rows.clear()
+        self.worktrees.clear()
         self.repos.clear()
         self.table.setRowCount(0)
         self.summary.setText("请重新扫描工作目录")
@@ -293,7 +295,7 @@ class Window(QMainWindow):
         self.root = Path(raw).resolve()
         self.settings.setValue("root", str(self.root))
         def task(emit):
-            paths, errors = scan(self.root)
+            paths, errors = scan(self.root, worktrees=self.worktrees)
             for err in errors:
                 emit(None, err)
             batch(paths, inspect, emit)
@@ -304,7 +306,7 @@ class Window(QMainWindow):
         if not paths:
             self.warn("请扫描目录并勾选可操作的仓库")
             return
-        children = list(self.rows)
+        children = [*self.rows, *self.worktrees]
         key = self.identity()
         repos = self.repos.copy()
         def action(path):

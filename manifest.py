@@ -3,7 +3,7 @@ import json
 import re
 from pathlib import Path, PureWindowsPath
 
-from relay import Stop, linked, run
+from relay import Stop, inside_worktree, linked, run
 
 
 def validate(entries):
@@ -56,6 +56,8 @@ def restore(root, entries, key, notify):
                     raise Stop("目录包含链接")
             if path.resolve() != path or not path.is_relative_to(root):
                 raise Stop("清单目录越界")
+            if inside_worktree(path):
+                raise Stop("目标位于关联工作树内，已跳过")
             if path.exists() and any(path.iterdir()):
                 if (path / ".git").is_dir() and not linked(path / ".git") and run(
                         path, "config", "--get", "remote.origin.url", optional=True) == item["url"]:

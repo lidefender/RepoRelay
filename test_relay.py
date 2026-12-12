@@ -256,3 +256,82 @@ class Local(unittest.TestCase):
         publish(plan, [], "", "ignore")
         self.assertEqual(run(self.a, "show", "HEAD:a.txt"), "v1")
         self.assertEqual((self.a / "a.txt").read_text(), "changed")
+
+    def test_dirty_worktree_does_not_affect_parent(self):
+        self.pair()
+        work = self.b / "scratch" / "wt [测试]"
+        run(self.b, "worktree", "add", "-b", "experiment", str(work))
+        (work / "a.txt").write_text("staged")
+        run(work, "add", "a.txt")
+        (work / "a.txt").write_text("draft")
+        (work / "untracked").write_text("local")
+        nested = work / "nested"
+        self.init(nested, "hidden.git")
+        self.assertEqual(scan(self.b), ([self.b], []))
+        self.assertEqual(scan(work)[0], [])
+        self.assertEqual(scan(nested)[0], [])
+        with self.assertRaises(Stop):
+            inspect(nested)
+        head = run(work, "rev-parse", "HEAD")
+        index = run(work, "write-tree")
+        (self.a / "a.txt").write_text("from Win")
+        self.send(self.a)
+        self.assertIn("快进", pull(inspect(self.b), scan(self.b)[0]))
+        normal = work.parent / "wt [测试]2"
+        normal.mkdir()
+        (normal / "code").write_text("share")
+        with self.assertRaisesRegex(Stop, "未提交"):
+            pull(inspect(self.b), [])
+        plan = preview(inspect(self.b), [])
+        self.assertEqual(plan.changes, (("scratch/wt [测试]2/code", "新增"),))
+        self.assertFalse(plan.skipped)
+        (work / "untracked").write_text("another edit")
+        publish(plan, [], "", "正常提交")
+        self.assertEqual(run(self.b, "ls-tree", "-r", "--name-only", "-z", "HEAD"),
+                         "a.txt\0scratch/wt [测试]2/code\0")
+        self.assertEqual(run(work, "rev-parse", "HEAD"), head)
+        self.assertEqual(run(work, "write-tree"), index)
+        self.assertEqual((work / "a.txt").read_text(), "draft")
+        self.assertEqual((work / "untracked").read_text(), "another edit")
+        self.assertFalse((self.b / ".gitignore").exists())
+
+    def test_late_foreign_worktree_and_restore(self):
+        self.pair()
+        cached = scan(self.b)[0]
+        work = self.b / "tmp" / "wt"
+        run(self.a, "worktree", "add", "--detach", str(work))
+        (work / "note").write_text("local")
+        self.assertEqual(pull(inspect(self.b), cached), "已是最新")
+        self.assertFalse(preview(inspect(self.b), cached).skipped)
+        out = {}
+        entry = dict(path="tmp/wt/deeper/new", url="git@example.invalid:team/repo.git", branch="main")
+        manifest.restore(self.b, [entry], "", out.__setitem__)
+        self.assertIn("工作树", str(out[work / "deeper/new"]))
+        self.assertFalse((work / "deeper").exists())
+        (self.b / ".git/info/exclude").write_text("tmp/\n")
+        remote = self.a / "tmp" / "wt"
+        remote.mkdir(parents=True)
+        (remote / "incoming").write_text("new")
+        self.send(self.a)
+        with self.assertRaisesRegex(Stop, "工作树|重叠"):
+            pull(inspect(self.b), cached)
+        self.assertFalse((work / "incoming").exists())
+        self.assertEqual((work / "note").read_text(), "local")
+
+    def test_worktree_overlaps_staged_deletion(self):
+        self.pair()
+        path = self.b / "overlap"
+        path.mkdir()
+        (path / "file").write_text("parent")
+        run(self.b, "add", "overlap")
+        run(self.b, "commit", "-m", "parent")
+        run(self.b, "rm", "-r", "overlap")
+        run(self.a, "worktree", "add", "--detach", str(path))
+        hidden = []
+        repos, errors = scan(self.b, worktrees=hidden)
+        self.assertEqual((repos, hidden, errors), ([self.b], [path], []))
+        staged = run(self.b, "write-tree")
+        with self.assertRaisesRegex(Stop, "工作树|重叠"):
+            preview(inspect(self.b), repos + hidden)
+        self.assertEqual(run(self.b, "write-tree"), staged)
+        self.assertTrue((path / "a.txt").exists())

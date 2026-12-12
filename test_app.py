@@ -70,8 +70,17 @@ class Desktop(unittest.TestCase):
         self.wait()
         self.assertIn("已推送并核对", self.w.details.toPlainText())
         self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+        work = self.p / "试验" / "临时工作树"
+        run(self.p, "worktree", "add", "--detach", str(work))
+        (work / "source").write_text("draft")
+        self.w.rescan()
+        self.wait()
+        self.assertEqual(self.w.worktrees, [work])
+        self.assertNotIn(work, self.w.rows)
+        self.assertEqual(self.w.selected(), [self.p])
         self.w.download()
         self.wait()
         self.assertIn("已是最新", self.w.details.toPlainText())
+        self.assertEqual((work / "source").read_text(), "draft")
         if os.environ.get("RELAY_SCREENSHOT"):
             self.w.grab().save(os.environ["RELAY_SCREENSHOT"])

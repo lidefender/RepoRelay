@@ -27,12 +27,40 @@ def linked(path):
         getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def scan(root):
+def is_worktree(path):
+    # 子模块也使用 .git 文件，但不共享主仓库的 common dir。
+    marker = path / ".git"
+    if not marker.is_file() or linked(marker):
+        return False
+    dirs = run(path, "rev-parse", "--path-format=absolute", "--git-dir",
+               "--git-common-dir").splitlines()
+    return len(dirs) == 2 and Path(dirs[0]) != Path(dirs[1])
+
+
+def inside_worktree(path):
+    return any(is_worktree(p) for p in (path, *path.parents))
+
+
+def scan(root, *, worktrees=None):
     repos, errors = [], []
+    root = Path(root).resolve()
+    if inside_worktree(root.parent):
+        return repos, errors
+
     def problem(e):
         errors.append(str(e))
     for base, dirs, files in os.walk(root, onerror=problem):
         path = Path(base)
+        if ".git" in files:
+            try:
+                if is_worktree(path):
+                    if worktrees is not None:
+                        worktrees.append(path)
+                    dirs.clear()
+                    continue
+            except (Stop, OSError) as exc:
+                problem(exc)
+                dirs.clear()
         if ".git" in dirs or ".git" in files:
             repos.append(path)
         dirs[:] = sorted(d for d in dirs if d.lower() not in OUTPUT | {".git"}
@@ -95,6 +123,8 @@ def inspect(path):
     meta = path / ".git"
     if linked(path) or path.resolve() != path or linked(meta) or not meta.is_dir():
         raise Stop("子模块、关联工作树、链接或仓库已移动")
+    if inside_worktree(path.parent):
+        raise Stop("仓库位于关联工作树内，已忽略")
     if run(path, "rev-parse", "--show-prefix"):
         raise Stop("仓库根目录变更")
     for name in ("MERGE_HEAD", "rebase-apply", "rebase-merge", "CHERRY_PICK_HEAD",
@@ -148,14 +178,36 @@ def check_children(path, children, tree=None):
             raise Stop(f"父仓库与子仓库重叠 · {name}")
 
 
+def guard_worktrees(root, names):
+    # 扫描后也可能新建工作树，尤其是被父仓库 .gitignore 忽略的其他仓库工作树。
+    checked = set()
+    for name in names:
+        if not name:
+            continue
+        p = root / name
+        if not p.is_dir():
+            p = p.parent
+        while p != root and p not in checked and p != p.parent:
+            if is_worktree(p):
+                raise Stop(f"父仓库变更与关联工作树重叠 · {name}")
+            checked.add(p)
+            p = p.parent
+
+
 def pull(repo, children, key=""):
     path = repo.path
     if inspect(path) != repo or not repo.head:
         raise Stop("本地状态变化或尚无提交，请重新扫描")
     check_children(path, children)
+
     def clean():
-        if run(path, "status", "--porcelain", "-z", "--untracked-files=normal",
-               "--ignore-submodules=none"):
+        # normal 会把工作树和相邻的普通文件折叠成同一条未跟踪目录记录。
+        raw = run(path, "status", "--porcelain", "-z", "--untracked-files=all",
+                  "--no-renames", "--ignore-submodules=none")
+        for entry in raw.split("\0"):
+            if not entry or (entry.startswith("?? ") and entry.endswith("/")
+                             and is_worktree(path / entry[3:])):
+                continue
             raise Stop("有未提交改动或未跟踪文件，已保留现场")
     clean()
     target = fetch(repo, key)
@@ -169,6 +221,8 @@ def pull(repo, children, key=""):
     if inspect(path) != repo:
         raise Stop("拉取期间仓库变化")
     clean()
+    incoming = run(path, "diff", "--name-only", "--no-renames", "-z", repo.head, target)
+    guard_worktrees(path, incoming.split("\0"))
     run(path, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
     if run(path, "rev-parse", "HEAD") != target:
         raise Stop("更新后 HEAD 不匹配，请手动检查")
@@ -225,10 +279,11 @@ def snapshot(repo, children, key, index, upstream, ahead):
     raw = run(path, "status", "--porcelain=v1", "-z", "-uno", "--no-renames",
               "--ignore-submodules=none")
     items = {line[3:]: line[:2] for line in raw.split("\0") if line}
+    guard_worktrees(path, items)
     other = run(path, "ls-files", "-z", "--others", "--exclude-standard",
                 *["--exclude=" + d + "/" for d in sorted(OUTPUT)], "--exclude=._*")
     for n in other.split("\0"):
-        if n:
+        if n and not (n.endswith("/") and is_worktree(path / n)):
             items.setdefault(n, "??")
     ignored = set(run(path, "check-ignore", "--no-index", "--stdin", "-z",
                       data=paths_input(items), optional=True).split("\0")) if items else set()
