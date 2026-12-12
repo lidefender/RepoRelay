@@ -27,6 +27,7 @@ class Identity:
     login: str
     filename: str
     protected: frozenset
+    github: bool = False
 
     @property
     def label(self):
@@ -100,6 +101,18 @@ def batch(paths, action, notify, *, reverse=False):
                 notify(jobs[job], value)
 
 
+def github_ssh(private):
+    # 仅用于 github.com。向导和命名账号的 Git 传输使用同一份官方主机公钥。
+    hosts = Path(__file__).resolve().with_name("github_known_hosts")
+    if not hosts.is_file() or linked(hosts):
+        raise Stop("缺少 GitHub 主机公钥文件，请完整解压 RepoRelay")
+    filename = hosts.as_posix().replace("%", "%%").replace('"', '\\"')
+    return ["ssh", "-F", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+            "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
+            "-o", f'UserKnownHostsFile="{filename}"', "-o", "GlobalKnownHostsFile=none",
+            "-o", "UpdateHostKeys=no", "-o", "IdentitiesOnly=yes", "-i", private.as_posix()]
+
+
 def run(path, *args, key="", index=None, data=b"", optional=False, timeout=180):
     env = {k: v for k, v in os.environ.items() if k not in {
         "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
@@ -108,9 +121,11 @@ def run(path, *args, key="", index=None, data=b"", optional=False, timeout=180):
                GIT_LITERAL_PATHSPECS="1" if args[0] == "add" else "0", GIT_OPTIONAL_LOCKS="0", SSH_ASKPASS_REQUIRE="never")
     ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
     config = []
+    use_github = False
     if isinstance(key, Identity):
         key.check()
         if key.login:
+            use_github = key.github
             ssh += " -F none"
             config = ["-c", "url.git@github.com:.insteadOf=https://github.com/"]
         key = key.filename
@@ -118,7 +133,10 @@ def run(path, *args, key="", index=None, data=b"", optional=False, timeout=180):
         f = Path(key).resolve()
         if not f.is_file() or f.suffix.lower() == ".pub":
             raise Stop("请选择存在的 SSH 私钥，不能使用 .pub 公钥")
-        ssh += " -o IdentitiesOnly=yes -i " + shlex.quote(f.as_posix())
+        if use_github:
+            ssh = shlex.join(github_ssh(f))
+        else:
+            ssh += " -o IdentitiesOnly=yes -i " + shlex.quote(f.as_posix())
     env["GIT_SSH_COMMAND"] = ssh
     if index:
         env["GIT_INDEX_FILE"] = str(index)

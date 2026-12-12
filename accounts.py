@@ -55,6 +55,16 @@ class Accounts:
     def selected(self, path, url):
         return self.pins.get(binding(path, url), "")
 
+    def add_verified(self, login, filename):
+        path = str(filename.resolve())
+        if login in self.keys and self.keys[login] != path:
+            raise Stop("该账号已有其他密钥，未更改绑定。请在管理账号中手动更换")
+        if any(k != login and p == path for k, p in self.keys.items()):
+            raise Stop("该私钥已绑定其他账号，请先核对")
+        self.keys[login] = path
+        self.removed.discard(login)
+        self.save()
+
     def bind(self, path, url, selection):
         k = binding(path, url)
         if selection:
@@ -68,7 +78,7 @@ class Accounts:
         login = selection or owner(url)
         protected = frozenset(Path(p).resolve() for p in [*self.keys.values(), self.legacy] if p)
         if login in self.keys:
-            return Identity(login, self.keys[login], protected)
+            return Identity(login, self.keys[login], protected, github=bool(owner(url)))
         if login != DEFAULT and (selection or login in self.removed or (login and self.keys)):
             return Identity(login, "", protected)
         return Identity("", self.legacy, protected)

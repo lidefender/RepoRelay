@@ -12,18 +12,26 @@
 
 创建 GitHub 私有仓库和在线匹配子仓库还需要 GitHub CLI（`gh`）。在终端运行 `gh auth login --hostname github.com`，用自己的账号登录。SSH 密钥用于 Git 传输，创建仓库使用 gh 的登录权限。仅关联已有远端、导出本地清单或按清单恢复时不需要 gh。
 
+## 首次配置 GitHub 密钥
+
+1. 在主窗口点 **密钥配置向导**，输入 GitHub 登录名，点 **一键创建并打开 GitHub**。向导调用 OpenSSH 的 `ssh-keygen`，在本机 `~/.ssh/reporelay-登录名/id_ed25519` 创建无口令的 Ed25519 私钥。请保护本机账户权限。需要口令时请自行生成加密密钥，在「管理账号」中导入并先加入 ssh-agent。
+2. 软件自动复制公钥并打开 [GitHub 添加 SSH 公钥页](https://github.com/settings/ssh/new)。确认浏览器登录的是对应账号，填写能区分设备的标题，选择 **Authentication Key**，将公钥粘贴到 Key 并点 **Add SSH key**。若页面没有打开，向导内可以重新复制和跳转。详见 [GitHub 添加公钥说明](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/adding-a-new-ssh-key-to-your-github-account)。
+3. 回到软件点 **检测配置**。通过 [GitHub SSH 认证测试](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/testing-your-ssh-connection) 且账号名一致后，软件才保存该账号的私钥路径。此检测只确认 SSH 登录身份，不验证某个仓库的写权限或 gh 登录。已有账号可直接从下拉框选中复测。
+4. 两个账号、两台电脑都分别操作。中途关闭会保留文件，下次输入同一账号可以继续，不会覆盖密钥。公私钥不完整时请先检查目录，不要删除还在使用的私钥。
+5. 向导和命名账号的标准 GitHub 连接使用随软件附带的 [主机公钥](github_known_hosts)，不会改写本机 known_hosts。主机校验失败时请对照 [GitHub 官方指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) 核实网络与主机密钥更新。若连接超时，请检查访问 github.com 的 SSH 端口 22 是否可用。
+
 ## 两个 GitHub 账号一起用
 
-1. 在每台电脑上点 **管理账号**，每个账号填一行 GitHub 登录名并选择对应的 SSH 私钥。用「添加账号」增加第二行，点「保存凭证」。换密钥可以修改原行。本机只记录登录名、私钥路径及仓库选择，不保存私钥内容和口令。
+1. 使用向导后无需重复添加。手动配置时点 **管理账号**，每个账号填一行 GitHub 登录名并选择对应的 SSH 私钥。用「添加账号」增加第二行，点「保存凭证」。换密钥可以修改原行。本机只记录登录名、私钥路径及仓库选择，不保存私钥内容和口令。
 2. 扫描后看 **GitHub 凭证** 列。远端为 `git@github.com:alice/demo.git` 或 `https://github.com/alice/demo.git` 时自动匹配 alice。组织仓库或协作仓库可从该行下拉框指定任意已配置账号。选择会按本地仓库路径和远端地址保存在本机。换回「自动」取消指定。
 3. 两个账号的仓库可以同时勾选推拉。缺少匹配账号、已移除绑定或私钥失效时，对应仓库暂停，可重新指定。「默认凭证」沿用旧版默认私钥、系统 SSH 或 Git HTTPS 凭据。选定命名账号时，标准 GitHub HTTPS 仅本次传输改走 SSH，Git 配置里的远端地址不变。
-4. 命名账号用 OpenSSH 的 `-F none` 和 `IdentitiesOnly=yes` 隔离密钥，不读取个人 SSH 配置里的别名、代理和端口，请使用标准 github.com 地址。请自行确认私钥属于所填账号。此处只选择访问凭证，Git 提交者姓名和邮箱仍取自原 Git 配置。
+4. 命名账号用 OpenSSH 的 `-F none` 和 `IdentitiesOnly=yes` 隔离密钥，不读取个人 SSH 配置里的别名、代理和端口，请使用标准 github.com 地址。可在「密钥配置向导」中选择账号复测。此处只选择访问凭证，Git 提交者姓名和邮箱仍取自原 Git 配置。
 5. **项目建仓** 和 **从清单恢复** 均可另选凭证。换机时需在新电脑重新选择本机密钥，导出的 JSON 不附带账号绑定。创建私有仓库或查询多个账号的项目时，请先用 `gh auth login --hostname github.com` 分别登录各账号，使用支持 `gh auth token --user` 的版本。RepoRelay 仅向本次 gh 子进程传递对应身份，不执行全局账号切换。
 
 ## 配置与使用
 
 1. 两端分别准备 SSH 密钥，已有密钥可以直接选。新建时在 PowerShell 或终端执行 `ssh-keygen -t ed25519`，按提示选择未占用的保存路径并设置口令。把 **.pub 公钥** 添加到对应 Git 托管账号。私钥只留在本机，勿放入代码目录或仓库清单。两台电脑可以用不同密钥。
-2. 在终端先核对托管平台的主机指纹并完成一次 SSH 连接。带口令的私钥先通过 `ssh-add "私钥路径"` 加到当前 SSH 代理。软件不弹出密码提示，只记住本机目录及私钥路径。Windows 需确保 Git 调用的 ssh 与 ssh-add 使用同一代理。
+2. 使用默认凭证或其他托管平台时，先在终端核对主机指纹并完成一次 SSH 连接。带口令的私钥先通过 `ssh-add "私钥路径"` 加到当前 SSH 代理。软件不弹出密码提示，只记住本机目录及私钥路径。Windows 需确保 Git 调用的 ssh 与 ssh-add 使用同一代理。
 3. 选择代码目录和私钥。每个仓库使用当前分支配置的上游，无上游时使用 origin 同名分支。未设置命名账号时，HTTPS 沿用 Git 已配置的凭据。推拉地址不同、没有远端、游离 HEAD 等在列表中显示原因。
 4. 离开一台电脑前点击 **预览并推送**。先 fetch 检查远端，核对每仓增删改、排除项与待推送的已有提交数量，填写统一提交说明后确认。取消不会提交或推送。远端拒绝时保留本地提交，解决原因后重新预览。操作期间请勿在其他工具中切换分支、暂存或提交。
 5. 到另一台电脑后点击 **一键拉取**。只快进，自动忽略关联工作树。普通仓库自身有本地改动、未跟踪文件或分叉时请先手动处理该仓库。新增仓库或换分支后点 **重新扫描**。关注底部逐仓结果，某仓失败不会回滚其他仓库。
@@ -47,4 +55,4 @@
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md) 和 [多账号规格](.scratch/reporelay-sync/accounts.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md) 和 [密钥向导规格](.scratch/reporelay-sync/key-wizard.md)。

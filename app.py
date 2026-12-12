@@ -18,6 +18,7 @@ import manifest
 import project_ui
 import projects
 from accounts import Accounts
+from key_wizard import KeyWizard
 from relay import Stop, batch, inspect, preview, publish, pull, scan
 
 CSS = """
@@ -120,7 +121,7 @@ class Window(QMainWindow):
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.4.0"), None,
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.5.0"), None,
              button("项目建仓", self.make_project), button("匹配 code 子仓库", self.match_code),
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
@@ -135,7 +136,8 @@ class Window(QMainWindow):
              button("重新扫描", self.rescan))
         self.manage = button("管理账号", self.manage_keys)
         self.manage.setText(f"管理账号 ({len(self.accounts.keys)})")
-        line(layout, label("默认私钥"), self.key, button("选择私钥", self.choose_key), self.manage)
+        line(layout, label("默认私钥"), self.key, button("选择私钥", self.choose_key), self.manage,
+             button("密钥配置向导", self.key_wizard, True))
         self.summary = label("请选择工作目录")
         line(layout, self.summary, None, button("全选", lambda: self.select(True)),
              button("清空", lambda: self.select(False)), button("一键拉取", self.download),
@@ -205,6 +207,14 @@ class Window(QMainWindow):
         self.accounts.legacy = text.strip()
         self.accounts.save()
         self.refresh_keys()
+
+    def key_wizard(self):
+        dlg = KeyWizard(self, Worker)
+        dlg.exec()
+        dlg.deleteLater()
+        if dlg.saved:
+            self.manage.setText(f"管理账号 ({len(self.accounts.keys)})")
+            self.refresh_keys()
 
     def manage_keys(self):
         if project_ui.edit_accounts(self):
