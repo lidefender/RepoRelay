@@ -1,0 +1,77 @@
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton
+import app
+from relay import run
+
+
+class Desktop(unittest.TestCase):
+    def setUp(self):
+        self.gui = QApplication.instance() or QApplication([])
+        self.gui.setStyle("Fusion")
+        self.gui.setStyleSheet(app.CSS)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        settings = QSettings(str(self.base / "ui.ini"), QSettings.IniFormat)
+        self.root = self.base / "代码"
+        self.root.mkdir()
+        run(self.base, "init", "--bare", "-b", "main", "remote")
+        self.p = self.root / "项目一"
+        run(self.base, "clone", "remote", str(self.p))
+        run(self.p, "config", "user.name", "测试")
+        run(self.p, "config", "user.email", "gui@example.invalid")
+        (self.p / "source").write_text("source")
+        run(self.root, "init", "无远端项目")
+        self.w = app.Window(str(self.root), settings)
+        self.w.show()
+        self.wait()
+        self.addCleanup(self.w.close)
+
+    def wait(self):
+        deadline = time.monotonic() + 40
+        while self.w.worker is not None:
+            self.gui.processEvents()
+            time.sleep(.01)
+            self.assertLess(time.monotonic(), deadline)
+        self.gui.processEvents()
+
+    def test_desktop(self):
+        self.assertEqual(self.w.selected(), [self.p])
+        self.assertEqual(self.w.table.rowCount(), 2)
+        self.w.select(False)
+        self.assertEqual(self.w.selected(), [])
+        self.w.select(True)
+        with patch("app.confirm", return_value=None) as modal:
+            self.w.prepare()
+            self.wait()
+            self.assertIn("source", modal.call_args.args[3])
+            self.assertFalse(run(self.p, "ls-files"))
+        def accept_preview():
+            dlg = self.gui.activeModalWidget()
+            if not isinstance(dlg, QDialog):
+                QTimer.singleShot(30, accept_preview)
+                return
+            for b in dlg.findChildren(QPushButton):
+                if b.text() == "确认提交并推送":
+                    b.click()
+                    return
+            dlg.reject()
+        QTimer.singleShot(30, accept_preview)
+        self.w.prepare()
+        self.wait()
+        self.assertIn("已推送并核对", self.w.details.toPlainText())
+        self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+        self.w.download()
+        self.wait()
+        self.assertIn("已是最新", self.w.details.toPlainText())
+        if os.environ.get("RELAY_SCREENSHOT"):
+            self.w.grab().save(os.environ["RELAY_SCREENSHOT"])
