@@ -11,3 +11,7 @@
 - 根仓库 [lidefender/code](https://github.com/lidefender/code) 的默认分支为 main。以 code 为相对根目录，位置记录在 [lidefender-code.json](lidefender-code.json)。依据 2026-12-12 读取的根 README 和 .gitignore，只列两者都明确的独立项目。tools/SyntecGatewayProxy 和 github/orca 保留两级路径。vscode-extension 表示索引仓库，内部仓库路径需从 Windows 实际扫描获取。
 - 文件夹名与远端仓库名可以不同。空地址和空分支表示待确认。路径表是匹配模板，软件导出的已确认清单才用于跨设备恢复。
 - 首次快照表示在项目原目录建立独立 Git 历史或沿用已有历史，原父仓历史不重写。父级停止跟踪有独立确认和本地提交，只有在子仓远端核验通过后才可进行。
+
+## GitHub 多账号
+
+登录名用来选择本机私钥和 GitHub CLI 用户。仓库所有者只用于自动匹配，协作仓库可以显式选另一个登录名。显式选择优先，选中的账号失效时禁止静默降级。普通同步仅依赖 Git 和 SSH；查询仓库与创建私有远端需要 gh 对应账号已登录。Git 的提交者配置和认证凭证相互独立。

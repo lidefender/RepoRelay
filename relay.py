@@ -22,6 +22,25 @@ class Stop(Exception):
     """操作不满足继续条件。"""
 
 
+@dataclass(frozen=True)
+class Identity:
+    login: str
+    filename: str
+    protected: frozenset
+
+    @property
+    def label(self):
+        if self.login and not self.filename:
+            return "待指定 · " + self.login
+        return self.login or ("默认私钥" if self.filename else "系统默认")
+
+    def check(self):
+        if self.login and not self.filename:
+            raise Stop(f"{self.login} 未配置，请为仓库指定凭证")
+        if self.filename and (not Path(self.filename).is_file() or self.filename.lower().endswith(".pub")):
+            raise Stop(f"{self.label} 的私钥不可用，请检查凭证")
+
+
 def linked(path):
     return path.is_symlink() or (os.name == "nt" and path.exists() and
         getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
@@ -88,6 +107,13 @@ def run(path, *args, key="", index=None, data=b"", optional=False, timeout=180):
     env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never", LC_ALL="C",
                GIT_LITERAL_PATHSPECS="1" if args[0] == "add" else "0", GIT_OPTIONAL_LOCKS="0", SSH_ASKPASS_REQUIRE="never")
     ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
+    config = []
+    if isinstance(key, Identity):
+        key.check()
+        if key.login:
+            ssh += " -F none"
+            config = ["-c", "url.git@github.com:.insteadOf=https://github.com/"]
+        key = key.filename
     if key:
         f = Path(key).resolve()
         if not f.is_file() or f.suffix.lower() == ".pub":
@@ -97,7 +123,7 @@ def run(path, *args, key="", index=None, data=b"", optional=False, timeout=180):
     if index:
         env["GIT_INDEX_FILE"] = str(index)
     try:
-        result = subprocess.run(["git", "-c", "submodule.recurse=false", *args], cwd=path,
+        result = subprocess.run(["git", "-c", "submodule.recurse=false", *config, *args], cwd=path,
             env=env, input=data, capture_output=True, timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
@@ -240,7 +266,8 @@ def reason(path, name, deleted, key):
     if (lower.startswith((".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
             or lower in {".npmrc", ".netrc", ".git-credentials", "credentials", "credentials.json"}
             or file.suffix.lower() in {".key", ".pem", ".p12", ".pfx", ".ppk"}
-            or (key and file.resolve() == Path(key).resolve())):
+            or (file.resolve() in key.protected if isinstance(key, Identity)
+                else key and file.resolve() == Path(key).resolve())):
         return "可能含密码或密钥"
     if file.suffix.lower() in BINARY or OUTPUT.intersection(name.lower().split("/")[:-1]):
         return "构建产物或压缩包"

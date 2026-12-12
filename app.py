@@ -17,6 +17,7 @@ import github_projects
 import manifest
 import project_ui
 import projects
+from accounts import Accounts
 from relay import Stop, batch, inspect, preview, publish, pull, scan
 
 CSS = """
@@ -104,9 +105,10 @@ class Window(QMainWindow):
     def __init__(self, initial="", settings=None):
         super().__init__()
         self.setWindowTitle("RepoRelay  ·  多仓库同步")
-        self.resize(1040, 710)
+        self.resize(1150, 710)
         self.setMinimumSize(810, 540)
         self.settings = settings or QSettings("RepoRelay", "RepoRelay")
+        self.accounts = Accounts(self.settings)
         self.worker = None
         self.root = None
         self.repos = {}
@@ -118,7 +120,7 @@ class Window(QMainWindow):
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.3.0"), None,
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.4.0"), None,
              button("项目建仓", self.make_project), button("匹配 code 子仓库", self.match_code),
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
@@ -126,11 +128,14 @@ class Window(QMainWindow):
         self.folder.textChanged.connect(self.invalidate)
         self.folder.returnPressed.connect(self.rescan)
         self.key = QLineEdit(self.settings.value("key", ""))
-        self.key.setPlaceholderText("留空使用默认 SSH 身份，HTTPS 使用 Git 已保存的凭据")
+        self.key.setPlaceholderText("仅用于默认凭证。多账号请点右侧「管理账号」，每个仓库可单独选择")
         self.key.setClearButtonEnabled(True)
+        self.key.textChanged.connect(self.default_key)
         line(layout, label("工作目录"), self.folder, button("选择目录", self.choose_root),
              button("重新扫描", self.rescan))
-        line(layout, label("SSH 私钥"), self.key, button("选择私钥", self.choose_key))
+        self.manage = button("管理账号", self.manage_keys)
+        self.manage.setText(f"管理账号 ({len(self.accounts.keys)})")
+        line(layout, label("默认私钥"), self.key, button("选择私钥", self.choose_key), self.manage)
         self.summary = label("请选择工作目录")
         line(layout, self.summary, None, button("全选", lambda: self.select(True)),
              button("清空", lambda: self.select(False)), button("一键拉取", self.download),
@@ -141,8 +146,8 @@ class Window(QMainWindow):
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
         layout.addWidget(self.progress)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["仓库目录", "当前分支", "远端分支", "状态与结果"])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["仓库目录", "当前分支", "远端分支", "GitHub 凭证", "状态与结果"])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
@@ -151,7 +156,7 @@ class Window(QMainWindow):
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        for col, width in [(1, 115), (2, 155)]:
+        for col, width in [(1, 110), (2, 145), (3, 185)]:
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Interactive)
             self.table.setColumnWidth(col, width)
         self.table.itemChanged.connect(self.count)
@@ -191,12 +196,30 @@ class Window(QMainWindow):
         key = QFileDialog.getOpenFileName(self, "选择 SSH 私钥", str(Path.home() / ".ssh"))[0]
         if key:
             self.key.setText(key)
-            self.settings.setValue("key", key)
 
-    def identity(self):
-        key = self.key.text().strip()
-        self.settings.setValue("key", key)
-        return key
+    def default_key(self, text):
+        if "PRIVATE KEY-----" in text or "\n" in text or "\r" in text:
+            self.key.setText(self.accounts.legacy)
+            self.warn("请通过文件选择器指定私钥路径，不要粘贴私钥内容")
+            return
+        self.accounts.legacy = text.strip()
+        self.accounts.save()
+        self.refresh_keys()
+
+    def manage_keys(self):
+        if project_ui.edit_accounts(self):
+            self.manage.setText(f"管理账号 ({len(self.accounts.keys)})")
+            self.refresh_keys()
+
+    def refresh_keys(self):
+        for repo in self.repos.values():
+            self.install_menu(repo)
+
+    def install_menu(self, repo):
+        menu = project_ui.account_menu(self.accounts, repo.path, repo.url)
+        menu.currentIndexChanged.connect(
+            lambda: self.accounts.bind(repo.path, repo.url, menu.currentData()))
+        self.table.setCellWidget(self.rows[repo.path], 3, menu)
 
     def selected(self):
         return [p for p, i in self.rows.items() if p in self.repos and
@@ -242,7 +265,7 @@ class Window(QMainWindow):
             row = len(self.rows)
             self.rows[path] = row
             self.table.insertRow(row)
-            values = [self.name(path), "—", "—", "就绪"]
+            values = [self.name(path), "—", "—", "—", "就绪"]
             if not error:
                 self.repos[path] = value
                 values[1:3] = [value.branch, value.remote + "/" + value.target]
@@ -255,6 +278,8 @@ class Window(QMainWindow):
                     else:
                         item.setCheckState(Qt.Checked)
                 self.table.setItem(row, col, item)
+            if not error:
+                self.install_menu(value)
         if error:
             status = ("跳过 · " if self.title == "扫描" else "未完成 · ") + str(value)
         elif self.title == "预览":
@@ -264,7 +289,7 @@ class Window(QMainWindow):
         else:
             status = str(value)
         if path in self.rows:
-            cell = self.table.item(self.rows[path], 3)
+            cell = self.table.item(self.rows[path], 4)
             cell.setText(status.replace("\n", " "))
             cell.setToolTip(status)
             cell.setForeground(Qt.darkRed if error else Qt.darkGreen)
@@ -307,16 +332,18 @@ class Window(QMainWindow):
             batch(paths, inspect, emit)
         self.start("扫描", task)
 
-    def operate(self, title, fn, paths=None, after=None):
+    def operate(self, title, fn, paths=None, identities=None):
         paths = self.selected() if paths is None else paths
         if not paths:
             self.warn("请扫描目录并勾选可操作的仓库")
             return
         children = [*self.rows, *self.worktrees]
-        key = self.identity()
         repos = self.repos.copy()
+        if identities is None:
+            identities = {p: self.accounts.identity(p, repos[p].url) for p in paths}
         def action(path):
-            return fn(repos[path], children, key)
+            identities[path].check()
+            return fn(repos[path], children, identities[path])
         def task(emit):
             batch(paths, action, emit, reverse=title == "推送")
             if title != "预览":
@@ -329,17 +356,17 @@ class Window(QMainWindow):
                         pass
         def done():
             self.repos.update(repos)
-            if after:
-                after()
+            if title == "预览":
+                self.approve(identities)
         self.start(title, task, len(paths), done)
 
     def download(self):
         self.operate("拉取", pull)
 
     def prepare(self):
-        self.operate("预览", preview, after=self.approve)
+        self.operate("预览", preview)
 
-    def approve(self):
+    def approve(self, identities):
         plans = {}
         lines = []
         for path, plan in sorted(self.events.items()):
@@ -347,7 +374,7 @@ class Window(QMainWindow):
                 lines.append(f"【{self.name(path)}】跳过 · {plan}\n")
                 continue
             r = plan.repo
-            lines.append(f"【{self.name(path)}】{r.branch} → {r.remote}/{r.target}   已有 {plan.ahead} 个待推提交")
+            lines.append(f"【{self.name(path)}】凭证 {identities[path].label} · {r.branch} → {r.remote}/{r.target}   已有 {plan.ahead} 个待推提交")
             if re.match(r"^(?:https?|ssh)://", r.url) or re.match(r"^[^/]+@[^:]+:", r.url):
                 safe_url = re.sub(r"(://)[^/]*@", r"\1", r.url).split("?")[0].split("#")[0]
                 lines.append("  " + safe_url)
@@ -363,7 +390,7 @@ class Window(QMainWindow):
             "请核对新增、修改与删除。常见产物目录和 Git 忽略项默认不列出。已有提交将原样推送，包含其中已提交的大文件。取消不会提交或推送。",
             "\n".join(lines), "确认提交并推送", any(p.changes for p in plans.values()))
         if message:
-            self.operate("推送", lambda r, c, k: publish(plans[r.path], c, k, message), list(plans))
+            self.operate("推送", lambda r, c, k: publish(plans[r.path], c, k, message), list(plans), identities)
         else:
             self.log("已取消提交和推送")
 
@@ -374,11 +401,15 @@ class Window(QMainWindow):
         self.start(title, task, 1, lambda: done(values[0]))
 
     def match_code(self):
+        logins = list(self.accounts.keys) or [""]
         def query():
-            try:
-                return github_projects.list_projects(), ""
-            except (Stop, ValueError, OSError) as exc:
-                return {}, "\n" + str(exc)
+            choices, errors = {}, []
+            for login in logins:
+                try:
+                    choices.update(github_projects.list_projects(login))
+                except (Stop, ValueError, OSError) as exc:
+                    errors.append(f"\n{login} {exc}")
+            return choices, "".join(errors)
         def choose(result):
             choices, error = result
             selection = project_ui.mapping(self, choices, error)
@@ -402,17 +433,23 @@ class Window(QMainWindow):
         choice = project_ui.setup(self, path)
         if not choice:
             return
-        destination, create = choice
-        key = self.identity()
+        destination, create, selection = choice
+        try:
+            url = github_projects.private_url(destination) if create else destination
+        except Stop as exc:
+            return self.warn(exc)
+        if not create and not selection:
+            selection = self.accounts.selected(path, url)
+        key = self.accounts.identity(path, url, selection)
         self.single("检查项目快照",
                     lambda: projects.prepare(self.root, path, destination, create, key),
-                    lambda project: self.send_project(project, key))
+                    lambda project: self.send_project(project, key, selection))
 
-    def send_project(self, project, key):
+    def send_project(self, project, key, selection):
         plan = project.plan
         repo = plan.repo
         parent = project.parent
-        lines = [self.name(repo.path), f"{repo.branch} → {repo.url}  [{repo.target}]",
+        lines = [self.name(repo.path), "凭证 · " + key.label, f"{repo.branch} → {repo.url}  [{repo.target}]",
                  f"已有 {plan.ahead} 个提交将随历史推送，新增快照包含 {len(plan.changes)} 项。"]
         if parent and (parent.tracked or not parent.ignored):
             lines.append(f"推送成功后将单独询问是否移交父仓，涉及 {len(parent.tracked)} 个跟踪文件。")
@@ -427,9 +464,10 @@ class Window(QMainWindow):
             self.rescan()
             return
         self.single("发布项目快照", lambda: projects.send(project, key, message),
-                    lambda repo: self.finish_project(project, repo, key))
+                    lambda repo: self.finish_project(project, repo, key, selection))
 
-    def finish_project(self, project, repo, key):
+    def finish_project(self, project, repo, key, selection):
+        self.accounts.bind(repo.path, repo.url, selection)
         self.log(f"【{self.name(repo.path)}】子仓远端已核验 {repo.head[:10]} · {repo.url}")
         parent = project.parent
         if parent and (parent.tracked or not parent.ignored):
@@ -474,12 +512,20 @@ class Window(QMainWindow):
             entries = manifest.validate(json.loads(Path(file).read_text(encoding="utf-8-sig")))
         except (Stop, OSError, ValueError) as e:
             return self.warn(e)
-        text = "\n".join(f"{e['path']}  ←  {e['url']}  [{e['branch']}]" for e in entries)
-        if confirm(self, "恢复缺失的仓库", f"目标目录为 {self.root}。仅导入可信清单，已有仓库不会被覆盖。",
-                   text, "开始克隆"):
-            key = self.identity()
-            self.start("恢复", lambda emit: manifest.restore(self.root, entries, key, emit),
-                       len(entries), self.rescan)
+        choices = project_ui.restore_choices(self, entries)
+        if choices is None:
+            return
+        keys = {e["path"]: self.accounts.identity(self.root / e["path"], e["url"], choices[e["path"]])
+                for e in entries}
+        def restored():
+            for entry in entries:
+                rel = entry["path"]
+                path = self.root / rel
+                if isinstance(self.events.get(path), str):
+                    self.accounts.bind(path, entry["url"], choices[rel])
+            self.rescan()
+        self.start("恢复", lambda emit: manifest.restore(self.root, entries, keys, emit),
+                   len(entries), restored)
 
 
 if __name__ == "__main__":

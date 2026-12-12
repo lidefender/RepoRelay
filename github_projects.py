@@ -13,18 +13,26 @@ def profile():
     return json.loads(Path(__file__).with_name("lidefender-code.json").read_text(encoding="utf-8"))
 
 
-def gh(*args):
+def gh(*args, login=""):
+    env = dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
+        if login:
+            for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_DEBUG"):
+                env.pop(var, None)
+            auth = subprocess.run(["gh", "auth", "token", "--hostname", "github.com", "--user", login],
+                input=b"", capture_output=True, timeout=20, env=env.copy(), creationflags=flags)
+            if auth.returncode or not auth.stdout.strip():
+                raise Stop(f"请先通过 gh auth login 登录 {login}，并确认 gh 支持按账号选择")
+            env["GH_TOKEN"] = auth.stdout.decode().strip()
         result = subprocess.run(["gh", *args], input=b"", capture_output=True, timeout=90,
-            env=dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1"),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            env=env, creationflags=flags)
     except FileNotFoundError:
         raise Stop("请安装 GitHub CLI 并运行 gh auth login，也可填写已有远端地址")
     except subprocess.TimeoutExpired:
         raise Stop("GitHub 操作超时，请先核实远端是否已创建")
     if result.returncode:
-        raise Stop("GitHub 操作失败，请检查 gh 登录、权限和仓库名。"
-                   + result.stderr.decode(errors="replace")[:400])
+        raise Stop(f"GitHub 操作失败，请检查 {login or '当前账号'} 的 gh 登录、权限和仓库名")
     return result.stdout.decode().strip()
 
 
@@ -36,28 +44,34 @@ def private_url(name):
     return f"git@github.com:{name}.git"
 
 
-def create_private(name):
+def create_private(name, login=""):
     url = private_url(name)
-    if gh("api", "user", "--jq", ".login").casefold() != name.split("/")[0].casefold():
+    expected = name.split("/")[0].casefold()
+    if login and login.casefold() != expected:
+        raise Stop("私有仓库所有者与所选账号不符")
+    if gh("api", "user", "--jq", ".login", login=login).casefold() != expected:
         raise Stop("请使用 gh auth login 登录所填写的个人账号")
-    gh("repo", "create", name, "--private")
-    data = json.loads(gh("repo", "view", name, "--json", "nameWithOwner,isPrivate,sshUrl"))
+    gh("repo", "create", name, "--private", login=login)
+    data = json.loads(gh("repo", "view", name, "--json", "nameWithOwner,isPrivate,sshUrl", login=login))
     if (data.get("isPrivate") is not True or data["nameWithOwner"].casefold() != name.casefold()
             or data["sshUrl"].casefold() != url.casefold()):
         raise Stop("创建后未能核实私有属性或仓库地址，已停止推送")
 
 
-def list_projects():
-    rows = json.loads(gh("repo", "list", "lidefender", "--limit", "1000",
-                        "--json", "nameWithOwner,defaultBranchRef,isEmpty,isArchived"))
+def list_projects(login=""):
+    owner = login or "lidefender"
+    if login and gh("api", "user", "--jq", ".login", login=login).casefold() != login.casefold():
+        raise Stop(f"GitHub CLI 返回的账号与 {login} 不符")
+    rows = json.loads(gh("repo", "list", owner, "--limit", "1000",
+                        "--json", "nameWithOwner,defaultBranchRef,isEmpty,isArchived", login=login))
     choices = {}
     for row in rows:
         name = row["nameWithOwner"]
         branch = (row.get("defaultBranchRef") or {}).get("name")
-        if (name.lower().startswith("lidefender/") and name.lower() != "lidefender/code"
+        if (name.lower().startswith(owner.casefold() + "/") and name.lower() != "lidefender/code"
                 and branch and not row["isEmpty"] and not row["isArchived"]):
             try:
-                choices[name.split("/", 1)[1]] = (private_url(name), branch)
+                choices[name if login else name.split("/", 1)[1]] = (private_url(name), branch)
             except Stop:
                 continue
     return choices

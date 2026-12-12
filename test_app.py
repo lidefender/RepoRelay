@@ -129,3 +129,58 @@ class Desktop(unittest.TestCase):
         self.assertTrue((path / ".git").is_dir())
         self.assertFalse(run(path, "remote"))
         self.assertFalse(run(path, "ls-files"))
+
+    def test_account_management_and_binding(self):
+        from PySide6.QtWidgets import QTableWidget
+        from accounts import Accounts
+        path = self.root / "second"
+        run(self.root, "init", "-b", "main", "second")
+        run(path, "remote", "add", "origin", "git@github.com:bob/project.git")
+        run(self.p, "remote", "set-url", "origin", "https://github.com/alice/project.git")
+        self.w.rescan()
+        self.wait()
+        def configure(dlg):
+            table = dlg.findChild(QTableWidget)
+            add = next(b for b in dlg.findChildren(QPushButton) if b.text() == "添加账号")
+            add.click()
+            for i, login in enumerate(["alice", "bob"]):
+                key = self.base / login
+                key.touch()
+                table.item(i, 0).setText(login)
+                table.item(i, 1).setText(str(key))
+        self.dialog_click("保存凭证", configure)
+        self.w.manage_keys()
+        self.assertEqual(set(self.w.accounts.keys), {"alice", "bob"})
+        def menu(p):
+            return self.w.table.cellWidget(self.w.rows[p], 3)
+        self.assertIn("alice", menu(self.p).currentText())
+        self.assertIn("bob", menu(path).currentText())
+        if os.environ.get("ACCOUNT_SCREENSHOT"):
+            self.gui.processEvents()
+            self.w.grab().save(os.environ["ACCOUNT_SCREENSHOT"])
+        menu(self.p).setCurrentIndex(menu(self.p).findData("bob"))
+        self.assertEqual(Accounts(self.w.settings).identity(self.p, self.w.repos[self.p].url).login, "bob")
+        self.dialog_click("取消", lambda d: d.findChild(QTableWidget).removeRow(0))
+        self.w.manage_keys()
+        self.assertEqual(len(self.w.accounts.keys), 2)
+        self.w.rescan()
+        self.wait()
+        self.assertEqual(menu(self.p).currentData(), "bob")
+        with patch("app.pull", return_value="done") as operation:
+            self.w.download()
+            self.wait()
+            self.assertEqual(operation.call_count, 2)
+            self.assertEqual([c.args[2].login for c in operation.call_args_list], ["bob", "bob"])
+
+    def test_duplicate_repository_name(self):
+        import project_ui
+        from PySide6.QtWidgets import QComboBox
+        choices = {f"{n}/Orca": (f"git@github.com:{n}/Orca.git", "main") for n in ["alice", "bob"]}
+        def choose(dlg):
+            for menu in dlg.findChildren(QComboBox):
+                if menu.currentData() is not None and menu.currentData() != "":
+                    dlg.reject()
+                    return
+        self.dialog_click("确认并导出清单", choose)
+        selection = project_ui.mapping(self.w, choices)
+        self.assertFalse(any(selection.values()))

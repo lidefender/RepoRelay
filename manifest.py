@@ -80,8 +80,9 @@ def restore(root, entries, key, notify):
                     continue
                 raise Stop("目录非空或仓库不匹配，未覆盖")
             path.parent.mkdir(parents=True, exist_ok=True)
+            identity = key[item["path"]] if isinstance(key, dict) else key
             run(path.parent, "clone", "--no-recurse-submodules", "--branch", item["branch"],
-                "--", item["url"], str(path), key=key, timeout=900)
+                "--", item["url"], str(path), key=identity, timeout=900)
             notify(path, "克隆完成")
         except (OSError, Stop) as e:
             failed.add(path)

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import github_projects
 import manifest
-from relay import (Plan, Stop, fetch, inside_worktree, inspect, linked, paths_input,
+from relay import (Identity, Plan, Stop, fetch, inside_worktree, inspect, linked, paths_input,
                    preview, publish, run, scan, snapshot)
 
 
@@ -108,6 +108,10 @@ def inherit_excludes(path, parent):
 
 
 def prepare(root, path, destination, create, key=""):
+    if isinstance(key, Identity):
+        key.check()
+        if create and key.login and key.login != destination.split("/")[0].casefold():
+            raise Stop("请核对所选账号与私有仓库所有者")
     parent = parent_info(root, path)
     url = github_projects.private_url(destination) if create else destination
     manifest.validate([dict(path=".", url=manifest.ssh_url(url), branch="main")])
@@ -157,7 +161,7 @@ def send(project, key, message):
         raise Stop("预览后项目或父仓库变化，请重新预览")
     if not project.attached:
         if project.create:
-            github_projects.create_private(project.destination)
+            github_projects.create_private(project.destination, getattr(key, "login", ""))
         run(path, "remote", "add", "origin", repo.url)
     children, errors = scan(path)
     if errors or inspect(path) != repo:

@@ -1,9 +1,14 @@
 """项目初始化和相对路径匹配对话框。"""
+from pathlib import Path
+
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHeaderView,
+                               QTableWidget, QTableWidgetItem, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QVBoxLayout)
 
 import github_projects
+from accounts import DEFAULT
+from relay import Stop
 
 
 def dialog(parent, title, hint):
@@ -46,6 +51,22 @@ def setup(parent, path):
     layout.addWidget(mode)
     address = QLineEdit()
     layout.addWidget(address)
+    credential = QComboBox()
+    credential.addItem("凭证 · 按地址自动匹配", "")
+    credential.addItem("默认凭证", DEFAULT)
+    for login in parent.accounts.keys:
+        credential.addItem(login, login)
+    layout.addWidget(credential)
+    def owner():
+        selected = credential.currentData()
+        if selected and selected != DEFAULT:
+            return selected
+        return "lidefender" if "lidefender" in parent.accounts.keys else next(iter(parent.accounts.keys), "lidefender")
+
+    def update_owner():
+        if mode.currentIndex():
+            address.setText(owner() + "/" + address.text().split("/")[-1])
+    credential.currentIndexChanged.connect(update_owner)
     note = QLabel()
     note.setWordWrap(True)
     layout.addWidget(note)
@@ -55,21 +76,24 @@ def setup(parent, path):
 
     def change(index):
         address.setPlaceholderText("所有者/仓库名" if index else "git@github.com:所有者/仓库.git 或 GitHub HTTPS 地址")
-        address.setText("lidefender/" + path.name if index else "")
+        address.setText(owner() + "/" + path.name if index else "")
         note.setText("需要 gh auth login 登录对应账号。确认快照后才创建私有仓库，推送使用 SSH。"
                      if index else "已有本地历史会一并推送。已配置远端的项目须填写原地址。")
     mode.currentIndexChanged.connect(change)
     change(0)
     if dlg.exec():
-        return address.text().strip(), bool(mode.currentIndex())
+        return address.text().strip(), bool(mode.currentIndex()), credential.currentData()
 
 
 def mapping(parent, choices, error=""):
     dlg, layout = dialog(parent, "匹配 code 子仓库",
-        "根仓库为 lidefender/code · main。请确认同名建议，名称不同可从列表改选。"
+        "根仓库为 lidefender/code · main。同名仓库有多个账号时请手动选择。"
         "未选项不导出。保存清单后可用「从清单恢复」按原路径克隆。" + error)
     menus = {}
-    names = {n.casefold(): n for n in choices}
+    names = {}
+    for name in choices:
+        basename = name.split("/")[-1].casefold()
+        names[basename] = name if basename not in names else ""
     for item in github_projects.profile()["children"]:
         rel = item["path"]
         row = QHBoxLayout()
@@ -83,5 +107,91 @@ def mapping(parent, choices, error=""):
         row.addWidget(menu, 1)
         layout.addLayout(row)
     actions(dlg, layout, "确认并导出清单")
+    if dlg.exec():
+        return {rel: menu.currentData() for rel, menu in menus.items()}
+
+
+def edit_accounts(parent):
+    dlg, layout = dialog(parent, "管理 GitHub 凭证",
+        "每行填写一个 GitHub 登录名和这台电脑上的 SSH 私钥路径。移除不会删除文件。绑定该账号的仓库会暂停同步，直到重新配置。")
+    dlg.resize(770, 400)
+    table = QTableWidget(0, 3)
+    table.setHorizontalHeaderLabels(["GitHub 登录名", "本机私钥路径", ""])
+    table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+    table.setColumnWidth(0, 160)
+    table.setColumnWidth(2, 90)
+    table.verticalHeader().setDefaultSectionSize(44)
+    layout.addWidget(table)
+
+    def add(login="", filename=""):
+        row = table.rowCount()
+        table.insertRow(row)
+        table.setItem(row, 0, QTableWidgetItem(login))
+        field = QTableWidgetItem(filename)
+        table.setItem(row, 1, field)
+        pick = QPushButton("选择")
+        def browse():
+            filename = QFileDialog.getOpenFileName(dlg, "选择 SSH 私钥", str(Path.home() / ".ssh"))[0]
+            if filename:
+                field.setText(filename)
+        pick.clicked.connect(browse)
+        table.setCellWidget(row, 2, pick)
+        table.setCurrentCell(row, 0)
+
+    for login, filename in parent.accounts.keys.items():
+        add(login, filename)
+    if not table.rowCount():
+        add()
+    tools = QHBoxLayout()
+    create = QPushButton("添加账号")
+    create.clicked.connect(lambda: add())
+    remove = QPushButton("移除选中行")
+    remove.clicked.connect(lambda: table.removeRow(table.currentRow()))
+    tools.addWidget(create)
+    tools.addWidget(remove)
+    tools.addStretch()
+    layout.addLayout(tools)
+    actions(dlg, layout, "保存凭证")
+    while dlg.exec():
+        try:
+            parent.accounts.replace([(table.item(i, 0).text(), table.item(i, 1).text())
+                                     for i in range(table.rowCount())])
+            return True
+        except Stop as exc:
+            parent.warn(exc)
+    return False
+
+
+def account_menu(accounts, path, url):
+    menu = QComboBox()
+    for text, value in accounts.options(path, url):
+        menu.addItem(text, value)
+    menu.setCurrentIndex(menu.findData(accounts.selected(path, url)))
+    return menu
+
+
+def restore_choices(parent, entries):
+    dlg, layout = dialog(parent, "恢复缺失的仓库",
+        f"目标目录为 {parent.root}。请核对每个远端与凭证，已有匹配仓库不会被覆盖。")
+    dlg.resize(900, 500)
+    table = QTableWidget(len(entries), 3)
+    table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    table.setHorizontalHeaderLabels(["相对目录", "远端地址与分支", "凭证"])
+    table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+    table.setColumnWidth(0, 180)
+    table.setColumnWidth(2, 190)
+    table.verticalHeader().setDefaultSectionSize(38)
+    menus = {}
+    for i, item in enumerate(entries):
+        rel, url = item["path"], item["url"]
+        for col, text in enumerate([rel, f"{url}  [{item['branch']}]"]):
+            cell = QTableWidgetItem(text)
+            cell.setToolTip(text)
+            table.setItem(i, col, cell)
+        menu = account_menu(parent.accounts, parent.root / rel, url)
+        menus[rel] = menu
+        table.setCellWidget(i, 2, menu)
+    layout.addWidget(table)
+    actions(dlg, layout, "开始克隆")
     if dlg.exec():
         return {rel: menu.currentData() for rel, menu in menus.items()}
