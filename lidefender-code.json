@@ -1,0 +1,15 @@
+{
+  "root": {"path": ".", "url": "git@github.com:lidefender/code.git", "branch": "main"},
+  "children": [
+    {"path": "SyntecTraceProbe", "url": null, "branch": null},
+    {"path": "tools/SyntecGatewayProxy", "url": null, "branch": null},
+    {"path": "vscode-extension", "url": null, "branch": null},
+    {"path": "SyntecFileManager", "url": null, "branch": null},
+    {"path": "SnapCanvas", "url": null, "branch": null},
+    {"path": "github/orca", "url": null, "branch": null},
+    {"path": "PhoneWebcam", "url": null, "branch": null},
+    {"path": "VoiceSnap", "url": null, "branch": null},
+    {"path": "dsh-idea-flow", "url": null, "branch": null},
+    {"path": "dsh-dev-preset", "url": null, "branch": null}
+  ]
+}

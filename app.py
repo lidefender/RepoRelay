@@ -13,7 +13,10 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
+import github_projects
 import manifest
+import project_ui
+import projects
 from relay import Stop, batch, inspect, preview, publish, pull, scan
 
 CSS = """
@@ -115,7 +118,8 @@ class Window(QMainWindow):
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.2.0"), None,
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.3.0"), None,
+             button("项目建仓", self.make_project), button("匹配 code 子仓库", self.match_code),
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
         self.folder.setPlaceholderText("选择包含各个项目的 code 目录")
@@ -277,10 +281,12 @@ class Window(QMainWindow):
         self.progress.setValue(1)
         self.count()
         if error:
+            self.log(f"{self.title}未完成 · {error}")
             self.warn(error)
             return
         failed = sum(isinstance(v, Exception) for v in self.events.values())
-        self.log(f"{self.title}结束 · 共 {len(self.events)} 个仓库，未完成 {failed} 个")
+        if self.events or self.title == "扫描":
+            self.log(f"{self.title}结束 · 共 {len(self.events)} 个仓库，未完成 {failed} 个")
         if self.after:
             self.after()
 
@@ -361,15 +367,100 @@ class Window(QMainWindow):
         else:
             self.log("已取消提交和推送")
 
+    def single(self, title, fn, done):
+        values = []
+        def task(emit):
+            values.append(fn())
+        self.start(title, task, 1, lambda: done(values[0]))
+
+    def match_code(self):
+        def query():
+            try:
+                return github_projects.list_projects(), ""
+            except (Stop, ValueError, OSError) as exc:
+                return {}, "\n" + str(exc)
+        def choose(result):
+            choices, error = result
+            selection = project_ui.mapping(self, choices, error)
+            if selection is None:
+                return
+            try:
+                entries = github_projects.matched(choices, selection)
+                self.write_manifest(json.dumps(entries, indent=2, ensure_ascii=False))
+            except (Stop, OSError) as exc:
+                self.warn(exc)
+        self.single("查询 GitHub 子仓库", query, choose)
+
+    def make_project(self):
+        if not self.root:
+            return self.warn("请先选择并扫描工作目录")
+        raw = QFileDialog.getExistingDirectory(self, "选择要独立建仓的项目文件夹",
+            str(self.root), QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
+        if not raw:
+            return
+        path = Path(raw)
+        choice = project_ui.setup(self, path)
+        if not choice:
+            return
+        destination, create = choice
+        key = self.identity()
+        self.single("检查项目快照",
+                    lambda: projects.prepare(self.root, path, destination, create, key),
+                    lambda project: self.send_project(project, key))
+
+    def send_project(self, project, key):
+        plan = project.plan
+        repo = plan.repo
+        parent = project.parent
+        lines = [self.name(repo.path), f"{repo.branch} → {repo.url}  [{repo.target}]",
+                 f"已有 {plan.ahead} 个提交将随历史推送，新增快照包含 {len(plan.changes)} 项。"]
+        if parent and (parent.tracked or not parent.ignored):
+            lines.append(f"推送成功后将单独询问是否移交父仓，涉及 {len(parent.tracked)} 个跟踪文件。")
+        lines.extend(f"{op}  {n!r}" for n, op in plan.changes)
+        lines.extend(f"跳过  {n!r} · {why}" for n, why in plan.skipped)
+        message = confirm(self, "预览项目快照",
+            "请核对文件与目标。已有提交将原样发送，历史中的大文件和密钥不会被过滤。",
+            "\n".join(lines), "创建私有仓库并推送" if project.create else "确认提交并推送",
+            bool(plan.changes))
+        if not message:
+            self.log("取消发布，保留本地仓库和排除规则")
+            self.rescan()
+            return
+        self.single("发布项目快照", lambda: projects.send(project, key, message),
+                    lambda repo: self.finish_project(project, repo, key))
+
+    def finish_project(self, project, repo, key):
+        self.log(f"【{self.name(repo.path)}】子仓远端已核验 {repo.head[:10]} · {repo.url}")
+        parent = project.parent
+        if parent and (parent.tracked or not parent.ignored):
+            changes = [f"父仓库  {parent.path}"]
+            if not parent.ignored:
+                changes.append("追加忽略规则  " + projects.ignore_rule(parent.rel) + "/")
+            changes.extend(f"停止跟踪  {parent.rel}/{name}" for name in parent.tracked)
+            if confirm(self, "将目录移交给子仓库",
+                       "仅在父仓本地提交以下变更，保留磁盘文件，不推送父仓。其他设备拉取父仓的删除提交前，请先备份并核对子仓内容。",
+                       "\n".join(changes), "确认父仓本地提交"):
+                def done(message):
+                    self.log(message)
+                    self.rescan()
+                self.single("移交父仓跟踪范围",
+                            lambda: projects.handover(project, repo, key), done)
+                return
+            self.log("已取消移交，父仓未修改。可用已有地址重新进入项目建仓。")
+        self.rescan()
+
+    def write_manifest(self, text):
+        file = QFileDialog.getSaveFileName(self, "保存到工作目录外", "repos.json", "JSON (*.json)")[0]
+        if file:
+            Path(file).write_text(text, encoding="utf-8")
+            self.log("已导出仓库清单 · " + file)
+
     def save_manifest(self):
         if not self.selected():
-            return self.warn("请先勾选使用 SSH 远端的仓库")
+            return self.warn("请先勾选 SSH 或 GitHub HTTPS 仓库")
         try:
             text = manifest.export(self.root, [self.repos[p] for p in self.selected()])
-            file = QFileDialog.getSaveFileName(self, "保存到工作目录外", "repos.json", "JSON (*.json)")[0]
-            if file:
-                Path(file).write_text(text, encoding="utf-8")
-                self.log("已导出仓库清单 · " + file)
+            self.write_manifest(text)
         except (OSError, Stop) as e:
             self.warn(e)
 

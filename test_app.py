@@ -84,3 +84,48 @@ class Desktop(unittest.TestCase):
         self.assertEqual((work / "source").read_text(), "draft")
         if os.environ.get("RELAY_SCREENSHOT"):
             self.w.grab().save(os.environ["RELAY_SCREENSHOT"])
+
+    def dialog_click(self, text, configure=None):
+        def click():
+            dlg = self.gui.activeModalWidget()
+            if not dlg:
+                QTimer.singleShot(20, click)
+                return
+            if configure:
+                configure(dlg)
+            for b in dlg.findChildren(QPushButton):
+                if b.text() == text:
+                    b.click()
+                    return
+            dlg.reject()
+        QTimer.singleShot(20, click)
+
+    def test_profile_matching(self):
+        import json
+        choices = {"Orca": ("git@github.com:lidefender/Orca.git", "master")}
+        target = self.base / "repos.json"
+        with patch("github_projects.list_projects", return_value=choices), patch(
+                "app.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+            self.dialog_click("确认并导出清单")
+            self.w.match_code()
+            self.wait()
+        entries = json.loads(target.read_text())
+        self.assertEqual([e["path"] for e in entries], [".", "github/orca"])
+        self.assertEqual(entries[-1]["branch"], "master")
+
+    def test_cancel_project(self):
+        from PySide6.QtWidgets import QComboBox
+        path = self.root / "test-project"
+        path.mkdir()
+        (path / "code.py").write_text("snapshot")
+        with patch("app.QFileDialog.getExistingDirectory", return_value=str(path)), patch(
+                "app.confirm", return_value=None) as modal, patch("github_projects.gh") as gh:
+            self.dialog_click("初始化并预览", lambda d: d.findChild(QComboBox).setCurrentIndex(1))
+            self.w.make_project()
+            self.wait()
+            self.assertIn("code.py", modal.call_args.args[3])
+            self.assertIn("lidefender/test-project", modal.call_args.args[3])
+            gh.assert_not_called()
+        self.assertTrue((path / ".git").is_dir())
+        self.assertFalse(run(path, "remote"))
+        self.assertFalse(run(path, "ls-files"))

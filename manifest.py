@@ -6,6 +6,26 @@ from pathlib import Path, PureWindowsPath
 from relay import Stop, inside_worktree, linked, run
 
 
+def ssh_url(url):
+    match = re.fullmatch(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                         r"([\w-]+/[\w.-]+?)(?:\.git)?/?", url, re.I)
+    return f"git@github.com:{match[1]}.git" if match else url
+
+
+def same_remote(left, right):
+    a, b = ssh_url(left), ssh_url(right)
+    return a == b or (a.startswith("git@github.com:") and a.casefold() == b.casefold())
+
+
+def validate_path(rel):
+    if rel != "." and any(
+        not part or part.endswith((" ", ".")) or part.casefold() == ".git"
+        or re.search(r'[\\:*?"<>|\x00-\x1f]', part) or PureWindowsPath(part).is_reserved()
+        for part in rel.split("/")
+    ):
+        raise Stop(f"不安全的相对路径 · {rel}")
+
+
 def validate(entries):
     if not isinstance(entries, list) or not entries:
         raise Stop("清单需要包含至少一个仓库")
@@ -15,12 +35,7 @@ def validate(entries):
                 or not all(isinstance(v, str) and v for v in item.values())):
             raise Stop("清单格式不正确")
         rel, url, branch = item["path"], item["url"], item["branch"]
-        if rel != "." and any(
-            not part or part.endswith((" ", ".")) or part.casefold() == ".git"
-            or re.search(r'[\\:*?"<>|\x00-\x1f]', part) or PureWindowsPath(part).is_reserved()
-            for part in rel.split("/")
-        ):
-            raise Stop(f"不安全的相对路径 · {rel}")
+        validate_path(rel)
         if rel.casefold() in names:
             raise Stop(f"重复的目录 · {rel}")
         names.add(rel.casefold())
@@ -36,7 +51,7 @@ def validate(entries):
 
 
 def export(root, repos):
-    entries = [{"path": r.path.relative_to(root).as_posix(), "url": r.url,
+    entries = [{"path": r.path.relative_to(root).as_posix(), "url": ssh_url(r.url),
                 "branch": r.target} for r in repos]
     return json.dumps(validate(entries), indent=2, ensure_ascii=False)
 
@@ -59,8 +74,8 @@ def restore(root, entries, key, notify):
             if inside_worktree(path):
                 raise Stop("目标位于关联工作树内，已跳过")
             if path.exists() and any(path.iterdir()):
-                if (path / ".git").is_dir() and not linked(path / ".git") and run(
-                        path, "config", "--get", "remote.origin.url", optional=True) == item["url"]:
+                if (path / ".git").is_dir() and not linked(path / ".git") and same_remote(
+                        run(path, "config", "--get", "remote.origin.url", optional=True), item["url"]):
                     notify(path, "已有匹配仓库，未修改")
                     continue
                 raise Stop("目录非空或仓库不匹配，未覆盖")

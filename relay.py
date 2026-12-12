@@ -119,7 +119,7 @@ class Repo:
     head: str
 
 
-def inspect(path):
+def inspect(path, *, pending_url=""):
     meta = path / ".git"
     if linked(path) or path.resolve() != path or linked(meta) or not meta.is_dir():
         raise Stop("子模块、关联工作树、链接或仓库已移动")
@@ -139,6 +139,9 @@ def inspect(path):
     merge = run(path, "config", "--get-all", f"branch.{branch}.merge", optional=True)
     if not remote and not merge:
         remote, merge = "origin", ref
+    if pending_url and not run(path, "remote") and remote == "origin" and merge == ref:
+        head = run(path, "rev-parse", "--verify", "-q", "HEAD", optional=True)
+        return Repo(path, branch, remote, branch, pending_url, head)
     if (not remote or remote.startswith(("-", ".")) or not merge.startswith("refs/heads/")
             or "\n" in merge or remote not in run(path, "remote").splitlines()):
         raise Stop("请配置上游分支或 origin")
@@ -273,7 +276,7 @@ class Plan:
     skipped: tuple
 
 
-def snapshot(repo, children, key, index, upstream, ahead):
+def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
     path = repo.path
     check_children(path, children)
     raw = run(path, "status", "--porcelain=v1", "-z", "-uno", "--no-renames",
@@ -306,7 +309,7 @@ def snapshot(repo, children, key, index, upstream, ahead):
         run(path, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
             data=paths_input(n for n, _ in changes), index=index)
     tree = run(path, "write-tree", index=index)
-    if inspect(path) != repo:
+    if inspect(path, pending_url=pending_url) != repo:
         raise Stop("工作区已变化，请重新扫描")
     return Plan(repo, upstream, ahead, staged_tree, tree, tuple(changes), tuple(skipped))
 
