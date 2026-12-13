@@ -141,6 +141,39 @@ class Desktop(unittest.TestCase):
             dlg.reject()
         QTimer.singleShot(20, click)
 
+    def test_code_folder_rows(self):
+        from PySide6.QtCore import Qt
+        run(self.p, "remote", "set-url", "origin", "ssh://git@github.com/lidefender/code.git")
+        (self.p / ".gitignore").write_text("/ignored/\n")
+        run(self.p, "add", "source", ".gitignore")
+        run(self.p, "commit", "-m", "base")
+        ignored, fresh = self.p / "ignored", self.p / "新项目"
+        ignored.mkdir()
+        fresh.mkdir()
+        (fresh / "note").write_text("local")
+        child = ignored / "nested"
+        run(self.base, "clone", "remote", str(child))
+        work = self.p / "linked"
+        run(self.p, "worktree", "add", "--detach", str(work))
+        self.w.rescan()
+        self.wait()
+        self.w.select(True)
+        self.assertEqual(set(self.w.selected()), {self.p, child})
+        self.assertEqual(set(self.w.folders), {ignored, fresh})
+        self.assertNotIn(ignored, self.w.rows)
+        self.assertNotIn(fresh, self.w.events)
+        self.assertIn("2 个非仓库", self.w.summary.text())
+        for path, state in [(ignored, "Git 已忽略"), (fresh, "已跳过")]:
+            row = self.w.folders[path]
+            self.assertFalse(self.w.table.item(row, 0).flags() & Qt.ItemIsUserCheckable)
+            self.assertIn(state, self.w.table.item(row, 4).text())
+            self.assertIn("非仓库", self.w.table.item(row, 4).text())
+            with patch("app.project_ui.setup", return_value=None) as setup:
+                self.w.table.cellWidget(row, 3).click()
+                setup.assert_called_once_with(self.w, path)
+            self.assertFalse((path / ".git").exists())
+        self.assertFalse(run(self.p, "diff", "--cached", "--name-only"))
+
     def test_profile_matching(self):
         import json
         choices = {"Orca": ("git@github.com:lidefender/Orca.git", "master")}

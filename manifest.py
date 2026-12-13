@@ -3,13 +3,7 @@ import json
 import re
 from pathlib import Path, PureWindowsPath
 
-from relay import Stop, inside_worktree, linked, run
-
-
-def ssh_url(url):
-    match = re.fullmatch(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
-                         r"([\w-]+/[\w.-]+?)(?:\.git)?/?", url, re.I)
-    return f"git@github.com:{match[1]}.git" if match else url
+from relay import Stop, inside_worktree, linked, run, ssh_url
 
 
 def same_remote(left, right):

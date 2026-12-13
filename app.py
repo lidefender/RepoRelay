@@ -19,7 +19,8 @@ import project_ui
 import projects
 from accounts import Accounts
 from key_wizard import KeyWizard
-from relay import MergeConflict, Stop, batch, inspect, preview, publish, pull, scan
+from relay import (LocalFolder, MergeConflict, Stop, batch, code_tracked_dirs, inspect,
+                   local_folders, preview, publish, pull, scan)
 
 CSS = """
 QWidget {background:#f4f6fa;color:#182d45;font-size:14px;}
@@ -115,13 +116,14 @@ class Window(QMainWindow):
         self.repos = {}
         self.worktrees = []
         self.rows = {}
+        self.folders = {}
         self.events = {}
         self.panel = QWidget()
         self.setCentralWidget(self.panel)
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.6.1"), None,
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.7.0"), None,
              button("项目建仓", self.make_project), button("匹配 code 子仓库", self.match_code),
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
@@ -149,7 +151,7 @@ class Window(QMainWindow):
         self.progress.setValue(0)
         layout.addWidget(self.progress)
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["仓库目录", "当前分支", "远端分支", "GitHub 凭证", "状态与结果"])
+        self.table.setHorizontalHeaderLabels(["目录", "当前分支", "远端分支", "GitHub 凭证 / 操作", "状态与结果"])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
@@ -184,6 +186,7 @@ class Window(QMainWindow):
     def invalidate(self):
         self.root = None
         self.rows.clear()
+        self.folders.clear()
         self.worktrees.clear()
         self.repos.clear()
         self.table.setRowCount(0)
@@ -242,7 +245,8 @@ class Window(QMainWindow):
 
     def count(self):
         if not self.worker and self.root:
-            self.summary.setText(f"{len(self.rows)} 个仓库   ·   已选 {len(self.selected())} 个")
+            extra = f"   ·   {len(self.folders)} 个非仓库目录" if self.folders else ""
+            self.summary.setText(f"{len(self.rows)} 个仓库   ·   已选 {len(self.selected())} 个" + extra)
 
     def name(self, path):
         rel = path.relative_to(self.root).as_posix()
@@ -266,14 +270,32 @@ class Window(QMainWindow):
         self.worker.finished.connect(self.finish)
         self.worker.start()
 
+    def add_folder(self, folder):
+        path = folder.path
+        row = self.table.rowCount()
+        self.folders[path] = row
+        self.table.insertRow(row)
+        state = "Git 已忽略" if folder.ignored else "新目录已跳过"
+        for col, text in enumerate([self.name(path), "—", "—", "", f"{state} · 非仓库"]):
+            item = QTableWidgetItem(text)
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            item.setToolTip(text)
+            self.table.setItem(row, col, item)
+        create = button("项目建仓", lambda: self.setup_project(path))
+        create.setToolTip("将此目录作为独立仓库管理，根仓库不提交其中的文件")
+        self.table.setCellWidget(row, 3, create)
+
     def result(self, path, value):
+        if isinstance(value, LocalFolder):
+            self.add_folder(value)
+            return
         if path is None:
             self.log(str(value))
             return
         self.events[path] = value
         error = isinstance(value, Exception)
         if self.title == "扫描":
-            row = len(self.rows)
+            row = self.table.rowCount()
             self.rows[path] = row
             self.table.insertRow(row)
             values = [self.name(path), "—", "—", "—", "就绪"]
@@ -342,7 +364,17 @@ class Window(QMainWindow):
             paths, errors = scan(self.root, worktrees=self.worktrees)
             for err in errors:
                 emit(None, err)
-            batch(paths, inspect, emit)
+            folders = []
+            def found(path, value):
+                emit(path, value)
+                if not isinstance(value, Exception):
+                    try:
+                        folders.extend(local_folders(value, code_tracked_dirs(value)))
+                    except (OSError, Stop) as exc:
+                        emit(None, f"无法列出非仓库目录 · {path} · {exc}")
+            batch(paths, inspect, found)
+            for folder in folders:
+                emit(folder.path, folder)
         self.start("扫描", task)
 
     def operate(self, title, fn, paths=None, identities=None):
@@ -478,7 +510,9 @@ class Window(QMainWindow):
             str(self.root), QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
         if not raw:
             return
-        path = Path(raw)
+        self.setup_project(Path(raw))
+
+    def setup_project(self, path):
         choice = project_ui.setup(self, path)
         if not choice:
             return

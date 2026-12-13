@@ -105,6 +105,62 @@ class Local(unittest.TestCase):
             stream.write(b"x")
         self.assertEqual(reason(self.a, image.name, False, ""), "超过 10 MiB")
 
+    def test_code_new_top_level_directories(self):
+        self.pair()
+        (self.b / "已有 [a]").mkdir()
+        (self.b / "已有 [a]/old").write_text("tracked")
+        self.send(self.b)
+        url = "https://github.com/lidefender/code.git"
+        run(self.b, "remote", "set-url", "origin", url)
+        def local(path, *args, **kwargs):
+            if args[0] in ("ls-remote", "fetch", "push"):
+                args = ("-c", f"url.{(self.base / 'origin.git').as_posix()}.insteadOf={url}", *args)
+            return run(path, *args, **kwargs)
+        original = inspect(self.b)
+        new = self.b / "新项目"
+        new.mkdir()
+        (new / "source.py").write_text("keep local")
+        (self.b / "已有 [a]/new").write_text("allowed")
+        (self.b / "note").write_text("allowed")
+        with patch("relay.run", side_effect=local):
+            plan = preview(original, [])
+            self.assertEqual(set(dict(plan.changes)), {"已有 [a]/new", "note"})
+            self.assertIn("新项目/", dict(plan.skipped))
+            publish(plan, [], "", "root")
+            self.assertFalse(run(self.base / "origin.git", "ls-tree", "main", "新项目"))
+            repo = inspect(self.b)
+            late = self.b / "late"
+            late.mkdir()
+            (late / "file").write_text("not tracked")
+            (self.b / "note").write_text("snapshot")
+            self.assertIn("快照", pull(repo, []))
+            self.assertFalse(run(self.b, "ls-files", "late", "新项目"))
+            self.assertEqual(run(self.b, "show", "HEAD:note"), "snapshot")
+            (self.b / ".git/info/exclude").write_text("/late/\n")
+            run(self.b, "add", "-f", "late/file")
+            before = run(self.b, "write-tree")
+            with self.assertRaisesRegex(Stop, "新顶层目录"):
+                preview(inspect(self.b), [])
+            with self.assertRaisesRegex(Stop, "新顶层目录"):
+                pull(inspect(self.b), [])
+            self.assertEqual(run(self.b, "write-tree"), before)
+            self.assertEqual((late / "file").read_text(), "not tracked")
+
+    def test_code_scope_and_replaced_file(self):
+        self.pair()
+        from relay import snapshot
+        file = self.b / "a.txt"
+        file.unlink()
+        file.mkdir()
+        (file / "project").write_text("child")
+        for owner in ["Lidefender", "other"]:
+            run(self.b, "remote", "set-url", "origin", f"git@github.com:{owner}/code.git")
+            plan = snapshot(inspect(self.b), [], "", self.base / owner, "", 0)
+            if owner == "other":
+                self.assertIn("a.txt/project", dict(plan.changes))
+            else:
+                self.assertFalse(plan.changes)
+
     def test_changes_after_preview(self):
         self.pair()
         f = self.a / "a.txt"

@@ -341,7 +341,8 @@ def reason(path, name, deleted, key):
     if lower.startswith("._") or lower in {".ds_store", "thumbs.db"}:
         return "系统文件"
     if (lower.startswith((".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
-            or lower in {".npmrc", ".netrc", ".git-credentials", "credentials", "credentials.json"}
+            or lower in {".npmrc", ".netrc", ".git-credentials", "credentials", "credentials.json",
+                         ".credentials.yaml", ".credentials.yml"}
             or file.suffix.lower() in {".key", ".pem", ".p12", ".pfx", ".ppk"}
             or (file.resolve() in key.protected if isinstance(key, Identity)
                 else key and file.resolve() == Path(key).resolve())):
@@ -366,6 +367,41 @@ def reason(path, name, deleted, key):
     return ""
 
 
+def ssh_url(url):
+    match = re.fullmatch(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                         r"([\w-]+/[\w.-]+?)(?:\.git)?/?", url, re.I)
+    return f"git@github.com:{match[1]}.git" if match else url
+
+
+def code_tracked_dirs(repo):
+    """按远端识别 code，用已提交的目录作为基准，避免暂存区扩大同步范围。"""
+    if ssh_url(repo.url).casefold() != "git@github.com:lidefender/code.git":
+        return None
+    if not repo.head:
+        return set()
+    names = run(repo.path, "ls-tree", "--name-only", "-d", "-z", repo.head)
+    return set(filter(None, names.split("\0")))
+
+
+@dataclass(frozen=True)
+class LocalFolder:
+    path: Path
+    ignored: bool
+
+
+def local_folders(repo, tracked):
+    if tracked is None:
+        return []
+    names = sorted(p.name + "/" for p in repo.path.iterdir()
+                   if p.name not in tracked and p.name.lower() not in OUTPUT | {".git"}
+                   and not linked(p) and p.is_dir() and not os.path.lexists(p / ".git"))
+    if not names:
+        return []
+    ignored = set(run(repo.path, "check-ignore", "--no-index", "--stdin", "-z",
+                      data=paths_input(names), optional=True).split("\0"))
+    return [LocalFolder(repo.path / n, n in ignored) for n in names]
+
+
 def paths_input(names):
     return "".join(n + "\0" for n in names).encode()
 
@@ -388,14 +424,29 @@ def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
               "--ignore-submodules=none")
     items = {line[3:]: line[:2] for line in raw.split("\0") if line}
     guard_worktrees(path, items)
+    tracked = code_tracked_dirs(repo)
+    scope, skipped = [], []
+    if tracked is not None:
+        # 不遍历新项目的未跟踪内容。顶层文件和已有目录仍按原规则收集。
+        scope = ["--", ":(top,glob)*", *(":(top,literal)" + d + "/" for d in sorted(tracked))]
+        skipped = [(f.path.name + "/", "新顶层目录，请用「项目建仓」独立管理")
+                   for f in local_folders(repo, tracked) if not f.ignored]
+        for name, xy in list(items.items()):
+            top, sep, _ = name.partition("/")
+            if top not in tracked and (sep or (path / name).is_dir()):
+                if xy[0] != " ":
+                    raise Stop(f"新顶层目录有暂存改动，请先处理 · {name}")
+                del items[name]
     other = run(path, "ls-files", "-z", "--others", "--exclude-standard",
-                *["--exclude=" + d + "/" for d in sorted(OUTPUT)], "--exclude=._*")
+                *["--exclude=" + d + "/" for d in sorted(OUTPUT)], "--exclude=._*", *scope)
     for n in other.split("\0"):
+        if tracked is not None and "/" in n and n.split("/", 1)[0] not in tracked:
+            continue
         if n and not (n.endswith("/") and is_worktree(path / n)):
             items.setdefault(n, "??")
     ignored = set(run(path, "check-ignore", "--no-index", "--stdin", "-z",
                       data=paths_input(items), optional=True).split("\0")) if items else set()
-    changes, skipped = [], []
+    changes = []
     for name, xy in sorted(items.items()):
         staged = xy[0] not in " ?"
         if staged and (xy[1] != " " or (xy[0] == "D" and (path / name).exists())):

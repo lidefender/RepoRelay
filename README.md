@@ -45,6 +45,16 @@
 
 ## 在 code 下管理子仓库
 
+RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打开它所在的工作目录，点 **重新扫描**。根仓库只自动收录根级文件和当前提交中已有顶层目录下的合规改动。新顶层目录不会进入推送预览的待提交清单或拉取前快照。已暂存新目录的内容会暂停根仓库，手动核对暂存区后再同步。
+
+| 目录状态 | 同步方式 |
+| --- | --- |
+| Git 已忽略 · 非仓库 | Git 已忽略这个目录。可留在本地，或点同一行的「项目建仓」。 |
+| 新目录已跳过 · 非仓库 | 仅 RepoRelay 跳过此目录。其他 Git 工具仍可添加它，如需让 Git 也忽略，请在根仓库的 .gitignore 写入 `/目录名/`。 |
+| 独立仓库 | 单独显示分支、凭证和状态，即使被父仓库忽略也可独立同步。 |
+
+非仓库目录不能勾选，不参与「全选」、批量同步或清单导出。已有顶层目录不会自动拆分，历史提交中的文件仍会随提交推送。其他账号的同名仓库和普通项目不受这条目录规则影响。
+
 - **从 Windows 带到 Mac**。优先在 Windows 选择整个 `code` 并导出清单，已关联远端的仓库按实际路径和上游记录，多级子仓库也会保留。在 Mac 选中目标 `code` 目录后从清单恢复。标准 GitHub HTTPS 地址导出时转换为 SSH，原远端不变。
 - **只在 Mac 端匹配**。Windows 推送完成后，点 **匹配 code 子仓库**。软件查询每个已配置账号名下至多 1000 个仓库（未配置时沿用 lidefender），按 [已知的 10 个路径](lidefender-code.json) 提供同名建议。确认每项的仓库和默认分支，跨账号同名项目需手选，异名可改选，未推送的保留「暂不导出」。导出后点 **从清单恢复**。该按钮只匹配预置路径，新项目和更深层仓库可通过普通的「导出清单」带到另一台电脑。
 - **新增独立项目**。先扫描工作区，点 **项目建仓**，选择已有的项目子文件夹。可填写已有 SSH 或标准 GitHub HTTPS 地址，或选择创建个人 GitHub 私有仓库，填写 `所有者/仓库名`。推荐使用空远端。点「初始化并预览」会在原地创建 main 或沿用已有本地仓库；当前从父仓继承的忽略文件会记入子仓本机的 Git 排除文件，项目长期忽略规则请写入自己的 .gitignore。取消预览会保留本地初始化，不创建远端或推送。
@@ -57,9 +67,9 @@
 - 常规同步不会创建托管仓库、强推或解决冲突。父仓库的 .gitignore 应忽略普通独立子仓库路径。父仓库跟踪了子仓库内容时暂停父仓操作。子模块和链接目录不批量同步。
 - 扫描和新增文件发现跳过 bin、obj、build、dist、node_modules 等常见产物目录，完整清单见 [relay.py](relay.py) 的 OUTPUT。真实项目若放在这些目录里，请直接选择其仓库根目录。
 - **图片按单张计算，最大 10 MiB（10,485,760 字节，含上限）**。项目建仓、预览并推送和拉取前快照都接受 PNG、JPEG、WebP、GIF、ICO、SVG 等常见图片。按扩展名识别，不区分大小写，完整列表见 [relay.py](relay.py) 的 IMAGE_EXTENSIONS。图片仍遵守 Git 忽略、构建目录、链接和密钥排除规则。
-- 自动提交跳过 Git 忽略项、常见密钥文件、单个超过 10 MiB 的文件、其他疑似二进制、常见编译包和链接。已暂存的排除项或部分暂存会阻止该仓自动提交。规则不能识别所有密码或二进制，仍需核对预览。跳过的内容留在原机。若合并前仍有已跟踪文件改动，或远端新增路径与本地忽略文件重叠，软件会暂停该仓库。
+- 自动提交跳过 Git 忽略项、常见密钥文件（含 `.credentials.yaml` 和 `.credentials.yml`）、单个超过 10 MiB 的文件、其他疑似二进制、常见编译包和链接。已暂存的排除项或部分暂存会阻止该仓自动提交。规则不能识别所有密码或二进制，仍需核对预览。跳过的内容留在原机。若合并前仍有已跟踪文件改动，或远端新增路径与本地忽略文件重叠，软件会暂停该仓库。
 - 已提交历史会原样传输，包括其中的大文件。仓库清单仅支持常规 SSH 地址。两端应分别配置提交者姓名和邮箱，建议在项目内统一换行符规则。
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md) 和 [拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md) 和 [根目录保护规格](.scratch/reporelay-sync/root-directories.md)。
