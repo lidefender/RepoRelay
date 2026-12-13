@@ -36,6 +36,61 @@ class Local(unittest.TestCase):
         self.send(self.a)
         run(self.base, "clone", "origin.git", str(self.b))
 
+    def test_sync_both_directions(self):
+        self.pair()
+        (self.a / "remote").write_text("new")
+        self.send(self.a)
+        plan = preview(inspect(self.b), [], sync=True)
+        self.assertEqual((plan.ahead, plan.behind), (0, 1))
+        def no_push(path, *args, **kwargs):
+            self.assertNotEqual(args[0], "push")
+            return run(path, *args, **kwargs)
+        with patch("relay.run", side_effect=no_push):
+            self.assertIn("快进", publish(plan, [], "", "同步", sync=True))
+        (self.a / "remote").write_text("changed")
+        self.send(self.a)
+        (self.b / "draft").write_text("local")
+        (self.b / ".env").write_text("secret")
+        plan = preview(inspect(self.b), [], sync=True)
+        result = publish(plan, [], "", "同步本地", sync=True)
+        self.assertIn("已合并", result)
+        self.assertIn("已同步并核对", result)
+        origin = self.base / "origin.git"
+        self.assertEqual(run(origin, "show", "HEAD:draft"), "local")
+        self.assertEqual(run(origin, "show", "HEAD:remote"), "changed")
+        self.assertEqual(run(origin, "rev-parse", "HEAD"), inspect(self.b).head)
+        self.assertFalse(run(origin, "ls-tree", "HEAD", ".env"))
+        plan = preview(inspect(self.b), [], sync=True)
+        self.assertEqual((plan.ahead, plan.behind, plan.changes), (0, 0, ()))
+        self.assertEqual(publish(plan, [], "", "同步", sync=True), "已是最新")
+
+    def test_sync_preview_races_and_rejection(self):
+        self.pair()
+        before = inspect(self.b)
+        (self.b / "local").write_text("before")
+        plan = preview(before, [], sync=True)
+        (self.b / "local").write_text("later")
+        with self.assertRaisesRegex(Stop, "预览后"):
+            publish(plan, [], "", "同步", sync=True)
+        (self.a / "remote").write_text("other")
+        self.send(self.a)
+        with self.assertRaisesRegex(Stop, "远端已更新"):
+            publish(plan, [], "", "同步", sync=True)
+        self.assertEqual(inspect(self.b), before)
+        plan = preview(before, [], sync=True)
+        def reject(path, *args, **kwargs):
+            if args[0] == "push":
+                raise Stop("拒绝推送")
+            return run(path, *args, **kwargs)
+        with patch("relay.run", side_effect=reject), self.assertRaisesRegex(Stop, "已保留.*拒绝推送"):
+            publish(plan, [], "", "同步", sync=True)
+        head = inspect(self.b).head
+        self.assertEqual(run(self.b, "show", "HEAD:local"), "later")
+        retry = preview(inspect(self.b), [], sync=True)
+        self.assertEqual((retry.ahead, retry.behind), (2, 0))
+        publish(retry, [], "", "同步", sync=True)
+        self.assertEqual(run(self.base / "origin.git", "rev-parse", "HEAD"), head)
+
     def test_preview_and_sync(self):
         p = self.a
         (p / ".gitignore").write_text("ignore\nchild/\n")
