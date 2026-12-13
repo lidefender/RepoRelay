@@ -127,6 +127,36 @@ class Catalog(unittest.TestCase):
         with self.assertRaisesRegex(Stop, "变化"):
             catalog.restore(self.root, book, {entry:self.key}, lambda *a: None)
 
+    def test_discover_registers_once_and_preserves_existing_mappings(self):
+        def repo(name, url):
+            return SimpleNamespace(path=self.root / name, url=url)
+        candidates = [repo("tools/utility", "ssh://git@ssh.github.com:443/alice/utility.git"),
+                      repo("second", "git@github.com:Bob/second.git"),
+                      repo("dup", "https://github.com/alice/other-name"),
+                      repo("中文目录", "git@github.com:alice/wrong.git"),
+                      repo("outside", "https://example.invalid/other/project"),
+                      repo("bad", "https://secret@github.com/alice/bad.git")]
+        repos = {r.path:r for r in candidates}
+        book = catalog.load(self.file)
+        self.assertEqual(catalog.discover(self.root, None, repos), (None, []))
+        self.assertEqual(catalog.discover(self.root, book, repos)[0], book)
+        repos[self.root] = repo(".", "https://github.com/lidefender/code")
+        with patch("catalog.os.replace", wraps=os.replace) as write:
+            new, messages = catalog.discover(self.root, book, repos)
+            self.assertEqual(len(new.entries), len(book.entries) + 2)
+            self.assertIn("未重复添加", str(messages))
+            self.assertIn("未覆盖", str(messages))
+            self.assertNotIn("secret", str(messages))
+            again, _ = catalog.discover(self.root, new, repos)
+            self.assertEqual(again, new)
+            write.assert_called_once()
+        self.assertEqual(json.loads(new.raw)["alice"]["extra"], {"keep": 1})
+        self.assertNotIn("secret", new.raw.decode())
+        self.assertEqual(json.loads(new.raw)["Bob"]["repositories"]["second"], "https://github.com/Bob/second")
+        with self.assertRaisesRegex(Stop, "变动"):
+            catalog.discover(self.root, book, repos)
+        self.assertEqual(self.file.read_bytes(), new.raw)
+
     def test_register_after_publish(self):
         old = self.file.read_bytes()
         repo = SimpleNamespace(path=self.root / "tools/Example", url="git@github.com:Alice/new-name.git")

@@ -279,7 +279,8 @@ def pull(repo, children, key=""):
         if inspect(path) != repo:
             raise Stop("快照后仓库状态变化，请重新扫描")
         target = fetch(repo, key)
-        return prefix + integrate(repo, target, children)
+        result, _ = integrate(repo, target, children)
+        return prefix + result
     except MergeConflict as exc:
         raise MergeConflict(prefix + str(exc)) from exc
     except (Stop, OSError) as exc:
@@ -294,7 +295,7 @@ def integrate(repo, target, children):
     left, right = map(int, run(path, "rev-list", "--left-right", "--count",
                               f"{repo.head}...{target}").split())
     if not right:
-        return f"本地领先 {left} 个提交" if left else "已是最新"
+        return (f"本地领先 {left} 个提交" if left else "已是最新"), repo.head
     if left and not run(path, "merge-base", repo.head, target, optional=True):
         raise Stop("两端没有共同历史，未自动合并，请核对远端和分支")
 
@@ -329,10 +330,10 @@ def integrate(repo, target, children):
         parents = run(path, "show", "-s", "--format=%P", head).split()
         if parents != [repo.head, target]:
             raise Stop("合并提交的父节点不匹配，请手动核对")
-        return f"已合并远端 {right} 个提交 · {head[:8]}"
+        return f"已合并远端 {right} 个提交 · {head[:8]}", head
     if head != target:
         raise Stop("更新后 HEAD 不匹配，请手动检查")
-    return f"已快进 {right} 个提交 · {target[:8]}"
+    return f"已快进 {right} 个提交 · {target[:8]}", head
 
 
 def reason(path, name, deleted, key):
@@ -415,6 +416,7 @@ class Plan:
     tree: str
     changes: tuple
     skipped: tuple
+    behind: int = 0
 
 
 def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
@@ -480,16 +482,27 @@ def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
     return Plan(repo, upstream, ahead, staged_tree, tree, tuple(changes), tuple(skipped))
 
 
-def preview(repo, children, key=""):
+def preview(repo, children, key="", *, sync=False):
     if inspect(repo.path) != repo:
         raise Stop("仓库已变化，请重新扫描")
     upstream = fetch(repo, key, allow_new=True)
-    if upstream and (not repo.head or run(repo.path, "rev-list", "-1", upstream, "--not", repo.head)):
-        raise Stop("远端有未整合的提交，请先拉取或手动合并")
-    ahead = int(run(repo.path, "rev-list", "--count", repo.head,
-                    *(["--not", upstream] if upstream else []))) if repo.head else 0
+    behind = 0
+    if upstream:
+        if not repo.head:
+            raise Stop("远端已有提交，本地尚无提交，请先克隆或手动整合")
+        ahead, behind = map(int, run(repo.path, "rev-list", "--left-right", "--count",
+                                    f"{repo.head}...{upstream}").split())
+        if behind and not sync:
+            raise Stop("远端有未整合的提交，请先拉取或手动合并")
+        if behind:
+            check_children(repo.path, children, upstream)
+            if ahead and not run(repo.path, "merge-base", repo.head, upstream, optional=True):
+                raise Stop("两端没有共同历史，请核对远端和分支")
+    else:
+        ahead = int(run(repo.path, "rev-list", "--count", repo.head)) if repo.head else 0
     with tempfile.TemporaryDirectory() as tmp:
-        return snapshot(repo, children, key, Path(tmp) / "index", upstream, ahead)
+        plan = snapshot(repo, children, key, Path(tmp) / "index", upstream, ahead)
+        return replace(plan, behind=behind)
 
 
 def commit_snapshot(plan, index, message):
@@ -508,12 +521,16 @@ def commit_snapshot(plan, index, message):
     return head
 
 
-def publish(plan, children, key, message):
+def publish(plan, children, key, message, *, sync=False):
     repo = plan.repo
     path = repo.path
     if inspect(path) != repo:
         raise Stop("分支、提交或远端已变化，请重新扫描")
-    if not plan.changes and not plan.ahead:
+    if plan.behind and not sync:
+        raise Stop("有待合并的远端提交，请先同步")
+    if not plan.changes and not plan.ahead and not plan.behind:
+        if sync:
+            return "已是最新" if repo.head else "空仓库，无需同步"
         return f"无需推送 · 已排除 {len(plan.skipped)} 项"
     if fetch(repo, key, allow_new=True) != plan.upstream:
         raise Stop("远端已更新，请重新预览")
@@ -521,21 +538,33 @@ def publish(plan, children, key, message):
     with tempfile.TemporaryDirectory() as tmp:
         index = Path(tmp) / "index"
         current = snapshot(repo, children, key, index, plan.upstream, plan.ahead)
-        if current != plan:
+        if current != replace(plan, behind=0):
             raise Stop("预览后文件或暂存区变化，请重新预览")
         if plan.changes:
             head = commit_snapshot(plan, index, message)
-    updated = inspect(path)
-    if (updated.remote, updated.url, updated.branch, updated.target, updated.head) != (
-            repo.remote, repo.url, repo.branch, repo.target, head):
+    notes = []
+    if sync and plan.changes:
+        notes.append(f"本地快照 {head[:8]}")
+    if plan.behind:
+        try:
+            result, head = integrate(replace(repo, head=head), plan.upstream, children)
+            notes.append(result)
+        except (Stop, OSError) as exc:
+            error = MergeConflict if isinstance(exc, MergeConflict) else Stop
+            raise error(" · ".join([*notes, str(exc)])) from exc
+    if inspect(path) != replace(repo, head=head):
         raise Stop("推送前仓库已变化，保留本地提交")
     try:
         ref = "refs/heads/" + repo.target
-        run(path, "push", "--no-follow-tags", "--recurse-submodules=no",
-            repo.remote, f"{head}:{ref}", key=key)
+        if head != plan.upstream:
+            run(path, "push", "--no-follow-tags", "--recurse-submodules=no",
+                repo.remote, f"{head}:{ref}", key=key)
         tip = run(path, "ls-remote", "--refs", repo.remote, ref, key=key).split()
         if not tip or tip[0] != head:
             raise Stop("远端提交校验未通过")
+        if inspect(path) != replace(repo, head=head):
+            raise Stop("核验期间本地仓库已变化，请重新扫描")
     except Stop as e:
-        raise Stop(f"本地提交 {head[:8]} 已保留 · {e}")
-    return f"已推送并核对 {head[:8]} · 排除 {len(plan.skipped)} 项"
+        raise Stop(" · ".join([*notes, f"本地提交 {head[:8]} 已保留", str(e)])) from e
+    action = "已同步并核对" if sync else "已推送并核对"
+    return " · ".join([*notes, f"{action} {head[:8]}", f"排除 {len(plan.skipped)} 项"])

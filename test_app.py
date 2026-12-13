@@ -85,7 +85,38 @@ class Desktop(unittest.TestCase):
         if os.environ.get("RELAY_SCREENSHOT"):
             self.w.grab().save(os.environ["RELAY_SCREENSHOT"])
 
+    def test_sync_cancel_and_initial_push(self):
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.synchronize()
+            self.wait()
+            self.assertIn("source", dlg.call_args.args[3])
+        self.assertFalse(run(self.p, "ls-files"))
+        self.assertFalse(run(self.base / "remote", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.dialog_click("确认同步")
+        self.w.synchronize()
+        self.wait()
+        self.assertIn("已同步并核对", self.w.details.toPlainText())
+        self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+
+    def test_sync_conflict_summary(self):
+        self.conflict_batch(sync=True)
+
+    def test_sync_partial_preview_failure(self):
+        bad = self.root / "无远端项目"
+        run(bad, "remote", "add", "origin", str(self.base / "missing.git"))
+        self.w.rescan()
+        self.wait()
+        with patch("app.confirm", return_value="同步") as dlg:
+            self.w.synchronize()
+            self.wait()
+            self.assertIn("【无远端项目】跳过", dlg.call_args.args[3])
+        self.assertIn("本次同步共 1 个仓库未完成", self.w.details.toPlainText())
+        self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+
     def test_pull_conflict_summary(self):
+        self.conflict_batch(sync=False)
+
+    def conflict_batch(self, sync):
         from PySide6.QtWidgets import QTextEdit
         run(self.p, "add", "source")
         run(self.p, "commit", "-m", "base")
@@ -101,8 +132,16 @@ class Desktop(unittest.TestCase):
         (self.p / "source").write_text("local")
         self.w.rescan()
         self.wait()
-        self.w.download()
-        self.wait()
+        if sync:
+            with patch("app.confirm", return_value="一次确认") as confirm:
+                self.w.synchronize()
+                self.wait()
+                confirm.assert_called_once()
+                self.assertIn("待拉取 1", confirm.call_args.args[3])
+            self.assertEqual(run(self.base / "remote", "show", "main:source"), "remote")
+        else:
+            self.w.download()
+            self.wait()
         self.assertEqual((good / "source").read_text(), "remote")
         self.assertEqual(self.w.selected(), [good])
         dlg = self.gui.activeModalWidget()
@@ -243,6 +282,85 @@ class Desktop(unittest.TestCase):
             self.wait()
         self.assertEqual(catalog.load(file).entries[0].name, "项目一")
         self.assertIn("已登记", self.w.details.toPlainText())
+
+    def test_ignore_and_restore(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QTableWidget
+        import catalog
+        self.w.table.cellWidget(self.w.rows[self.p], 5).click()
+        self.wait()
+        self.assertNotIn(self.p, self.w.rows)
+        self.assertIn(self.p, self.w.boundaries)
+        self.assertNotIn(self.p, self.w.selected())
+        run(self.p, "remote", "set-url", "origin", "git@github.com:alice/test.git")
+        file = self.root / catalog.FILENAME
+        file.write_text('{"alice":{"repositories":{"missing":"https://github.com/alice/second"}}}')
+        keep = file.read_bytes()
+        self.w.rescan()
+        self.wait()
+        missing = self.root / "missing"
+        self.w.table.cellWidget(self.w.catalog_rows[missing], 5).click()
+        self.wait()
+        self.assertEqual(keep, file.read_bytes())
+        other = self.base / "other"
+        other.mkdir()
+        self.w.open_folder(other)
+        self.wait()
+        self.assertFalse(self.w.ignored)
+        self.w.close()
+        self.w = app.Window(str(self.root), QSettings(str(self.base / "ui.ini"), QSettings.IniFormat))
+        self.addCleanup(self.w.close)
+        self.w.show()
+        self.wait()
+        self.assertEqual(self.w.ignored, {self.p, missing})
+        self.assertFalse(self.w.missing)
+        self.assertFalse(self.w.restore_button.isVisible())
+        self.assertEqual(keep, file.read_bytes())
+        self.assertEqual((self.p / "source").read_text(), "source")
+        def restore_both(dlg):
+            table = dlg.findChild(QTableWidget)
+            for row in range(table.rowCount()):
+                table.item(row, 0).setCheckState(Qt.Checked)
+        self.dialog_click("恢复显示", restore_both)
+        self.w.ignored_button.click()
+        self.wait()
+        self.assertEqual(self.w.selected(), [self.p])
+        self.assertIn(missing, self.w.missing)
+        self.assertFalse(missing.exists())
+        self.assertIn("已按本地远端配置登记", self.w.details.toPlainText())
+        self.assertEqual(len(catalog.load(file).entries), 2)
+
+    def test_ignore_keeps_other_projects_unchecked(self):
+        self.w.select(False)
+        self.w.ignore_project(self.root / "无远端项目")
+        self.wait()
+        self.assertFalse(self.w.selected())
+        with patch("project_ui.ignored_projects", return_value=set(self.w.ignored)):
+            self.w.manage_ignored()
+            self.wait()
+        self.assertFalse(self.w.selected())
+        self.assertIn(self.p, self.w.repos)
+
+    def test_ignored_missing_filtered_in_both_import_formats(self):
+        import catalog
+        import json
+        file = self.root / catalog.FILENAME
+        file.write_text('{"alice":{"repositories":{"missing":"https://github.com/alice/project"}}}')
+        self.w.rescan()
+        self.wait()
+        self.w.ignore_project(self.root / "missing")
+        self.wait()
+        legacy = self.base / "legacy.json"
+        legacy.write_text(json.dumps([dict(path="missing", branch="main", url="git@github.com:alice/project.git")]))
+        for target in (legacy, file):
+            with patch("app.QFileDialog.getOpenFileName", return_value=(str(target), "")), patch.object(
+                    self.w, "warn") as warn, patch("project_ui.restore_choices") as old, patch(
+                    "project_ui.catalog_choices") as current:
+                self.w.load_manifest()
+                warn.assert_called_once()
+                old.assert_not_called()
+                current.assert_not_called()
+        self.assertFalse((self.root / "missing").exists())
 
     def test_profile_matching(self):
         import json

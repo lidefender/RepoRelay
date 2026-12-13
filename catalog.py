@@ -148,10 +148,12 @@ def state(root, entry):
     raise Stop("目录非空，未覆盖")
 
 
-def assess(root, book):
+def assess(root, book, ignored=()):
     """离线分类，单个路径异常不会妨碍其他仓库。"""
     result = {}
     for entry in book.entries:
+        if entry.target(root) in ignored:
+            continue
         try:
             status = state(root, entry)
         except (Stop, OSError) as exc:
@@ -210,34 +212,40 @@ def restore(root, book, keys, notify):
     batch(targets, action, done)
 
 
-def register(root, repo, expected):
-    """只在项目推送核实后调用。保留不识别的元数据和其他账号。"""
-    file = root / FILENAME
-    if read_raw(file) != expected:
-        raise Stop("清单已被其他操作修改，未覆盖")
+def _groups(expected):
     if expected is None:
-        data = {"lidefender": {"repositories": {"code": "https://github.com/lidefender/code"},
+        return {"lidefender": {"repositories": {"code": "https://github.com/lidefender/code"},
                                "locations": {"code": "root"}}}
-    else:
-        data, _ = parse(expected)
+    return parse(expected)[0]
+
+
+def _add(data, root, repo, slug):
     name = repo.path.relative_to(root).as_posix()
-    slug = slug_for(repo.url)
+    manifest.validate_path(name)
+    if name == "." or slug.casefold() == ROOT or (name, slug.casefold()) in SPECIAL:
+        raise Stop("项目路径与特殊目录冲突")
+    for account in data.values():
+        mapping = account["repositories"]
+        for existing, address in mapping.items():
+            same = manifest.same_remote(address, repo.url)
+            if existing == name and same:
+                return False
+            if unicodedata.normalize("NFC", existing).casefold() == unicodedata.normalize("NFC", name).casefold():
+                raise Stop("清单中同一目录已指向其他仓库，未覆盖")
+            if same:
+                raise Stop(f"清单中此地址已登记在 {existing}，未重复添加")
     owner = slug.split("/")[0]
     login = next((k for k in data if k.casefold() == owner.casefold()), owner)
     group = data.setdefault(login, {"repositories": {}})
-    repos = group["repositories"]
-    for account in data.values():
-        mapping = account["repositories"]
-        if name in mapping:
-            if manifest.same_remote(mapping[name], repo.url):
-                return "地址清单已有相同记录"
-            raise Stop("清单中同一目录已指向其他仓库，未覆盖")
-    repos[name] = "https://github.com/" + slug
+    group["repositories"][name] = "https://github.com/" + slug
     group["updated"] = date.today().isoformat()
+    return True
+
+
+def _write(root, data, expected):
+    file = root / FILENAME
     content = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     _, entries = parse(content)
-    if not any(e.target(root) == repo.path and e.location == "child" for e in entries):
-        raise Stop("项目路径与特殊目录冲突")
     temp = tempfile.NamedTemporaryFile(dir=root, delete=False, prefix=".reporelay-", suffix=".tmp")
     tmp = Path(temp.name)
     try:
@@ -248,4 +256,45 @@ def register(root, repo, expected):
         os.replace(tmp, file)
     finally:
         tmp.unlink(missing_ok=True)
-    return f"已登记 {name} 到 {FILENAME}，请随根仓库同步"
+    return Book(file, content, entries)
+
+
+def register(root, repo, expected):
+    """项目发布核验后的登记，同时复用扫描登记的冲突检查。"""
+    if read_raw(root / FILENAME) != expected:
+        raise Stop("清单已被其他操作修改，未覆盖")
+    data = _groups(expected)
+    if not _add(data, root, repo, slug_for(repo.url)):
+        return "地址清单已有相同记录"
+    _write(root, data, expected)
+    return f"已登记 {repo.path.relative_to(root).as_posix()} 到 {FILENAME}，请随根仓库同步"
+
+
+def discover(root, book, repos):
+    """只在已配置的工作区补录。扫描只核对本地 Git 配置，所有新增项一次写回。"""
+    root_repo = repos.get(root)
+    code = root_repo and manifest.same_remote(root_repo.url, "git@github.com:lidefender/code.git")
+    if book is None and not code:
+        return None, []
+    if book and any(e.location == "root" for e in book.entries) and not code:
+        return book, ["根仓库与清单不匹配，未自动登记"]
+    expected = book.raw if book else None
+    data = _groups(expected)
+    added, messages = [], []
+    for path, repo in sorted(repos.items()):
+        if path == root or not path.is_relative_to(root):
+            continue
+        try:
+            slug = slug_for(repo.url)
+        except Stop:
+            continue
+        name = path.relative_to(root).as_posix()
+        try:
+            if _add(data, root, repo, slug):
+                added.append(name)
+        except Stop as exc:
+            messages.append(f"【{name}】未登记 · {exc}")
+    if added:
+        book = _write(root, data, expected)
+        messages.append(f"已按本地远端配置登记 {len(added)} 个项目到 {FILENAME}，未联网核验 · " + "、".join(added))
+    return book, messages

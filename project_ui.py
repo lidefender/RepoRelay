@@ -254,3 +254,30 @@ def catalog_choices(parent, entries, *, single=False):
     update()
     if dlg.exec():
         return choices()
+
+
+def ignored_projects(parent, paths):
+    dlg, layout = dialog(parent, "已忽略项目",
+        "只对本机当前工作目录生效。勾选后恢复到主列表，不会克隆、提交或推送。")
+    dlg.resize(760, 470)
+    table = QTableWidget(len(paths), 2)
+    table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    table.setHorizontalHeaderLabels(["项目", "本机路径"])
+    table.setColumnWidth(0, 235)
+    table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+    table.verticalHeader().setVisible(False)
+    for i, path in enumerate(paths):
+        item = QTableWidgetItem(parent.name(path))
+        item.setCheckState(Qt.Unchecked)
+        table.setItem(i, 0, item)
+        location = QTableWidgetItem(str(path))
+        location.setToolTip(str(path))
+        table.setItem(i, 1, location)
+    layout.addWidget(table)
+    restore = actions(dlg, layout, "恢复显示")
+    restore.setEnabled(False)
+
+    def checked():
+        return {p for i, p in enumerate(paths) if table.item(i, 0).checkState() == Qt.Checked}
+    table.itemChanged.connect(lambda: restore.setEnabled(bool(checked())))
+    return checked() if dlg.exec() else set()
