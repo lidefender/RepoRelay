@@ -121,7 +121,7 @@ class Window(QMainWindow):
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.6.0"), None,
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.6.1"), None,
              button("项目建仓", self.make_project), button("匹配 code 子仓库", self.match_code),
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))

@@ -68,6 +68,43 @@ class Local(unittest.TestCase):
         self.assertEqual((self.b / "-[x]' 空格").read_text(encoding="utf-8"), "更新")
         self.assertEqual(pull(inspect(self.b), []), "已是最新")
 
+    def test_image_push_and_pull_snapshot(self):
+        name = "ds-harness-remote-main/apps/android/assets/splash-brand-dark.png"
+        icon = self.a / name
+        icon.parent.mkdir(parents=True)
+        png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+        icon.write_bytes(png)
+        run(self.a, "add", name)
+        (self.a / "landing.WEBP").write_bytes(b"RIFF\x10\0\0\0WEBP")
+        (self.a / ".git/info/exclude").write_text("ignored.png\n")
+        (self.a / "ignored.png").write_bytes(png)
+        (self.a / "font.otf").write_bytes(b"OTTO\0")
+        (self.a / "secret.png").write_bytes(png + b"-----BEGIN OPENSSH PRIVATE KEY-----")
+        plan = preview(inspect(self.a), [])
+        self.assertEqual(dict(plan.changes), {name: "新增", "landing.WEBP": "新增"})
+        self.assertEqual(dict(plan.skipped), {"font.otf": "疑似二进制", "secret.png": "私钥内容"})
+        publish(plan, [], "", "图片资源")
+        run(self.base, "clone", "origin.git", str(self.b))
+        self.assertEqual((self.b / name).read_bytes(), png)
+        (self.b / name).write_bytes(png + b"updated")
+        self.assertIn("本地快照", pull(inspect(self.b), []))
+        self.assertEqual(run(self.b, "rev-parse", "HEAD:" + name), run(self.b, "hash-object", name))
+        (self.b / name).unlink()
+        self.assertEqual(dict(preview(inspect(self.b), []).changes), {name: "删除"})
+
+    def test_image_size_limit(self):
+        from relay import reason
+        limit = 10 * 1024 * 1024
+        image = self.a / "icon.PNG"
+        with image.open("wb") as stream:
+            stream.write(b"\x89PNG\r\n\x1a\n")
+            stream.truncate(limit)
+        self.assertEqual(reason(self.a, image.name, False, ""), "")
+        self.assertIn("密钥", reason(self.a, image.name, False, str(image)))
+        with image.open("ab") as stream:
+            stream.write(b"x")
+        self.assertEqual(reason(self.a, image.name, False, ""), "超过 10 MiB")
+
     def test_changes_after_preview(self):
         self.pair()
         f = self.a / "a.txt"

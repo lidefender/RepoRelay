@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 
 MAX_SIZE = 10 * 1024 * 1024
+IMAGE_EXTENSIONS = {".png", ".apng", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".avif",
+                    ".bmp", ".tif", ".tiff", ".ico", ".icns", ".heic", ".heif", ".svg", ".svgz"}
 OUTPUT = {".venv", "node_modules", "__pycache__", "bin", "obj", "build", "dist",
           ".vs", ".idea", ".gradle", "target", ".pytest_cache", ".next", "out"}
 BINARY = {".exe", ".dll", ".obj", ".so", ".dylib", ".pdb", ".o", ".class", ".pyc",
@@ -358,7 +360,8 @@ def reason(path, name, deleted, key):
         sample = stream.read(8192)
     if b"PRIVATE KEY-----" in sample or sample.startswith(b"PuTTY-User-Key-File-"):
         return "私钥内容"
-    if b"\x00" in sample:
+    # 图片仅豁免二进制判断，仍须通过上面的大小、路径和私钥检查。
+    if b"\x00" in sample and file.suffix.lower() not in IMAGE_EXTENSIONS:
         return "疑似二进制"
     return ""
 
