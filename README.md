@@ -39,6 +39,8 @@
 
 ## 一键同步与项目忽略
 
+同一层的独立仓库最多 8 个并行处理。父子仓库仍分层执行，同步和推送时先处理子仓库。清单核对与操作后的状态刷新也会并行。无改动的已提交仓库省去临时索引复制，每次预览仍向远端获取分支状态。实际用时受网络、磁盘和仓库大小影响。
+
 勾选要处理的仓库，点 **一键同步**。软件先获取各仓库远端分支的状态，在一次预览里列出本地改动、排除项、已有待推提交和待拉提交。点 **确认同步** 后逐仓复核。取消预览不会提交、合并或推送。预览后本地分支、待提交内容或远端提交发生变化时，请重新预览。
 
 - 有合规改动时先提交本地快照。只有远端领先时快进，本地领先时普通推送。两端都有新提交时先合并，成功后推送并核对远端分支。空远端可以接收首次提交。已同步的仓库无需操作。
@@ -104,4 +106,4 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md) 和 [同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md) 和 [性能规格](.scratch/reporelay-sync/performance.md)。

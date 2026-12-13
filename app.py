@@ -131,7 +131,7 @@ class Window(QMainWindow):
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
         self.match_button = button("匹配 code 子仓库", self.match_code)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.9.0"), None,
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.10.0"), None,
              button("项目建仓", self.make_project), self.match_button,
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
@@ -578,16 +578,15 @@ class Window(QMainWindow):
             return fn(repos[path], children, identities[path])
         is_preview = title in ("预览", "同步预览")
         preview_failures = sum(isinstance(v, Exception) for v in self.events.values()) if title == "同步" else 0
+        def refresh(path, updated):
+            previous = repos[path]
+            if (not isinstance(updated, Exception) and updated.branch == previous.branch
+                    and updated.url == previous.url):
+                repos[path] = updated
         def task(emit):
             batch(paths, action, emit, reverse=title in ("推送", "同步"))
             if not is_preview:
-                for path in paths:
-                    try:
-                        updated = inspect(path)
-                        if updated.branch == repos[path].branch and updated.url == repos[path].url:
-                            repos[path] = updated
-                    except (OSError, Stop):
-                        pass
+                batch(paths, inspect, refresh)
         def done():
             self.repos.update(repos)
             if is_preview:

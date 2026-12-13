@@ -6,12 +6,13 @@ import os
 import re
 import tempfile
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
 import manifest
-from relay import Stop, batch, inside_worktree, linked, run, ssh_url
+from relay import MAX_WORKERS, Stop, batch, inside_worktree, linked, run, ssh_url
 
 FILENAME = "github-仓库地址.json"
 ROOT = "lidefender/code"
@@ -150,16 +151,14 @@ def state(root, entry):
 
 def assess(root, book, ignored=()):
     """离线分类，单个路径异常不会妨碍其他仓库。"""
-    result = {}
-    for entry in book.entries:
-        if entry.target(root) in ignored:
-            continue
+    entries = [e for e in book.entries if e.target(root) not in ignored]
+    def classify(entry):
         try:
-            status = state(root, entry)
+            return state(root, entry)
         except (Stop, OSError) as exc:
-            status = f"需要核对 · {exc}"
-        result[entry] = status
-    return result
+            return f"需要核对 · {exc}"
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        return dict(zip(entries, pool.map(classify, entries)))
 
 
 def _clone(root, entry, key):
@@ -209,7 +208,7 @@ def restore(root, book, keys, notify):
         if isinstance(value, Exception):
             failed.add(path)
         notify(path, value)
-    batch(targets, action, done)
+    batch(targets, action, done, workers=4)
 
 
 def _groups(expected):

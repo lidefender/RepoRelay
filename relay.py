@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 MAX_SIZE = 10 * 1024 * 1024
+MAX_WORKERS = 8
 IMAGE_EXTENSIONS = {".png", ".apng", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".avif",
                     ".bmp", ".tif", ".tiff", ".ico", ".icns", ".heic", ".heif", ".svg", ".svgz"}
 OUTPUT = {".venv", "node_modules", "__pycache__", "bin", "obj", "build", "dist",
@@ -104,9 +105,9 @@ def scan(root, *, worktrees=None):
     return repos, errors
 
 
-def batch(paths, action, notify, *, reverse=False):
+def batch(paths, action, notify, *, reverse=False, workers=MAX_WORKERS):
     # 每层并发，避免父子同时写。每项都独立报告错误。
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for level in sorted({len(p.parts) for p in paths}, reverse=reverse):
             jobs = {pool.submit(action, p): p for p in paths if len(p.parts) == level}
             for job in as_completed(jobs):
@@ -185,7 +186,10 @@ def inspect(path, *, pending_url=""):
         raise Stop("子模块、关联工作树、链接或仓库已移动")
     if inside_worktree(path.parent):
         raise Stop("仓库位于关联工作树内，已忽略")
-    if run(path, "rev-parse", "--show-prefix"):
+    # 同一次查询中读取根目录前缀和 HEAD。尚无提交时 -q 返回 1，单独核对前缀。
+    info = run(path, "rev-parse", "--show-prefix", "--verify", "-q", "HEAD", optional=True)
+    prefix, _, head = info.rpartition("\n")
+    if prefix or (not info and run(path, "rev-parse", "--show-prefix")):
         raise Stop("仓库根目录变更")
     for name in ("MERGE_HEAD", "rebase-apply", "rebase-merge", "CHERRY_PICK_HEAD",
                  "BISECT_START", "REVERT_HEAD", "sequencer", "index.lock"):
@@ -197,22 +201,35 @@ def inspect(path, *, pending_url=""):
     if not ref.startswith("refs/heads/"):
         raise Stop("游离 HEAD，请先切换到本地分支")
     branch = ref[11:]
-    remote = run(path, "config", "--get", f"branch.{branch}.remote", optional=True)
-    merge = run(path, "config", "--get-all", f"branch.{branch}.merge", optional=True)
+    # 不读取不相关的凭证配置。Git 对单值取最后一项，多值 merge 必须全部检查。
+    settings = {}
+    raw = run(path, "config", "--null", "--get-regexp",
+              r"^(branch\..*\.(remote|merge)|remote\..*\.mirror)$", optional=True)
+    for record in raw.split("\0"):
+        if record:
+            name, _, value = record.partition("\n")
+            settings.setdefault(name, []).append(value)
+    remote = settings.get(f"branch.{branch}.remote", [""])[-1]
+    merge = "\n".join(settings.get(f"branch.{branch}.merge", []))
     if not remote and not merge:
         remote, merge = "origin", ref
     if pending_url and not run(path, "remote") and remote == "origin" and merge == ref:
-        head = run(path, "rev-parse", "--verify", "-q", "HEAD", optional=True)
         return Repo(path, branch, remote, branch, pending_url, head)
     if (not remote or remote.startswith(("-", ".")) or not merge.startswith("refs/heads/")
-            or "\n" in merge or remote not in run(path, "remote").splitlines()):
+            or "\n" in merge or "\n" in remote):
         raise Stop("请配置上游分支或 origin")
-    url = run(path, "remote", "get-url", "--all", remote)
+    # get-url 同时验证远端存在，保留 Git 对 insteadOf 和 pushInsteadOf 的展开。
+    try:
+        url = run(path, "remote", "get-url", "--all", remote)
+    except Stop as exc:
+        if "No such remote" in str(exc):
+            raise Stop("请配置上游分支或 origin") from exc
+        raise
     pushurl = run(path, "remote", "get-url", "--push", "--all", remote)
-    if not url or "\n" in url or url != pushurl or run(
-            path, "config", "--bool", f"remote.{remote}.mirror", optional=True) == "true":
+    mirror = f"remote.{remote}.mirror"
+    if not url or "\n" in url or url != pushurl or (
+            mirror in settings and run(path, "config", "--bool", mirror) == "true"):
         raise Stop("多地址、推拉地址不同或镜像仓库，请单独处理")
-    head = run(path, "rev-parse", "--verify", "-q", "HEAD", optional=True)
     return Repo(path, branch, remote, merge[11:], url, head)
 
 
@@ -276,7 +293,8 @@ def pull(repo, children, key=""):
             notes.append(f"跳过 {len(plan.skipped)} 项")
     prefix = "".join(note + " · " for note in notes)
     try:
-        if inspect(path) != repo:
+        # 无提交时 snapshot 已在返回前复核，提交后还需检查钩子与索引操作。
+        if plan.changes and inspect(path) != repo:
             raise Stop("快照后仓库状态变化，请重新扫描")
         target = fetch(repo, key)
         result, _ = integrate(repo, target, children)
@@ -292,6 +310,8 @@ def integrate(repo, target, children):
     if inspect(path) != repo:
         raise Stop("拉取期间仓库变化，请重新扫描")
     check_children(path, children, target)
+    if repo.head == target:
+        return "已是最新", target
     left, right = map(int, run(path, "rev-list", "--left-right", "--count",
                               f"{repo.head}...{target}").split())
     if not right:
@@ -462,6 +482,12 @@ def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
         else:
             changes.append((name, "删除" if "D" in xy else "新增" if xy in ("??", "A ") else "修改"))
     staged_tree = run(path, "write-tree")
+    if not changes and repo.head:
+        # 无需复制整个索引。保留暂存树和基准树的独立校验，检测扫描期间的暂存操作。
+        tree = run(path, "rev-parse", "--verify", repo.head + "^{tree}")
+        if tree != staged_tree or inspect(path, pending_url=pending_url) != repo:
+            raise Stop("工作区或暂存区已变化，请重新扫描")
+        return Plan(repo, upstream, ahead, staged_tree, tree, (), tuple(skipped))
     run(path, "read-tree", repo.head or "--empty", index=index)
     # 删除文件后可能原地建了同名目录，不能让 git add 递归收进排除项。
     deleted = [n for n, op in changes if op == "删除"]
@@ -487,7 +513,9 @@ def preview(repo, children, key="", *, sync=False):
         raise Stop("仓库已变化，请重新扫描")
     upstream = fetch(repo, key, allow_new=True)
     behind = 0
-    if upstream:
+    if upstream == repo.head:
+        ahead = 0
+    elif upstream:
         if not repo.head:
             raise Stop("远端已有提交，本地尚无提交，请先克隆或手动整合")
         ahead, behind = map(int, run(repo.path, "rev-list", "--left-right", "--count",

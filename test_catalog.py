@@ -75,6 +75,21 @@ class Catalog(unittest.TestCase):
             self.assertEqual(inspect(path).url, entry.url)
         self.assertEqual(set(catalog.assess(self.root, book).values()), {catalog.MATCH})
 
+    def test_parallel_check_keeps_order_and_checks_origin(self):
+        book = catalog.load(self.file)
+        child, root, sibling = book.entries
+        run(self.root, "init", "-b", "main")
+        run(self.root, "remote", "add", "origin", child.url)
+        run(self.root, "remote", "add", "upstream", root.url)
+        run(self.root, "config", "branch.main.remote", "upstream")
+        run(self.root, "config", "branch.main.merge", "refs/heads/main")
+        self.assertEqual(inspect(self.root).url, root.url)
+        states = catalog.assess(self.root, book)
+        self.assertEqual(tuple(states), book.entries)
+        self.assertIn("不匹配", states[root])
+        self.assertEqual(states[child], catalog.MISSING)
+        self.assertEqual(states[sibling], catalog.MISSING)
+
     def test_validation(self):
         good = "https://github.com/alice/X"
         def item(name, url=good):

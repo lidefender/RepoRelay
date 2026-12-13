@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -35,6 +36,72 @@ class Local(unittest.TestCase):
         (self.a / "a.txt").write_text("v1")
         self.send(self.a)
         run(self.base, "clone", "origin.git", str(self.b))
+
+    def test_inspect_merged_config_and_remote_guards(self):
+        p = self.a
+        self.assertFalse(inspect(p).head)
+        run(p, "config", "branch.main.remote", "origin")
+        run(p, "config", "branch.main.merge", "refs/heads/team/dev")
+        run(p, "remote", "set-url", "origin", "alias:project")
+        run(p, "config", "url.https://example.invalid/.insteadOf", "alias:")
+        repo = inspect(p)
+        self.assertEqual((repo.target, repo.url), ("team/dev", "https://example.invalid/project"))
+        run(p, "config", "remote.origin.mirror", "yes")
+        with self.assertRaisesRegex(Stop, "镜像"):
+            inspect(p)
+        run(p, "config", "remote.origin.mirror", "false")
+        self.assertEqual(inspect(p), repo)
+        run(p, "config", "--add", "branch.main.merge", "refs/heads/other")
+        with self.assertRaisesRegex(Stop, "上游"):
+            inspect(p)
+        run(p, "config", "--replace-all", "branch.main.merge", "refs/heads/team/dev")
+        run(p, "config", "url.https://push.invalid/.pushInsteadOf", "alias:")
+        with self.assertRaisesRegex(Stop, "推拉地址"):
+            inspect(p)
+        run(p, "config", "--unset", "url.https://push.invalid/.pushInsteadOf")
+        run(p, "remote", "set-url", "--add", "origin", "alias:other")
+        with self.assertRaisesRegex(Stop, "多地址"):
+            inspect(p)
+
+    def test_clean_preview_uses_live_remote_without_copying_index(self):
+        self.pair()
+        (self.a / "remote").write_text("from peer")
+        self.send(self.a)
+        repo = inspect(self.b)
+        with patch("relay.run", wraps=run) as calls:
+            plan = preview(repo, [], sync=True)
+        commands = [c.args[1] for c in calls.call_args_list]
+        self.assertEqual(commands.count("fetch"), 1)
+        self.assertNotIn("read-tree", commands)
+        self.assertEqual(plan.tree, plan.staged)
+        self.assertEqual(plan.behind, 1)
+        (self.b / "late").write_text("after preview")
+        with self.assertRaisesRegex(Stop, "预览后"):
+            publish(plan, [], "", "sync", sync=True)
+        self.assertEqual(inspect(self.b), repo)
+        self.assertFalse((self.b / "remote").exists())
+
+    def test_batch_limit_and_parent_order(self):
+        siblings = [self.a / str(i) for i in range(9)]
+        for reverse in (False, True):
+            finished = {}
+            gate = threading.Barrier(8, timeout=10)
+            threads = set()
+            def action(path):
+                if path == self.a:
+                    return len(finished)
+                threads.add(threading.get_ident())
+                if path in siblings[:8]:
+                    gate.wait()
+                if path == siblings[0]:
+                    raise Stop("单仓失败")
+                return self.a in finished
+            batch([self.a, *siblings], action, finished.__setitem__, reverse=reverse)
+            self.assertEqual(len(threads), 8)
+            self.assertEqual(finished[self.a], len(siblings) if reverse else 0)
+            self.assertIsInstance(finished[siblings[0]], Stop)
+            for p in siblings[1:]:
+                self.assertIs(finished[p], not reverse)
 
     def test_sync_both_directions(self):
         self.pair()
