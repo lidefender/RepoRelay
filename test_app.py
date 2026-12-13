@@ -85,6 +85,47 @@ class Desktop(unittest.TestCase):
         if os.environ.get("RELAY_SCREENSHOT"):
             self.w.grab().save(os.environ["RELAY_SCREENSHOT"])
 
+    def test_pull_conflict_summary(self):
+        from PySide6.QtWidgets import QTextEdit
+        run(self.p, "add", "source")
+        run(self.p, "commit", "-m", "base")
+        run(self.p, "push", "origin", "main")
+        good = self.root / "正常"
+        run(self.base, "clone", "remote", str(good))
+        peer = self.base / "peer"
+        run(self.base, "clone", "remote", str(peer))
+        (peer / "source").write_text("remote")
+        run(peer, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+            "commit", "-am", "remote")
+        run(peer, "push", "origin", "main")
+        (self.p / "source").write_text("local")
+        self.w.rescan()
+        self.wait()
+        self.w.download()
+        self.wait()
+        self.assertEqual((good / "source").read_text(), "remote")
+        self.assertEqual(self.w.selected(), [good])
+        dlg = self.gui.activeModalWidget()
+        self.assertIsInstance(dlg, QDialog)
+        text = dlg.findChild(QTextEdit).toPlainText()
+        for part in ["项目一", "source", run(self.p, "rev-parse", "HEAD")[:8]]:
+            self.assertIn(part, text)
+        self.assertNotIn("正常", text)
+        self.assertIn("已暂停", self.w.table.item(self.w.rows[self.p], 4).text())
+        if os.environ.get("PULL_SCREENSHOT"):
+            dlg.grab().save(os.environ["PULL_SCREENSHOT"])
+        dlg.accept()
+        self.w.select(True)
+        self.assertEqual(self.w.selected(), [good])
+        self.w.rescan()
+        self.wait()
+        self.assertIn("合并冲突", self.w.table.item(self.w.rows[self.p], 4).text())
+        run(self.p, "merge", "--abort")
+        self.assertEqual((self.p / "source").read_text(), "local")
+        self.w.rescan()
+        self.wait()
+        self.assertIn(self.p, self.w.selected())
+
     def dialog_click(self, text, configure=None):
         def click():
             dlg = self.gui.activeModalWidget()

@@ -8,7 +8,8 @@ import stat
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 MAX_SIZE = 10 * 1024 * 1024
@@ -20,6 +21,19 @@ BINARY = {".exe", ".dll", ".obj", ".so", ".dylib", ".pdb", ".o", ".class", ".pyc
 
 class Stop(Exception):
     """操作不满足继续条件。"""
+
+
+class MergeConflict(Stop):
+    """保留原生 Git 合并状态，交由用户解决。"""
+
+
+def merge_issue(path, cause=None):
+    stages = run(path, "ls-files", "--unmerged", "-z")
+    names = dict.fromkeys(row.split("\t", 1)[1] for row in stages.split("\0") if row)
+    if names:
+        return MergeConflict("合并冲突 · " + "、".join(names))
+    detail = f" · {cause}" if cause else ""
+    return Stop("合并待提交，请核对后执行 git merge --continue" + detail)
 
 
 @dataclass(frozen=True)
@@ -174,6 +188,8 @@ def inspect(path, *, pending_url=""):
     for name in ("MERGE_HEAD", "rebase-apply", "rebase-merge", "CHERRY_PICK_HEAD",
                  "BISECT_START", "REVERT_HEAD", "sequencer", "index.lock"):
         if (meta / name).exists():
+            if name == "MERGE_HEAD":
+                raise merge_issue(path)
             raise Stop(f"Git 操作未结束 · {name}")
     ref = run(path, "symbolic-ref", "-q", "HEAD", optional=True)
     if not ref.startswith("refs/heads/"):
@@ -245,33 +261,74 @@ def pull(repo, children, key=""):
     path = repo.path
     if inspect(path) != repo or not repo.head:
         raise Stop("本地状态变化或尚无提交，请重新扫描")
-    check_children(path, children)
+    notes = []
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / "index"
+        plan = snapshot(repo, children, key, index, "", 0)
+        if plan.changes:
+            message = datetime.now().strftime("RepoRelay 拉取前快照 %Y-%m-%d %H:%M:%S")
+            head = commit_snapshot(plan, index, message)
+            repo = replace(repo, head=head)
+            notes.append(f"本地快照 {head[:8]}（{len(plan.changes)} 项）")
+        if plan.skipped:
+            notes.append(f"跳过 {len(plan.skipped)} 项")
+    prefix = "".join(note + " · " for note in notes)
+    try:
+        if inspect(path) != repo:
+            raise Stop("快照后仓库状态变化，请重新扫描")
+        target = fetch(repo, key)
+        return prefix + integrate(repo, target, children)
+    except MergeConflict as exc:
+        raise MergeConflict(prefix + str(exc)) from exc
+    except (Stop, OSError) as exc:
+        raise Stop(prefix + str(exc)) from exc
 
-    def clean():
-        # normal 会把工作树和相邻的普通文件折叠成同一条未跟踪目录记录。
-        raw = run(path, "status", "--porcelain", "-z", "--untracked-files=all",
-                  "--no-renames", "--ignore-submodules=none")
-        for entry in raw.split("\0"):
-            if not entry or (entry.startswith("?? ") and entry.endswith("/")
-                             and is_worktree(path / entry[3:])):
-                continue
-            raise Stop("有未提交改动或未跟踪文件，已保留现场")
-    clean()
-    target = fetch(repo, key)
+
+def integrate(repo, target, children):
+    path = repo.path
+    if inspect(path) != repo:
+        raise Stop("拉取期间仓库变化，请重新扫描")
     check_children(path, children, target)
     left, right = map(int, run(path, "rev-list", "--left-right", "--count",
                               f"{repo.head}...{target}").split())
     if not right:
         return f"本地领先 {left} 个提交" if left else "已是最新"
-    if left:
-        raise Stop("两端分叉，请手动合并")
+    if left and not run(path, "merge-base", repo.head, target, optional=True):
+        raise Stop("两端没有共同历史，未自动合并，请核对远端和分支")
+
+    # 即使是分叉合并也不能把被忽略的本机文件覆盖掉。
+    incoming = run(path, "diff", "--name-status", "--no-renames", "-z",
+                   repo.head, target).split("\0")
+    guard_worktrees(path, incoming[1::2])
+    for kind, name in zip(incoming[::2], incoming[1::2]):
+        if kind != "A":
+            continue
+        if os.path.lexists(path / name):
+            raise Stop(f"远端新增路径与本地文件重叠 · {name}")
+        for parent in Path(name).parents:
+            if parent != Path(".") and os.path.lexists(path / parent) and (
+                    linked(path / parent) or not (path / parent).is_dir()):
+                raise Stop(f"远端新增路径与本地文件重叠 · {parent}")
+    if run(path, "status", "--porcelain", "-z", "-uno", "--ignore-submodules=none"):
+        raise Stop("快照后暂存区或已跟踪文件仍有变化，已保留现场")
     if inspect(path) != repo:
-        raise Stop("拉取期间仓库变化")
-    clean()
-    incoming = run(path, "diff", "--name-only", "--no-renames", "-z", repo.head, target)
-    guard_worktrees(path, incoming.split("\0"))
-    run(path, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
-    if run(path, "rev-parse", "HEAD") != target:
+        raise Stop("合并前仓库变化，请重新扫描")
+    # 禁用自动复用历史冲突解法，避免仓库自定义选项把冲突静默处理。
+    try:
+        run(path, "-c", "rerere.enabled=false", "-c", f"branch.{repo.branch}.mergeOptions=",
+            "merge", "--ff" if left else "--ff-only", "--no-edit", "--commit",
+            "--no-autostash", "--no-overwrite-ignore", "--no-rerere-autoupdate", target)
+    except Stop as exc:
+        if (path / ".git/MERGE_HEAD").exists():
+            raise merge_issue(path, exc) from exc
+        raise
+    head = run(path, "rev-parse", "HEAD")
+    if left:
+        parents = run(path, "show", "-s", "--format=%P", head).split()
+        if parents != [repo.head, target]:
+            raise Stop("合并提交的父节点不匹配，请手动核对")
+        return f"已合并远端 {right} 个提交 · {head[:8]}"
+    if head != target:
         raise Stop("更新后 HEAD 不匹配，请手动检查")
     return f"已快进 {right} 个提交 · {target[:8]}"
 
@@ -350,10 +407,20 @@ def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
             changes.append((name, "删除" if "D" in xy else "新增" if xy in ("??", "A ") else "修改"))
     staged_tree = run(path, "write-tree")
     run(path, "read-tree", repo.head or "--empty", index=index)
-    if changes:
+    # 删除文件后可能原地建了同名目录，不能让 git add 递归收进排除项。
+    deleted = [n for n, op in changes if op == "删除"]
+    additions = [n for n, op in changes if op != "删除"]
+    if deleted:
+        run(path, "update-index", "--force-remove", "-z", "--stdin",
+            data=paths_input(deleted), index=index)
+    if additions:
         run(path, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
-            data=paths_input(n for n, _ in changes), index=index)
+            data=paths_input(additions), index=index)
     tree = run(path, "write-tree", index=index)
+    if changes:
+        recorded = run(path, "diff", "--cached", "--no-renames", "--name-only", "-z", index=index)
+        if set(recorded.split("\0")) - {""} - set(deleted) - set(additions):
+            raise Stop("快照包含计划外的文件，请重新扫描")
     if inspect(path, pending_url=pending_url) != repo:
         raise Stop("工作区已变化，请重新扫描")
     return Plan(repo, upstream, ahead, staged_tree, tree, tuple(changes), tuple(skipped))
@@ -369,6 +436,22 @@ def preview(repo, children, key=""):
                     *(["--not", upstream] if upstream else []))) if repo.head else 0
     with tempfile.TemporaryDirectory() as tmp:
         return snapshot(repo, children, key, Path(tmp) / "index", upstream, ahead)
+
+
+def commit_snapshot(plan, index, message):
+    path = plan.repo.path
+    if not message.strip():
+        raise Stop("请填写提交说明")
+    if run(path, "write-tree") != plan.staged or inspect(path) != plan.repo:
+        raise Stop("提交前仓库或暂存区变化，已暂停")
+    run(path, "commit", "-m", message, index=index)
+    head = run(path, "rev-parse", "HEAD")
+    if (run(path, "rev-parse", "HEAD^{tree}") != plan.tree or
+            run(path, "write-tree") != plan.staged or inspect(path) != replace(plan.repo, head=head)):
+        raise Stop(f"本地已提交 {head[:8]}，钩子或暂存区变化，请手动核对")
+    # 仅同步索引，不检出文件。快照过程中产生的新编辑保留在工作区。
+    run(path, "read-tree", head)
+    return head
 
 
 def publish(plan, children, key, message):
@@ -387,15 +470,7 @@ def publish(plan, children, key, message):
         if current != plan:
             raise Stop("预览后文件或暂存区变化，请重新预览")
         if plan.changes:
-            if not message.strip():
-                raise Stop("请填写提交说明")
-            run(path, "commit", "-m", message, index=index)
-            head = run(path, "rev-parse", "HEAD")
-            if (run(path, "rev-parse", "HEAD^{tree}") != plan.tree or
-                    run(path, "write-tree") != plan.staged):
-                raise Stop(f"本地已提交 {head[:8]}，钩子或暂存区变化，请手动核对")
-            # 仅同步索引，不检出文件。预览后编辑的工作区内容仍会保留。
-            run(path, "read-tree", head)
+            head = commit_snapshot(plan, index, message)
     updated = inspect(path)
     if (updated.remote, updated.url, updated.branch, updated.target, updated.head) != (
             repo.remote, repo.url, repo.branch, repo.target, head):

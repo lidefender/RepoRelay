@@ -19,7 +19,7 @@ import project_ui
 import projects
 from accounts import Accounts
 from key_wizard import KeyWizard
-from relay import Stop, batch, inspect, preview, publish, pull, scan
+from relay import MergeConflict, Stop, batch, inspect, preview, publish, pull, scan
 
 CSS = """
 QWidget {background:#f4f6fa;color:#182d45;font-size:14px;}
@@ -121,7 +121,7 @@ class Window(QMainWindow):
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.5.0"), None,
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.6.0"), None,
              button("项目建仓", self.make_project), button("匹配 code 子仓库", self.match_code),
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
@@ -165,7 +165,8 @@ class Window(QMainWindow):
         layout.addWidget(self.table, 3)
         self.details = QTextEdit()
         self.details.setReadOnly(True)
-        self.details.setPlaceholderText("操作记录会显示在这里。拉取只允许快进，推送前可核对提交内容。")
+        layout.addWidget(label("一键拉取会先将符合规则的改动提交为本地快照，再合并远端。不会自动推送。"))
+        self.details.setPlaceholderText("操作记录会显示在这里。遇到合并冲突时，仅暂停对应仓库。")
         layout.addWidget(self.details, 1)
         if self.folder.text() and Path(self.folder.text()).is_dir():
             self.rescan()
@@ -290,7 +291,9 @@ class Window(QMainWindow):
                 self.table.setItem(row, col, item)
             if not error:
                 self.install_menu(value)
-        if error:
+        if isinstance(value, MergeConflict):
+            status = "已暂停 · " + str(value)
+        elif error:
             status = ("跳过 · " if self.title == "扫描" else "未完成 · ") + str(value)
         elif self.title == "预览":
             status = f"待提交 {len(value.changes)} 项 · 已有 {value.ahead} 个提交 · 排除 {len(value.skipped)} 项"
@@ -368,7 +371,43 @@ class Window(QMainWindow):
             self.repos.update(repos)
             if title == "预览":
                 self.approve(identities)
+            elif title == "拉取":
+                self.report_conflicts()
         self.start(title, task, len(paths), done)
+
+    def report_conflicts(self):
+        lines = []
+        for path, error in sorted(self.events.items()):
+            if not isinstance(error, MergeConflict):
+                continue
+            lines.append(f"【{self.name(path)}】\n{error}")
+            self.repos.pop(path, None)
+            row = self.rows[path]
+            item = self.table.item(row, 0)
+            item.setCheckState(Qt.Unchecked)
+            item.setFlags(Qt.ItemIsEnabled)
+            self.table.cellWidget(row, 3).setEnabled(False)
+        if not lines:
+            return
+        self.count()
+        dlg = QDialog(self)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.setWindowTitle("RepoRelay · 合并冲突")
+        dlg.resize(680, 380)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
+        layout.addWidget(label(f"{len(lines)} 个仓库因合并冲突暂停", "title"))
+        view = QTextEdit()
+        view.setReadOnly(True)
+        view.setPlainText("\n\n".join(lines))
+        layout.addWidget(view)
+        info = label("在对应仓库解决冲突，暂存已处理的文件，再执行 git merge --continue。"
+                     "如需取消本次合并，可执行 git merge --abort，拉取前的快照会保留。处理后请重新扫描。")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        line(layout, None, button("知道了", dlg.accept, True))
+        dlg.open()
 
     def download(self):
         self.operate("拉取", pull)

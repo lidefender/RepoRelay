@@ -94,27 +94,169 @@ class Local(unittest.TestCase):
 
     def test_dirty_and_diverged(self):
         self.pair()
+        original = inspect(self.b).head
         (self.a / "a.txt").write_text("v2")
         self.send(self.a)
+        target = inspect(self.a).head
+        (self.b / "暂存.txt").write_text("staged")
+        run(self.b, "add", "暂存.txt")
         (self.b / "new").write_text("local")
-        with self.assertRaisesRegex(Stop, "未提交"):
+        (self.b / ".env").write_text("excluded")
+        (self.b / "output.dll").write_bytes(b"binary")
+        status = pull(inspect(self.b), [])
+        self.assertIn("合并", status)
+        snapshot = run(self.b, "rev-parse", "HEAD^1")
+        self.assertIn(snapshot[:8], status)
+        self.assertEqual(run(self.b, "rev-parse", "HEAD^1^"), original)
+        self.assertEqual(run(self.b, "rev-parse", "HEAD^2"), target)
+        self.assertEqual(run(self.b, "show", "HEAD^1:new"), "local")
+        self.assertEqual(run(self.b, "show", "HEAD^1:暂存.txt"), "staged")
+        self.assertFalse(run(self.b, "ls-files", ".env", "output.dll"))
+        self.assertTrue((self.b / ".env").exists())
+        self.assertEqual((self.b / "a.txt").read_text(), "v2")
+        self.assertEqual(run(self.base / "origin.git", "rev-parse", "HEAD"), target)
+        self.assertEqual(preview(inspect(self.b), []).ahead, 2)
+        before = inspect(self.b).head
+        self.assertIn("领先", pull(inspect(self.b), []))
+        self.assertEqual(inspect(self.b).head, before)
+
+    def test_snapshot_before_fetch_failure_and_retry(self):
+        self.pair()
+        (self.b / "a.txt").unlink()
+        (self.b / "local").write_text("draft")
+        def offline(repo, key):
+            self.assertEqual(repo.head, run(self.b, "rev-parse", "HEAD"))
+            self.assertEqual(run(self.b, "show", "HEAD:local"), "draft")
+            self.assertFalse(run(self.b, "ls-files", "a.txt"))
+            raise Stop("网络中断")
+        with patch("relay.fetch", side_effect=offline), self.assertRaisesRegex(Stop, "网络中断") as error:
             pull(inspect(self.b), [])
-        run(self.b, "add", "new")
+        saved = inspect(self.b)
+        self.assertIn(saved.head[:8], str(error.exception))
+        self.assertIn("领先", pull(saved, []))
+        self.assertEqual(saved, inspect(self.b))
+
+    def test_existing_divergence_no_extra_snapshot(self):
+        self.pair()
+        (self.b / "local").write_text("already committed")
+        run(self.b, "add", "local")
         run(self.b, "commit", "-m", "local")
-        with self.assertRaisesRegex(Stop, "分叉"):
-            pull(inspect(self.b), [])
+        before = inspect(self.b).head
+        (self.a / "remote").write_text("incoming")
+        self.send(self.a)
         with self.assertRaisesRegex(Stop, "未整合"):
             preview(inspect(self.b), [])
-        self.assertEqual((self.b / "a.txt").read_text(), "v1")
+        self.assertIn("合并", pull(inspect(self.b), []))
+        self.assertEqual(run(self.b, "rev-parse", "HEAD^1"), before)
+        self.assertEqual(run(self.b, "rev-parse", "HEAD^2"), inspect(self.a).head)
+
+    def test_partial_staging_blocks_pull(self):
+        self.pair()
+        before = inspect(self.b)
+        (self.b / "a.txt").write_text("staged")
+        run(self.b, "add", "a.txt")
+        (self.b / "a.txt").write_text("more edits")
+        with patch("relay.fetch") as fetch, self.assertRaisesRegex(Stop, "部分暂存"):
+            pull(before, [])
+        fetch.assert_not_called()
+        self.assertEqual(inspect(self.b), before)
+        self.assertEqual(run(self.b, "show", ":a.txt"), "staged")
+        self.assertEqual((self.b / "a.txt").read_text(), "more edits")
+
+    def test_conflict_pauses_only_one(self):
+        self.pair()
+        (self.a / "a.txt").write_text("from upstream")
+        self.send(self.a)
+        (self.b / "a.txt").write_text("my work")
+        other = self.base / "other"
+        self.init(other, "other.git")
+        (other / "first").write_text("first")
+        self.send(other)
+        clone = self.base / "valid"
+        run(self.base, "clone", "other.git", str(clone))
+        (other / "second").write_text("second")
+        self.send(other)
+        results = {}
+        batch([self.b, clone], lambda p: pull(inspect(p), []), results.__setitem__)
+        self.assertIn("快进", results[clone])
+        self.assertEqual((clone / "second").read_text(), "second")
+        self.assertIsInstance(results[self.b], Stop)
+        self.assertIn("合并冲突", str(results[self.b]))
+        self.assertIn("a.txt", str(results[self.b]))
+        self.assertEqual(run(self.b, "rev-parse", "MERGE_HEAD"), inspect(self.a).head)
+        snapshot = run(self.b, "rev-parse", "HEAD")
+        self.assertIn(snapshot[:8], str(results[self.b]))
+        self.assertEqual(run(self.b, "show", "HEAD:a.txt"), "my work")
+        self.assertEqual(run(self.b, "show", ":3:a.txt"), "from upstream")
+        with self.assertRaisesRegex(Stop, "a.txt"):
+            inspect(self.b)
+        (self.b / "a.txt").write_text("resolved")
+        run(self.b, "add", "a.txt")
+        with self.assertRaisesRegex(Stop, "待提交"):
+            inspect(self.b)
+        run(self.b, "commit", "--no-edit")
+        self.assertIn("领先", pull(inspect(self.b), []))
+        self.assertEqual(run(self.b, "rev-parse", "HEAD^1"), snapshot)
+
+    def test_new_staged_change_during_fetch(self):
+        self.pair()
+        (self.a / "remote").write_text("remote")
+        self.send(self.a)
+        (self.b / "local").write_text("draft")
+        from relay import fetch
+        def change(repo, key):
+            target = fetch(repo, key)
+            (self.b / "later").write_text("later")
+            run(self.b, "add", "later")
+            return target
+        with patch("relay.fetch", side_effect=change), self.assertRaisesRegex(Stop, "变化"):
+            pull(inspect(self.b), [])
+        self.assertEqual(run(self.b, "show", "HEAD:local"), "draft")
+        self.assertEqual(run(self.b, "show", ":later"), "later")
+        self.assertFalse((self.b / "remote").exists())
+
+    def test_snapshot_replaced_file_with_directory(self):
+        self.pair()
+        folder = self.b / "a.txt"
+        folder.unlink()
+        folder.mkdir()
+        (folder / ".env").write_text("excluded")
+        (folder / "note").write_text("keep")
+        self.assertIn("快照", pull(inspect(self.b), []))
+        self.assertEqual(run(self.b, "ls-files"), "a.txt/note")
+        self.assertEqual((folder / ".env").read_text(), "excluded")
+
+    def test_unrelated_histories(self):
+        self.pair()
+        run(self.b, "checkout", "--orphan", "other")
+        run(self.b, "commit", "-m", "unrelated")
+        run(self.b, "branch", "--set-upstream-to=origin/main")
+        before = inspect(self.b)
+        with self.assertRaisesRegex(Stop, "共同历史"):
+            pull(before, [])
+        self.assertEqual(before, inspect(self.b))
+
+    def test_failed_snapshot_stops_before_fetch(self):
+        self.pair()
+        before = inspect(self.b)
+        (self.b / "a.txt").write_text("draft")
+        run(self.b, "config", "user.name", "")
+        with patch("relay.fetch") as fetch, self.assertRaisesRegex(Stop, "commit"):
+            pull(before, [])
+        fetch.assert_not_called()
+        self.assertEqual(inspect(self.b), before)
+        self.assertEqual((self.b / "a.txt").read_text(), "draft")
 
     def test_ignored_collision(self):
         self.pair()
         (self.b / ".git/info/exclude").write_text("cache\n")
         (self.b / "cache").write_text("local")
+        (self.b / "draft").write_text("local")
         (self.a / "cache").write_text("server")
         self.send(self.a)
-        with self.assertRaises(Stop):
+        with self.assertRaisesRegex(Stop, "本地快照.*cache"):
             pull(inspect(self.b), [])
+        self.assertEqual(run(self.b, "show", "HEAD:draft"), "local")
         self.assertEqual((self.b / "cache").read_text(), "local")
 
     def test_nested_overlap(self):
@@ -280,10 +422,10 @@ class Local(unittest.TestCase):
         normal = work.parent / "wt [测试]2"
         normal.mkdir()
         (normal / "code").write_text("share")
-        with self.assertRaisesRegex(Stop, "未提交"):
-            pull(inspect(self.b), [])
+        self.assertIn("快照", pull(inspect(self.b), []))
         plan = preview(inspect(self.b), [])
-        self.assertEqual(plan.changes, (("scratch/wt [测试]2/code", "新增"),))
+        self.assertFalse(plan.changes)
+        self.assertEqual(plan.ahead, 1)
         self.assertFalse(plan.skipped)
         (work / "untracked").write_text("another edit")
         publish(plan, [], "", "正常提交")
