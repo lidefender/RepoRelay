@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
+import catalog
 import github_projects
 import manifest
 import project_ui
@@ -107,7 +108,7 @@ class Window(QMainWindow):
     def __init__(self, initial="", settings=None):
         super().__init__()
         self.setWindowTitle("RepoRelay  ·  多仓库同步")
-        self.resize(1150, 710)
+        self.resize(1190, 800)
         self.setMinimumSize(810, 540)
         self.settings = settings or QSettings("RepoRelay", "RepoRelay")
         self.accounts = Accounts(self.settings)
@@ -117,14 +118,18 @@ class Window(QMainWindow):
         self.worktrees = []
         self.rows = {}
         self.folders = {}
+        self.book = None
+        self.missing = {}
+        self.catalog_rows = {}
         self.events = {}
         self.panel = QWidget()
         self.setCentralWidget(self.panel)
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.7.0"), None,
-             button("项目建仓", self.make_project), button("匹配 code 子仓库", self.match_code),
+        self.match_button = button("匹配 code 子仓库", self.match_code)
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.8.0"), None,
+             button("项目建仓", self.make_project), self.match_button,
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
         self.folder.setPlaceholderText("选择包含各个项目的 code 目录")
@@ -144,6 +149,16 @@ class Window(QMainWindow):
         line(layout, self.summary, None, button("全选", lambda: self.select(True)),
              button("清空", lambda: self.select(False)), button("一键拉取", self.download),
              button("预览并推送", self.prepare, True))
+        self.catalog_bar = QWidget()
+        catalog_line = QHBoxLayout(self.catalog_bar)
+        catalog_line.setContentsMargins(0, 0, 0, 0)
+        self.catalog_label = label("")
+        self.restore_button = button("恢复缺失仓库", self.restore_missing, True)
+        catalog_line.addWidget(self.catalog_label)
+        catalog_line.addStretch()
+        catalog_line.addWidget(self.restore_button)
+        self.catalog_bar.hide()
+        layout.addWidget(self.catalog_bar)
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
         self.progress.setFixedHeight(4)
@@ -151,7 +166,7 @@ class Window(QMainWindow):
         self.progress.setValue(0)
         layout.addWidget(self.progress)
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["目录", "当前分支", "远端分支", "GitHub 凭证 / 操作", "状态与结果"])
+        self.table.setHorizontalHeaderLabels(["目录", "分支 / 操作", "远端分支 / 仓库", "GitHub 凭证", "状态与结果"])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
@@ -187,6 +202,11 @@ class Window(QMainWindow):
         self.root = None
         self.rows.clear()
         self.folders.clear()
+        self.catalog_bar.hide()
+        self.match_button.show()
+        self.book = None
+        self.missing.clear()
+        self.catalog_rows.clear()
         self.worktrees.clear()
         self.repos.clear()
         self.table.setRowCount(0)
@@ -228,12 +248,17 @@ class Window(QMainWindow):
     def refresh_keys(self):
         for repo in self.repos.values():
             self.install_menu(repo)
+        for path, entry in self.missing.items():
+            self.install_account(self.catalog_rows[path], path, entry.url)
 
     def install_menu(self, repo):
-        menu = project_ui.account_menu(self.accounts, repo.path, repo.url)
+        self.install_account(self.rows[repo.path], repo.path, repo.url)
+
+    def install_account(self, row, path, url):
+        menu = project_ui.account_menu(self.accounts, path, url)
         menu.currentIndexChanged.connect(
-            lambda: self.accounts.bind(repo.path, repo.url, menu.currentData()))
-        self.table.setCellWidget(self.rows[repo.path], 3, menu)
+            lambda: self.accounts.bind(path, url, menu.currentData()))
+        self.table.setCellWidget(row, 3, menu)
 
     def selected(self):
         return [p for p, i in self.rows.items() if p in self.repos and
@@ -249,6 +274,8 @@ class Window(QMainWindow):
             self.summary.setText(f"{len(self.rows)} 个仓库   ·   已选 {len(self.selected())} 个" + extra)
 
     def name(self, path):
+        if path == self.root.parent / catalog.SIBLING and path != self.root:
+            return "同级 / " + path.name
         rel = path.relative_to(self.root).as_posix()
         return "根仓库  /" if rel == "." else rel
 
@@ -283,7 +310,7 @@ class Window(QMainWindow):
             self.table.setItem(row, col, item)
         create = button("项目建仓", lambda: self.setup_project(path))
         create.setToolTip("将此目录作为独立仓库管理，根仓库不提交其中的文件")
-        self.table.setCellWidget(row, 3, create)
+        self.table.setCellWidget(row, 1, create)
 
     def result(self, path, value):
         if isinstance(value, LocalFolder):
@@ -360,6 +387,7 @@ class Window(QMainWindow):
             return
         self.root = Path(raw).resolve()
         self.settings.setValue("root", str(self.root))
+        reports = []
         def task(emit):
             paths, errors = scan(self.root, worktrees=self.worktrees)
             for err in errors:
@@ -373,9 +401,107 @@ class Window(QMainWindow):
                     except (OSError, Stop) as exc:
                         emit(None, f"无法列出非仓库目录 · {path} · {exc}")
             batch(paths, inspect, found)
+            mapped = set()
+            try:
+                book = catalog.load(self.root / catalog.FILENAME)
+                if book:
+                    statuses = catalog.assess(self.root, book)
+                    mapped = {e.target(self.root) for e in statuses}
+                    reports.append((book, statuses))
+            except (OSError, Stop) as exc:
+                reports.append((None, str(exc)))
             for folder in folders:
-                emit(folder.path, folder)
-        self.start("扫描", task)
+                if folder.path not in mapped:
+                    emit(folder.path, folder)
+        def done():
+            if reports:
+                self.display_catalog(*reports[0])
+        self.start("扫描", task, after=done)
+
+    def display_catalog(self, book, statuses):
+        self.book = book
+        self.catalog_bar.show()
+        self.restore_button.setVisible(False)
+        if book is None:
+            self.catalog_label.setText(f"{catalog.FILENAME}  ·  格式异常，请查看操作记录")
+            self.log(f"未加载 {catalog.FILENAME} · {statuses}")
+            return
+        self.match_button.hide()
+        matched, conflicts = 0, 0
+        for entry, state in statuses.items():
+            path = entry.target(self.root)
+            if any(path == wt or wt in path.parents for wt in self.worktrees):
+                continue
+            if path in self.rows:
+                row = self.rows[path]
+                if path not in self.repos:
+                    conflicts += 1
+                    continue
+                if state == catalog.MATCH and manifest.same_remote(self.repos[path].url, entry.url):
+                    matched += 1
+                    self.table.item(row, 4).setText("已关联 · 就绪")
+                    self.table.item(row, 4).setToolTip(entry.slug)
+                    continue
+                state = "需要核对 · 仓库地址不匹配"
+                self.repos.pop(path)
+                self.table.item(row, 0).setCheckState(Qt.Unchecked)
+                self.table.item(row, 0).setFlags(Qt.ItemIsEnabled)
+                self.table.cellWidget(row, 3).setEnabled(False)
+            else:
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                self.catalog_rows[path] = row
+                for col, text in enumerate([self.name(path), "—", entry.slug.split("/", 1)[1],
+                                            entry.slug.split("/", 1)[0], state]):
+                    item = QTableWidgetItem(text)
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    item.setToolTip(str(path) if col == 0 else entry.url)
+                    self.table.setItem(row, col, item)
+                if state == catalog.MISSING:
+                    self.missing[path] = entry
+                    self.install_account(row, path, entry.url)
+                    self.table.setCellWidget(row, 1, button("克隆", lambda _=False, e=entry:
+                        self.choose_restore(book, [e], single=True)))
+                    state += f" · {entry.slug.split('/', 1)[0]}"
+                elif state == catalog.MATCH:
+                    matched += 1
+                    self.table.setCellWidget(row, 1, button("打开", lambda _=False, p=path:
+                        self.open_folder(p)))
+            cell = self.table.item(row, 4)
+            cell.setText(state)
+            cell.setToolTip(f"{state} · {entry.url}")
+            if state.startswith("需要核对"):
+                conflicts += 1
+                cell.setForeground(Qt.darkRed)
+                self.log(f"【{self.name(path)}】{state} · 清单目标 {entry.url}")
+        self.catalog_label.setText(f"{catalog.FILENAME}   ·   已关联 {matched}   ·   本地缺失 {len(self.missing)}   ·   需核对 {conflicts}")
+        self.restore_button.setVisible(bool(self.missing))
+        self.restore_button.setText(f"恢复缺失仓库 ({len(self.missing)})")
+        self.count()
+
+    def open_folder(self, path):
+        self.folder.setText(str(path))
+        self.rescan()
+
+    def restore_missing(self):
+        self.choose_restore(self.book, list(self.missing.values()))
+
+    def choose_restore(self, book, entries, *, single=False):
+        if not entries:
+            return self.warn("没有可恢复的仓库，请核对目录和清单")
+        selected = project_ui.catalog_choices(self, entries, single=single)
+        if not selected:
+            return
+        keys = {e: self.accounts.identity(e.target(self.root), e.url, choice)
+                for e, choice in selected.items()}
+        def restored():
+            for e, choice in selected.items():
+                path = e.target(self.root)
+                if isinstance(self.events.get(path), str):
+                    self.accounts.bind(path, e.url, choice)
+            self.rescan()
+        self.start("恢复", lambda emit: catalog.restore(self.root, book, keys, emit),
+                   len(keys), restored)
 
     def operate(self, title, fn, paths=None, identities=None):
         paths = self.selected() if paths is None else paths
@@ -534,6 +660,16 @@ class Window(QMainWindow):
         parent = project.parent
         lines = [self.name(repo.path), "凭证 · " + key.label, f"{repo.branch} → {repo.url}  [{repo.target}]",
                  f"已有 {plan.ahead} 个提交将随历史推送，新增快照包含 {len(plan.changes)} 项。"]
+        root_repo = self.repos.get(self.root)
+        record = self.book is not None or (root_repo and manifest.same_remote(
+            root_repo.url, "git@github.com:lidefender/code.git"))
+        try:
+            catalog.slug_for(repo.url)
+        except Stop:
+            record = False
+        expected = self.book.raw if self.book else None
+        if record:
+            lines.append(f"发布核验后登记到 {catalog.FILENAME}，不自动提交或推送清单。")
         if parent and (parent.tracked or not parent.ignored):
             lines.append(f"推送成功后将单独询问是否移交父仓，涉及 {len(parent.tracked)} 个跟踪文件。")
         lines.extend(f"{op}  {n!r}" for n, op in plan.changes)
@@ -546,8 +682,21 @@ class Window(QMainWindow):
             self.log("取消发布，保留本地仓库和排除规则")
             self.rescan()
             return
-        self.single("发布项目快照", lambda: projects.send(project, key, message),
-                    lambda repo: self.finish_project(project, repo, key, selection))
+        def publish_project():
+            published = projects.send(project, key, message)
+            note = ""
+            if record:
+                try:
+                    note = catalog.register(self.root, published, expected)
+                except (OSError, Stop, ValueError) as exc:
+                    note = f"子仓已发布，清单登记失败 · {exc}"
+            return published, note
+        def complete(result):
+            published, note = result
+            if note:
+                self.log(note)
+            self.finish_project(project, published, key, selection)
+        self.single("发布项目快照", publish_project, complete)
 
     def finish_project(self, project, repo, key, selection):
         self.accounts.bind(repo.path, repo.url, selection)
@@ -573,7 +722,10 @@ class Window(QMainWindow):
     def write_manifest(self, text):
         file = QFileDialog.getSaveFileName(self, "保存到工作目录外", "repos.json", "JSON (*.json)")[0]
         if file:
-            Path(file).write_text(text, encoding="utf-8")
+            destination = Path(file)
+            if destination.resolve().name.casefold() == catalog.FILENAME.casefold():
+                return self.warn("此文件名保留给工作区地址清单，请将分支清单另存为 repos.json。")
+            destination.write_text(text, encoding="utf-8")
             self.log("已导出仓库清单 · " + file)
 
     def save_manifest(self):
@@ -592,7 +744,14 @@ class Window(QMainWindow):
         if not file:
             return
         try:
-            entries = manifest.validate(json.loads(Path(file).read_text(encoding="utf-8-sig")))
+            raw = catalog.read_raw(Path(file))
+            if raw is None:
+                raise Stop("清单文件已经移动")
+            data = json.loads(raw.decode("utf-8-sig"))
+            if isinstance(data, dict):
+                book = catalog.Book(Path(file), raw, catalog.parse(raw)[1])
+                return self.choose_restore(book, book.entries)
+            entries = manifest.validate(data)
         except (Stop, OSError, ValueError) as e:
             return self.warn(e)
         choices = project_ui.restore_choices(self, entries)

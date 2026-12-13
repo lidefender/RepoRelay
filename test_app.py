@@ -169,10 +169,80 @@ class Desktop(unittest.TestCase):
             self.assertIn(state, self.w.table.item(row, 4).text())
             self.assertIn("非仓库", self.w.table.item(row, 4).text())
             with patch("app.project_ui.setup", return_value=None) as setup:
-                self.w.table.cellWidget(row, 3).click()
+                self.w.table.cellWidget(row, 1).click()
                 setup.assert_called_once_with(self.w, path)
             self.assertFalse((path / ".git").exists())
         self.assertFalse(run(self.p, "diff", "--cached", "--name-only"))
+
+    def test_catalog_scan_and_restore_choices(self):
+        import json
+        import catalog
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QTableWidget
+        file = self.root / catalog.FILENAME
+        file.write_text(json.dumps({
+            "alice": {"repositories": {"工具": "https://github.com/alice/tools",
+                                      "项目一": "https://github.com/alice/mismatch"}},
+            "lidefender": {"repositories": {"新代基础知识": "https://github.com/lidefender/syntecclub"}}
+        }))
+        key = self.base / "alice-key"
+        key.touch()
+        self.w.accounts.replace([("alice", str(key))])
+        self.w.rescan()
+        self.wait()
+        self.w.select(True)
+        self.assertEqual(self.w.selected(), [])
+        self.assertIn("需要核对", self.w.table.item(self.w.rows[self.p], 4).text())
+        self.assertEqual(set(self.w.missing), {self.root / "工具", self.base / "新代基础知识"})
+        self.assertIn("alice", self.w.table.cellWidget(self.w.catalog_rows[self.root / "工具"], 3).currentText())
+        checks = []
+        def inspect_dialog(dlg):
+            table = dlg.findChild(QTableWidget)
+            checks.extend(table.item(row, 0).checkState() for row in range(table.rowCount()))
+        with patch("catalog.restore") as restore:
+            self.dialog_click("开始克隆", inspect_dialog)
+            self.w.restore_button.click()
+            self.wait()
+            self.assertEqual(checks, [Qt.Checked, Qt.Unchecked])
+            keys = restore.call_args.args[2]
+            self.assertEqual([(e.name, key.login) for e, key in keys.items()], [("工具", "alice")])
+            self.dialog_click("取消")
+            self.w.table.cellWidget(self.w.catalog_rows[self.root / "工具"], 1).click()
+            self.assertEqual(restore.call_count, 1)
+        file.write_text("invalid")
+        self.w.rescan()
+        self.wait()
+        self.assertFalse(self.w.missing)
+        self.assertIn("格式异常", self.w.catalog_label.text())
+        self.assertFalse(self.w.restore_button.isVisible())
+
+    def test_branch_export_protects_catalog(self):
+        import catalog
+        file = self.root / catalog.FILENAME
+        file.write_text('{"alice":{"repositories":{}}}')
+        with patch("app.QFileDialog.getSaveFileName", return_value=(str(file), "")), patch.object(
+                self.w, "warn") as warning:
+            self.w.write_manifest("[]")
+            warning.assert_called_once()
+        self.assertEqual(file.read_text(), '{"alice":{"repositories":{}}}')
+
+    def test_catalog_project_registration(self):
+        import catalog
+        from types import SimpleNamespace
+        file = self.root / catalog.FILENAME
+        file.write_text('{"alice":{"repositories":{}}}')
+        self.w.rescan()
+        self.wait()
+        repo = SimpleNamespace(path=self.p, url="git@github.com:alice/name.git", head="abcdef123",
+                               branch="develop", target="develop")
+        key = self.w.accounts.identity(self.p, repo.url)
+        plan = SimpleNamespace(repo=repo, ahead=1, changes=[], skipped=[])
+        project = SimpleNamespace(plan=plan, parent=None, create=False)
+        with patch("app.confirm", return_value="ok"), patch("projects.send", return_value=repo):
+            self.w.send_project(project, key, "")
+            self.wait()
+        self.assertEqual(catalog.load(file).entries[0].name, "项目一")
+        self.assertIn("已登记", self.w.details.toPlainText())
 
     def test_profile_matching(self):
         import json

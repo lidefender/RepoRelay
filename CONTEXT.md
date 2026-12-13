@@ -11,9 +11,11 @@
 
 - 通过标准 GitHub 远端识别根仓库，目录名称本身不决定同步策略。当前 HEAD 中的顶层树是自动收录范围的基准，每次快照重新读取。扫描到的普通新目录仅供显示和发起建仓，不能充当嵌套 Git 仓库参与父子边界检查。Git 忽略和 RepoRelay 跳过分别标注。
 
-- 根仓库 [lidefender/code](https://github.com/lidefender/code) 的默认分支为 main。以 code 为相对根目录，位置记录在 [lidefender-code.json](lidefender-code.json)。依据 2026-12-12 读取的根 README 和 .gitignore，只列两者都明确的独立项目。tools/SyntecGatewayProxy 和 github/orca 保留两级路径。vscode-extension 表示索引仓库，内部仓库路径需从 Windows 实际扫描获取。
-- 文件夹名与远端仓库名可以不同。空地址和空分支表示待确认。路径表是匹配模板，软件导出的已确认清单才用于跨设备恢复。
+- 根仓库 [lidefender/code](https://github.com/lidefender/code) 的默认分支为 main。以 code 为相对根目录，优先使用工作区的 github-仓库地址.json。未加载该文件时，手动匹配使用 [lidefender-code.json](lidefender-code.json) 作为后备模板。依据 2026-12-12 读取的根 README 和 .gitignore，只列两者都明确的独立项目。tools/SyntecGatewayProxy 和 github/orca 保留两级路径。vscode-extension 表示索引仓库，内部仓库路径需从 Windows 实际扫描获取。
+- 文件夹名与远端仓库名可以不同。空地址和空分支表示待确认。内置路径表用于匹配，工作区地址清单使用远端默认分支，另行导出的分支清单使用明确指定的分支。
 - 首次快照表示在项目原目录建立独立 Git 历史或沿用已有历史，原父仓历史不重写。父级停止跟踪有独立确认和本地提交，只有在子仓远端核验通过后才可进行。
+
+工作区清单 v1 以仓库所有者分组，按完整相对路径关联本机账号。关联与本地缺失只描述磁盘状态，不能证明远端存在或用户有访问权。唯一允许的同级映射是 lidefender/syntecclub 对应的新代基础知识，不参与 code 的日常全选。扫描、恢复、独立建仓是三个独立操作。
 
 ## GitHub 多账号
 

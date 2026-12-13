@@ -195,3 +195,62 @@ def restore_choices(parent, entries):
     actions(dlg, layout, "开始克隆")
     if dlg.exec():
         return {rel: menu.currentData() for rel, menu in menus.items()}
+
+
+def catalog_choices(parent, entries, *, single=False):
+    dlg, layout = dialog(parent, "恢复缺失仓库",
+        f"工作目录  {parent.root}\n勾选要克隆的仓库，使用远端默认分支。标有「同级」的目录会放在工作目录外。")
+    dlg.resize(1010, 600)
+    if any(e.location == "sibling" for e in entries):
+        outside = QLabel(f"同级目录  {next(e.target(parent.root) for e in entries if e.location == 'sibling')}")
+        outside.setTextFormat(Qt.PlainText)
+        outside.setWordWrap(True)
+        layout.addWidget(outside)
+    table = QTableWidget(len(entries), 3)
+    table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    table.setHorizontalHeaderLabels(["目标目录", "GitHub 仓库", "本机凭证"])
+    table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+    table.setColumnWidth(1, 345)
+    table.setColumnWidth(2, 210)
+    table.verticalHeader().setDefaultSectionSize(38)
+    menus = {}
+    for i, entry in enumerate(entries):
+        path = entry.target(parent.root)
+        name = parent.name(path)
+        cell = QTableWidgetItem(name)
+        cell.setToolTip(str(path))
+        cell.setCheckState(Qt.Checked if single or entry.location != "sibling" else Qt.Unchecked)
+        table.setItem(i, 0, cell)
+        remote = QTableWidgetItem(entry.slug)
+        remote.setToolTip(entry.url)
+        table.setItem(i, 1, remote)
+        menu = account_menu(parent.accounts, path, entry.url)
+        menus[entry] = menu
+        table.setCellWidget(i, 2, menu)
+    layout.addWidget(table)
+    controls = QHBoxLayout()
+    selected = QLabel()
+    for title, check in [("全选", Qt.Checked), ("清空", Qt.Unchecked)]:
+        btn = QPushButton(title)
+        def mark(checked=False, state=check):
+            for row in range(table.rowCount()):
+                table.item(row, 0).setCheckState(state)
+        btn.clicked.connect(mark)
+        controls.addWidget(btn)
+    controls.addWidget(selected)
+    controls.addStretch()
+    layout.addLayout(controls)
+    start = actions(dlg, layout, "开始克隆")
+
+    def choices():
+        return {entry: menus[entry].currentData() for i, entry in enumerate(entries)
+                if table.item(i, 0).checkState() == Qt.Checked}
+
+    def update():
+        n = len(choices())
+        start.setEnabled(bool(n))
+        selected.setText(f"已选 {n} / {len(entries)}")
+    table.itemChanged.connect(update)
+    update()
+    if dlg.exec():
+        return choices()

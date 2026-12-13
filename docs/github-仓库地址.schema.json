@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RepoRelay 工作区 GitHub 仓库地址 v1",
+  "type": "object",
+  "minProperties": 1,
+  "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"},
+  "additionalProperties": {
+    "type": "object",
+    "required": ["repositories"],
+    "properties": {
+      "visibility": {"type": "string"},
+      "note": {"type": "string"},
+      "updated": {"type": "string", "format": "date"},
+      "repositories": {
+        "type": "object",
+        "propertyNames": {
+          "pattern": "^(?!.*(?:^|/)(?:[.]|[.][.]|[.]git)(?:/|$))[^/\\\\:]+(?:/[^/\\\\:]+)*$"
+        },
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^(?:https://github[.]com/|git@github[.]com:|ssh://git@github[.]com/|ssh://git@ssh[.]github[.]com:443/)[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}(?:[.]git)?/?$"
+        }
+      },
+      "locations": {
+        "type": "object",
+        "properties": {
+          "code": {"enum": ["root", "child"]},
+          "新代基础知识": {"enum": ["sibling", "child"]}
+        },
+        "additionalProperties": {"const": "child"}
+      }
+    }
+  }
+}

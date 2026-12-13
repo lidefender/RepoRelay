@@ -1,0 +1,22 @@
+{
+  "lidefender": {
+    "locations": {
+      "code": "root",
+      "新代基础知识": "sibling"
+    },
+    "repositories": {
+      "code": "https://github.com/lidefender/code",
+      "RepoRelay": "https://github.com/lidefender/RepoRelay",
+      "新代基础知识": "https://github.com/lidefender/syntecclub"
+    }
+  },
+  "example": {
+    "visibility": "private",
+    "updated": "2026-12-13",
+    "note": "示例账号和地址，使用前请替换",
+    "repositories": {
+      "中文项目": "https://github.com/example/project",
+      "tools/工具箱": "https://github.com/example/toolkit"
+    }
+  }
+}

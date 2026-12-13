@@ -368,7 +368,7 @@ def reason(path, name, deleted, key):
 
 
 def ssh_url(url):
-    match = re.fullmatch(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+    match = re.fullmatch(r"(?:https://github\.com/|ssh://git@github\.com/|ssh://git@ssh\.github\.com:443/|git@github\.com:)"
                          r"([\w-]+/[\w.-]+?)(?:\.git)?/?", url, re.I)
     return f"git@github.com:{match[1]}.git" if match else url
 
