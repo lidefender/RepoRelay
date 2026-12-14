@@ -19,6 +19,7 @@ import github_projects
 import manifest
 import project_ui
 import projects
+import rules
 from accounts import Accounts
 from key_wizard import KeyWizard
 from relay import (LocalFolder, MergeConflict, Stop, batch, code_tracked_dirs, inspect,
@@ -105,6 +106,58 @@ def confirm(parent, title, hint, text, action, commit=False):
     return message.text().strip() if dlg.exec() else None
 
 
+def rules_dialog(parent, title, hint, items, action):
+    """规则同步的预览与勾选确认。items 为 (路径, 名称, 方式, 说明)。"""
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("RepoRelay · " + title)
+    dlg.resize(880, 620)
+    layout = QVBoxLayout(dlg)
+    layout.addWidget(label(title, "title"))
+    info = label(hint)
+    info.setWordWrap(True)
+    layout.addWidget(info)
+    table = QTableWidget(len(items), 2)
+    table.setHorizontalHeaderLabels(["项目", "处理方式"])
+    table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    table.setSelectionBehavior(QAbstractItemView.SelectRows)
+    table.setAlternatingRowColors(True)
+    table.setShowGrid(False)
+    table.verticalHeader().hide()
+    table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+    table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+    view = QTextEdit()
+    view.setReadOnly(True)
+    ok = button(action, dlg.accept, True)
+
+    def picked():
+        return {items[row][0] for row in range(table.rowCount())
+                if table.item(row, 0).checkState() == Qt.Checked}
+
+    def refresh():
+        chosen = picked()
+        ok.setEnabled(bool(chosen))
+        ok.setText(f"{action} ({len(chosen)})" if chosen else action)
+        view.setPlainText("\n\n".join(text for path, _, _, text in items if path in chosen)
+                          or "未勾选任何项目")
+    for row, (path, name, state, text) in enumerate(items):
+        cell = QTableWidgetItem(name)
+        cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+        cell.setCheckState(Qt.Checked)
+        cell.setToolTip(str(path))
+        table.setItem(row, 0, cell)
+        mode = QTableWidgetItem(state)
+        mode.setFlags(Qt.ItemIsEnabled)
+        table.setItem(row, 1, mode)
+    table.itemChanged.connect(lambda _: refresh())
+    layout.addWidget(table, 1)
+    layout.addWidget(view, 2)
+    cancel = button("取消", dlg.reject)
+    line(layout, None, cancel, ok)
+    cancel.setDefault(True)
+    refresh()
+    return picked() if dlg.exec() else None
+
+
 class Window(QMainWindow):
     def __init__(self, initial="", settings=None):
         super().__init__()
@@ -131,7 +184,7 @@ class Window(QMainWindow):
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
         self.match_button = button("匹配 code 子仓库", self.match_code)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.10.0"), None,
+        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.11.0"), None,
              button("项目建仓", self.make_project), self.match_button,
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
@@ -152,7 +205,8 @@ class Window(QMainWindow):
         self.ignored_button = button("已忽略 (0)", self.manage_ignored)
         self.ignored_button.setEnabled(False)
         line(layout, self.summary, None, self.ignored_button, button("全选", lambda: self.select(True)),
-             button("清空", lambda: self.select(False)), button("一键拉取", self.download),
+             button("清空", lambda: self.select(False)), button("同步规则", self.sync_rules),
+             button("一键拉取", self.download),
              button("预览并推送", self.prepare), button("一键同步", self.synchronize, True))
         self.catalog_bar = QWidget()
         catalog_line = QHBoxLayout(self.catalog_bar)
@@ -641,6 +695,80 @@ class Window(QMainWindow):
 
     def synchronize(self):
         self.operate("同步预览", lambda r, c, k: preview(r, c, k, sync=True))
+
+    def sync_rules(self):
+        if self.worker or not self.root:
+            return self.warn("请先选择并扫描工作目录")
+        paths = [p for p in self.selected() if p != self.root]
+        if not paths:
+            return self.warn("请勾选要接收规则的项目，根仓库只作规则来源")
+        try:
+            doc = rules.source(self.root / rules.SOURCE)
+        except Stop as exc:
+            self.log(f"规则来源不可用 · {exc}")
+            self.log(rules.TEMPLATE)
+            return self.warn(f"{rules.SOURCE} 未就绪 · {exc}\n三段式结构示例已写入操作记录")
+        repos = {p: self.repos[p] for p in paths}
+        self.start("规则预览", lambda emit: batch(
+            list(repos), lambda p: rules.preview(doc, repos[p]), emit), len(repos),
+            self.approve_rules)
+
+    def approve_rules(self):
+        plans = {}
+        for path, plan in sorted(self.events.items()):
+            if isinstance(plan, Exception):
+                self.log(f"【{self.name(path)}】跳过 · {plan}")
+                continue
+            if plan.skip:
+                self.log(f"【{self.name(path)}】跳过 · {plan.skip}")
+                continue
+            if plan.writes:
+                plans[path] = plan
+        if not plans:
+            self.log("规则同步预览结束 · 没有需要写入的文件")
+            return
+        daily = {p: v for p, v in plans.items() if not v.first}
+        fresh = {p: v for p, v in plans.items() if v.first}
+        for title, group in (("日常更新", daily), ("首次接入", fresh)):
+            if group:
+                self.write_rules(group, title)
+
+    def write_rules(self, plans, title):
+        items = [(path, self.name(path), str(plans[path]),
+                  "\n".join(plans[path].report(self.name(path)))) for path in sorted(plans)]
+        action = "确认同步规则" if title == "日常更新" else "确认首次接入"
+        chosen = rules_dialog(self, f"{title} · {len(items)} 个项目",
+            f"来源 · {self.root / rules.SOURCE}。只写通用与代码开发两段及其校验值，"
+            "项目专有段保持原样。取消不写入任何文件。", items, action)
+        if not chosen:
+            return self.log(f"已取消{title}，未写入任何文件")
+        done = failed = 0
+        for path in sorted(chosen):
+            try:
+                result = rules.execute(plans[path])
+            except Stop as exc:
+                failed += 1
+                self.log(f"【{self.name(path)}】未完成 · {exc}")
+                self.set_status(path, "未完成 · " + str(exc), True)
+                continue
+            if result.failed:
+                failed += 1
+            else:
+                done += 1
+            for note in result.lines:
+                self.log(f"【{self.name(path)}】{note}")
+            self.set_status(path, result.message, result.failed)
+        self.log(f"{title}结束 · 写入 {done} 个项目，未完成 {failed} 个。"
+                 "可再次点「同步规则」重新预览补齐未完成项")
+
+    def set_status(self, path, text, error=False):
+        row = self.rows.get(path)
+        if row is None:
+            return
+        cell = self.table.item(row, 4)
+        cell.setText(text.replace("\n", " "))
+        cell.setToolTip(text)
+        cell.setForeground(Qt.darkRed if error else Qt.darkGreen)
 
     def approve(self, identities, *, sync=False):
         plans = {}

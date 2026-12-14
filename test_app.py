@@ -10,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 import app
+import rules
 from relay import run
 
 
@@ -112,6 +113,40 @@ class Desktop(unittest.TestCase):
             self.assertIn("【无远端项目】跳过", dlg.call_args.args[3])
         self.assertIn("本次同步共 1 个仓库未完成", self.w.details.toPlainText())
         self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+
+    def test_rules_sync_cancel_and_confirm(self):
+        source = self.root / "CLAUDE.md"
+        source.write_text(
+            "<!-- REPORelay:COMMON:BEGIN -->\n# 通用规则\n\n通用条款。\n"
+            "<!-- REPORelay:COMMON:END -->\n\n"
+            "<!-- REPORelay:DEVELOPMENT:BEGIN -->\n# 代码开发规则\n\n开发条款。\n"
+            "<!-- REPORelay:DEVELOPMENT:END -->\n\n"
+            "<!-- REPORelay:PROJECT:BEGIN -->\n# 项目专有规则\n\n工作区条款。\n"
+            "<!-- REPORelay:PROJECT:END -->\n", encoding="utf-8")
+        self.w.rescan()
+        self.wait()
+        with patch("app.rules_dialog", return_value=None) as dialog:
+            self.w.sync_rules()
+            self.wait()
+            self.assertEqual(dialog.call_count, 1)
+        self.assertIn("已取消首次接入", self.w.details.toPlainText())
+        self.assertFalse((self.p / "CLAUDE.md").exists())
+        self.assertFalse((self.p / "AGENTS.md").exists())
+        self.dialog_click("确认首次接入 (1)")
+        self.w.sync_rules()
+        self.wait()
+        self.assertIn("写入 1 个项目", self.w.details.toPlainText())
+        text = (self.p / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- REPORelay:COMMON:SHA256=", text)
+        self.assertIn("通用条款。", text)
+        self.assertIn("# 项目专有规则\n<!-- REPORelay:PROJECT:END -->", text)
+        self.assertNotIn("工作区条款。", text)
+        self.assertIn("?? AGENTS.md", run(self.p, "status", "--porcelain"))
+        source.unlink()
+        with patch.object(self.w, "warn") as warn:
+            self.w.sync_rules()
+        self.assertIn("CLAUDE.md 未就绪", warn.call_args.args[0])
+        self.assertIn(rules.TEMPLATE, self.w.details.toPlainText())
 
     def test_pull_conflict_summary(self):
         self.conflict_batch(sync=False)

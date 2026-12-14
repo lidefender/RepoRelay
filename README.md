@@ -1,6 +1,6 @@
 # RepoRelay · 多仓库同步
 
-在 Windows 和 macOS 之间同步父仓库和多个独立子仓库，也能把现有项目文件夹原地建成独立仓库。另一台电脑可以关机。桌面端提供中文界面、一键同步、项目忽略与恢复、地址清单自动登记和首次换机恢复。
+在 Windows 和 macOS 之间同步父仓库和多个独立子仓库，也能把现有项目文件夹原地建成独立仓库。另一台电脑可以关机。桌面端提供中文界面、一键同步、项目忽略与恢复、规则同步、地址清单自动登记和首次换机恢复。
 
 ## 启动
 
@@ -47,6 +47,18 @@
 - 冲突时保留快照和合并现场，该仓库暂停，其他仓库继续。推送被拒时保留本地提交。查看底部记录核对各仓结果。单独使用 **一键拉取** 仍然只更新本地。
 - 点某一行的 **忽略**，该项目从主列表隐藏，不参与批量同步、清单导出、缺失仓库恢复或扫描补录。点 **已忽略**，勾选项目后点 **恢复显示**。已存在的仓库重新列出，缺失项目恢复到待克隆列表，不会自动克隆。
 - 忽略按本机工作目录和项目位置记忆，重启后仍生效。操作保留文件、Git 跟踪状态、`.gitignore` 和已有地址记录。隐藏一个项目不影响其他独立子仓库，父仓仍会检查与隐藏仓库的路径重叠。
+
+## 项目规则同步
+
+主仓库根目录的 `CLAUDE.md` 是唯一来源。其中 `COMMON`（通用规则）和 `DEVELOPMENT`（代码开发规则）两段单向下发给勾选的独立子仓库，`PROJECT`（项目专有规则）始终由各项目自己维护，主仓专有内容不下发。根目录 `AGENTS.md` 不作为来源。
+
+1. 勾选目标项目后点 **同步规则**。根仓库只作来源，不需要勾选。软件在本地解析三段标记，按文件列出新建、接入、更新或跳过，并在确认窗口显示来源路径和分段差异。
+2. 首次接入和日常更新分开确认。已有未分区旧文件的仓库先暂停，请先用 Codex 或 Claude 完成首次整理；取消或关闭窗口不会写入任何文件。
+3. 确认后只替换两个共享段及其校验值，项目专有段、区间外内容和文件权限保持原样。同一仓库的 `CLAUDE.md` 与 `AGENTS.md` 先全部核对，任一文件不通过则两份都不写。
+4. 共享段被手工修改、校验值缺失或不完整、规则文件已暂存或被 Git 忽略时，该仓库暂停并指出文件与段落。预览后主文件或目标文件变化时拒绝过期计划；写入失败按文件报告，重新预览只补未完成部分。
+5. 规则同步不调用模型、不联网、不修改 Git 索引、不提交或推送。跨设备分发仍走 Git 同步：主仓改动在另一端合并，独立子仓库各自拉取。
+
+三段标记、标题、校验范围和异常处理见 [规则同步规格](.scratch/reporelay-sync/rules.md)。标记行、标题和段落顺序由规格固定，手工编辑请保留标记。
 
 ## 拉取前快照与冲突处理
 
@@ -101,9 +113,10 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 - 常规同步不会创建托管仓库、强推或解决冲突。父仓库的 .gitignore 应忽略普通独立子仓库路径。父仓库跟踪了子仓库内容时暂停父仓操作。子模块和链接目录不批量同步。
 - 扫描和新增文件发现跳过 bin、obj、build、dist、node_modules 等常见产物目录，完整清单见 [relay.py](relay.py) 的 OUTPUT。真实项目若放在这些目录里，请直接选择其仓库根目录。
 - **图片按单张计算，最大 10 MiB（10,485,760 字节，含上限）**。项目建仓、预览并推送和拉取前快照都接受 PNG、JPEG、WebP、GIF、ICO、SVG 等常见图片。按扩展名识别，不区分大小写，完整列表见 [relay.py](relay.py) 的 IMAGE_EXTENSIONS。图片仍遵守 Git 忽略、构建目录、链接和密钥排除规则。
+- 规则同步只处理选中独立子仓库根目录的 `CLAUDE.md` 和 `AGENTS.md`，不递归、不改子目录同名文件；根仓库、已忽略项目、关联工作树和同级知识库不写入。共享段若引用主仓路径或本机绝对路径，需自行确认在子仓库中仍可定位。
 - 自动提交跳过 Git 忽略项、常见密钥文件（含 `.credentials.yaml` 和 `.credentials.yml`）、单个超过 10 MiB 的文件、其他疑似二进制、常见编译包和链接。已暂存的排除项或部分暂存会阻止该仓自动提交。规则不能识别所有密码或二进制，仍需核对预览。跳过的内容留在原机。若合并前仍有已跟踪文件改动，或远端新增路径与本地忽略文件重叠，软件会暂停该仓库。
 - 已提交历史会原样传输，包括其中的大文件。原分支清单使用 SSH 地址，工作区地址清单支持 GitHub HTTPS 和 SSH 地址。两端应分别配置提交者姓名和邮箱，建议在项目内统一换行符规则。
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md) 和 [性能规格](.scratch/reporelay-sync/performance.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md) 和 [性能规格](.scratch/reporelay-sync/performance.md)。
