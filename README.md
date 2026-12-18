@@ -2,9 +2,10 @@
 
 在 Windows 和 macOS 之间同步父仓库和多个独立子仓库，也能把现有项目文件夹原地建成独立仓库。另一台电脑可以关机。桌面端提供中文界面、一键同步、项目忽略与恢复、地址清单自动登记和首次换机恢复。
 
-## 启动
+## 启动与更新
 
-需要 Git、OpenSSH 和 64 位 Python 3.10～3.14。Windows 安装 Python 时保留 `py` 启动器。macOS 使用自行安装的 Python 3。首次启动联网安装 PySide6 Essentials，虚拟环境位于用户目录的 `.venvs/reporelay`，不写入工作区。
+- **Windows 免安装绿色包**：在 GitHub Releases 下载 `RepoRelay-win64.zip`，解压到可写目录后双击 `RepoRelay.exe`（仍需本机已安装 Git 与 OpenSSH）。软件启动时自动后台检查更新，也可点击顶部 **检查更新** 一键下载校验并自动替换重启。
+- **源码运行**：需要 Git、OpenSSH 和 64 位 Python 3.10～3.14。Windows 安装 Python 时保留 `py` 启动器。macOS 使用自行安装的 Python 3。首次启动联网安装 PySide6 Essentials，虚拟环境位于用户目录的 `.venvs/reporelay`，不写入工作区。
 
 - Windows 解压后双击 [启动.cmd](启动.cmd)，或在命令提示符运行 `启动.cmd "D:\code"`。
 - macOS 双击 [启动.command](启动.command)，或在终端运行 `zsh 启动.command "$HOME/Documents/code"`。如果系统的 python3 过旧，请先用新版 Python 创建上述虚拟环境。

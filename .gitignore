@@ -6,3 +6,6 @@ __pycache__/
 *.key
 *.pem
 .env
+build/
+dist/
+*.spec

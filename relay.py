@@ -6,6 +6,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -118,9 +119,16 @@ def batch(paths, action, notify, *, reverse=False, workers=MAX_WORKERS):
                 notify(jobs[job], value)
 
 
+def resource_path(name):
+    """返回随源码或打包目录附带的资源文件路径。"""
+    base = (Path(sys._MEIPASS) if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
+            else Path(__file__).resolve().parent)
+    return base / name
+
+
 def github_ssh(private):
     # 仅用于 github.com。向导和命名账号的 Git 传输使用同一份官方主机公钥。
-    hosts = Path(__file__).resolve().with_name("github_known_hosts")
+    hosts = resource_path("github_known_hosts")
     if not hosts.is_file() or linked(hosts):
         raise Stop("缺少 GitHub 主机公钥文件，请完整解压 RepoRelay")
     filename = hosts.as_posix().replace("%", "%%").replace('"', '\\"')

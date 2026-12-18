@@ -1,13 +1,14 @@
 """RepoRelay 桌面入口。"""
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSettings, QThread, Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import Qt, QSettings, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
@@ -19,10 +20,12 @@ import github_projects
 import manifest
 import project_ui
 import projects
+import updater
 from accounts import Accounts
 from key_wizard import KeyWizard
 from relay import (LocalFolder, MergeConflict, Stop, batch, code_tracked_dirs, inspect,
                    local_folders, preview, preview_snapshot, publish, pull, save_snapshot, scan)
+from version import APP_VERSION, RELEASES_PAGE_URL
 
 CSS = """
 QWidget {background:#f4f6fa;color:#182d45;font-size:14px;}
@@ -111,7 +114,7 @@ def confirm(parent, title, hint, text, action, commit=False, default_message=Non
 
 
 class Window(QMainWindow):
-    def __init__(self, initial="", settings=None):
+    def __init__(self, initial="", settings=None, *, check_updates=None):
         super().__init__()
         self.setWindowTitle("RepoRelay  ·  多仓库同步")
         self.resize(1190, 800)
@@ -119,6 +122,9 @@ class Window(QMainWindow):
         self.settings = settings or QSettings("RepoRelay", "RepoRelay")
         self.accounts = Accounts(self.settings)
         self.worker = None
+        self.update_worker = None
+        self.download_worker = None
+        self.available_update = None
         self.root = None
         self.repos = {}
         self.worktrees = []
@@ -136,7 +142,8 @@ class Window(QMainWindow):
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
         self.match_button = button("匹配 code 子仓库", self.match_code)
-        line(layout, label("RepoRelay", "title"), label("多仓库同步  /  0.10.0"), None,
+        self.update_button = button("检查更新", lambda: self.check_updates(silent=False))
+        line(layout, label("RepoRelay", "title"), label(f"多仓库同步  /  {APP_VERSION}"), self.update_button, None,
              button("项目建仓", self.make_project), self.match_button,
              button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
@@ -217,15 +224,22 @@ class Window(QMainWindow):
         layout.addWidget(self.details, 1)
         if self.folder.text() and Path(self.folder.text()).is_dir():
             self.rescan()
+        if check_updates is None:
+            check_updates = (os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+                             and not os.environ.get("REPORELAY_NO_UPDATE_CHECK"))
+        if check_updates:
+            QTimer.singleShot(800, lambda: self.check_updates(silent=True))
 
     def warn(self, text):
         QMessageBox.warning(self, "RepoRelay", str(text))
 
     def closeEvent(self, event):
-        if self.worker:
+        if self.worker or self.download_worker:
             event.ignore()
             self.warn("任务仍在执行，请等待结束后关闭")
         else:
+            if self.update_worker and self.update_worker.isRunning():
+                self.update_worker.wait(3000)
             event.accept()
 
     def invalidate(self):
@@ -934,6 +948,133 @@ class Window(QMainWindow):
             self.rescan()
         self.start("恢复", lambda emit: manifest.restore(self.root, entries, keys, emit),
                    len(entries), restored)
+
+    def check_updates(self, *, silent=False):
+        if not silent and self.available_update is not None:
+            self.prompt_update(self.available_update)
+            return
+        if self.update_worker or self.download_worker:
+            return
+        if not silent:
+            self.update_button.setEnabled(False)
+            self.update_button.setText("正在检查…")
+        outcome = []
+
+        def task(emit):
+            outcome.append(updater.check_update(timeout=6 if silent else 15))
+
+        worker = Worker(task)
+        self.update_worker = worker
+
+        def done():
+            error = worker.error
+            self.update_worker = None
+            worker.deleteLater()
+            if self.available_update is None:
+                self.update_button.setText("检查更新")
+            self.update_button.setEnabled(True)
+            if error:
+                if not silent:
+                    self.warn(error)
+                return
+            result = outcome[0]
+            if result.available and result.release is not None:
+                self.available_update = result.release
+                self.update_button.setText(f"更新到 v{result.release.version}")
+                self.update_button.setObjectName("primary")
+                self.update_button.style().unpolish(self.update_button)
+                self.update_button.style().polish(self.update_button)
+                self.log(f"发现新版本 v{result.release.version}（当前 v{result.current}），点击顶部按钮可更新")
+                if not silent:
+                    self.prompt_update(result.release)
+            elif not silent:
+                note = "（暂无已发布版本）" if result.no_release else ""
+                QMessageBox.information(self, "RepoRelay", f"当前已是最新版本 v{result.current}{note}")
+
+        worker.finished.connect(done)
+        worker.start()
+
+    def prompt_update(self, release):
+        if self.worker or self.download_worker:
+            return self.warn("任务仍在执行，请等待结束后再更新")
+        target_dir, reason = updater.self_update_target()
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"发现新版本 v{release.version}")
+        dlg.resize(680, 420)
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(label(f"发现新版本 v{release.version}", "title"))
+        hint_text = f"当前版本 v{APP_VERSION} → 最新版本 v{release.version}。"
+        if reason:
+            hint_text += f" {reason}。"
+        info = label(hint_text)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        view = QTextEdit()
+        view.setReadOnly(True)
+        details = [release.notes or "包含功能改进与问题修复。", "", f"下载地址：{release.url}",
+                   f"SHA-256：{release.sha256}"]
+        view.setPlainText("\n".join(details))
+        layout.addWidget(view)
+        action = button("立即下载并更新" if target_dir else "打开发布页面", dlg.accept, True)
+        cancel = button("稍后再说", dlg.reject)
+        line(layout, None, cancel, action)
+        cancel.setDefault(True)
+        if not dlg.exec():
+            return
+        if target_dir:
+            self.install_update(release, target_dir)
+        else:
+            QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL))
+
+    def install_update(self, release, target_dir):
+        if self.worker or self.download_worker:
+            return self.warn("任务仍在执行，请等待结束后再更新")
+        self.panel.setEnabled(False)
+        self.summary.setText(f"正在下载更新 v{release.version}…")
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        downloaded = []
+
+        def task(emit):
+            def on_progress(received, total):
+                if total > 0:
+                    emit("progress", int(received * 100 / total))
+            downloaded.append(updater.download_update(release, progress=on_progress))
+
+        worker = Worker(task)
+        self.download_worker = worker
+
+        def on_item(kind, value):
+            if kind == "progress":
+                self.progress.setValue(max(0, min(100, int(value))))
+
+        def done():
+            error = worker.error
+            self.download_worker = None
+            worker.deleteLater()
+            if error:
+                self.panel.setEnabled(True)
+                self.progress.setRange(0, 1)
+                self.progress.setValue(1)
+                self.count()
+                self.log(f"更新失败 · {error}")
+                self.warn(error)
+                return
+            package_dir, staging_root = downloaded[0]
+            try:
+                updater.launch_windows_update(package_dir, staging_root, target_dir)
+            except Exception as exc:
+                self.panel.setEnabled(True)
+                self.progress.setRange(0, 1)
+                self.progress.setValue(1)
+                self.count()
+                self.warn(f"启动更新程序失败 · {exc}")
+                return
+            QApplication.quit()
+
+        worker.item.connect(on_item)
+        worker.finished.connect(done)
+        worker.start()
 
 
 if __name__ == "__main__":

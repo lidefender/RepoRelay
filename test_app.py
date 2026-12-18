@@ -478,3 +478,28 @@ class Desktop(unittest.TestCase):
         self.dialog_click("确认并导出清单", choose)
         selection = project_ui.mapping(self.w, choices)
         self.assertFalse(any(selection.values()))
+
+    def test_update_check_and_install_prompt(self):
+        import updater
+        release = updater.ReleaseInfo(
+            "9.9.9", "v9.9.9",
+            "https://github.com/lidefender/RepoRelay/releases/download/v9.9.9/RepoRelay-win64.zip",
+            "a" * 64,
+            "新增自动更新",
+        )
+        check = updater.UpdateCheck(True, "0.11.0", release)
+        with patch("updater.check_update", return_value=check):
+            self.w.check_updates(silent=True)
+            deadline = time.monotonic() + 10
+            while self.w.update_worker is not None:
+                self.gui.processEvents()
+                time.sleep(0.01)
+                self.assertLess(time.monotonic(), deadline)
+            self.gui.processEvents()
+        self.assertEqual(self.w.update_button.text(), "更新到 v9.9.9")
+        self.assertIn("发现新版本 v9.9.9", self.w.details.toPlainText())
+        with patch("updater.self_update_target", return_value=(self.base, "")), \
+                patch.object(self.w, "install_update") as install:
+            self.dialog_click("立即下载并更新")
+            self.w.update_button.click()
+            install.assert_called_once_with(release, self.base)

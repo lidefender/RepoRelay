@@ -6,11 +6,11 @@ import subprocess
 from pathlib import Path
 
 import manifest
-from relay import Stop
+from relay import Stop, resource_path
 
 
 def profile():
-    return json.loads(Path(__file__).with_name("lidefender-code.json").read_text(encoding="utf-8"))
+    return json.loads(resource_path("lidefender-code.json").read_text(encoding="utf-8"))
 
 
 def gh(*args, login=""):
