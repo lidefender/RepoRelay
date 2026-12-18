@@ -8,13 +8,15 @@ import stat
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
 MAX_SIZE = 10 * 1024 * 1024
 MAX_WORKERS = 8
+LOCAL_WORKERS = min(16, max(MAX_WORKERS, (os.cpu_count() or 4) * 2))
+NET_WORKERS = 12
 IMAGE_EXTENSIONS = {".png", ".apng", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".avif",
                     ".bmp", ".tif", ".tiff", ".ico", ".icns", ".heic", ".heif", ".svg", ".svgz"}
 OUTPUT = {".venv", "node_modules", "__pycache__", "bin", "obj", "build", "dist",
@@ -111,16 +113,39 @@ def scan(root, *, worktrees=None):
 
 
 def batch(paths, action, notify, *, reverse=False, workers=MAX_WORKERS):
-    # 每层并发，避免父子同时写。每项都独立报告错误。
+    # 仅在存在真实父子包含关系的仓库间串行，其余同级、深层及外部仓库全部并行。
+    ordered = list(dict.fromkeys(paths))
+    if not ordered:
+        return
+    path_set = set(ordered)
+    remaining = {}
+    dependents = {p: [] for p in ordered}
+    for p in ordered:
+        ancestors = [a for a in p.parents if a in path_set]
+        if reverse:
+            remaining.setdefault(p, 0)
+            for a in ancestors:
+                remaining[a] = remaining.get(a, 0) + 1
+                dependents[p].append(a)
+        else:
+            remaining[p] = len(ancestors)
+            for a in ancestors:
+                dependents[a].append(p)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for level in sorted({len(p.parts) for p in paths}, reverse=reverse):
-            jobs = {pool.submit(action, p): p for p in paths if len(p.parts) == level}
-            for job in as_completed(jobs):
+        pending = {pool.submit(action, p): p for p in ordered if remaining[p] == 0}
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for job in done:
+                p = pending.pop(job)
                 try:
                     value = job.result()
                 except Exception as exc:
                     value = exc
-                notify(jobs[job], value)
+                notify(p, value)
+                for child in dependents[p]:
+                    remaining[child] -= 1
+                    if remaining[child] == 0:
+                        pending[pool.submit(action, child)] = child
 
 
 def resource_path(name):

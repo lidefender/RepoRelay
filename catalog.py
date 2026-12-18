@@ -12,7 +12,7 @@ from datetime import date
 from pathlib import Path
 
 import manifest
-from relay import MAX_WORKERS, Stop, batch, inside_worktree, linked, run, ssh_url
+from relay import LOCAL_WORKERS, MAX_WORKERS, Stop, batch, inside_worktree, linked, run, ssh_url
 
 FILENAME = "github-仓库地址.json"
 ROOT = "lidefender/code"
@@ -157,7 +157,7 @@ def assess(root, book, ignored=()):
             return state(root, entry)
         except (Stop, OSError) as exc:
             return f"需要核对 · {exc}"
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=LOCAL_WORKERS) as pool:
         return dict(zip(entries, pool.map(classify, entries)))
 
 
