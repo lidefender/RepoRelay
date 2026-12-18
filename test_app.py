@@ -87,16 +87,48 @@ class Desktop(unittest.TestCase):
 
     def test_sync_cancel_and_initial_push(self):
         with patch("app.confirm", return_value=None) as dlg:
-            self.w.synchronize()
+            self.w.synchronize_with_snapshot()
             self.wait()
             self.assertIn("source", dlg.call_args.args[3])
         self.assertFalse(run(self.p, "ls-files"))
         self.assertFalse(run(self.base / "remote", "rev-parse", "--verify", "-q", "HEAD", optional=True))
         self.dialog_click("确认同步")
-        self.w.synchronize()
+        self.w.sync_snapshot_action.trigger()
         self.wait()
         self.assertIn("已同步并核对", self.w.details.toPlainText())
         self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+
+    def test_snapshot_button_and_plain_sync(self):
+        (self.p / ".env").write_text("secret")
+        with patch("app.confirm") as dlg:
+            self.w.sync_button.click()
+            self.wait()
+            dlg.assert_not_called()
+        self.assertIn("未自动提交", self.w.details.toPlainText())
+        self.assertFalse(run(self.p, "ls-files"))
+        self.assertFalse(run(self.base / "remote", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.snapshot_button.click()
+            self.wait()
+            self.assertIn("source", dlg.call_args.args[3])
+        self.assertFalse(run(self.p, "ls-files"))
+        self.dialog_click("确认保存快照")
+        self.w.snapshot_button.click()
+        self.wait()
+        self.assertIn("已保存快照", self.w.details.toPlainText())
+        self.assertEqual(run(self.p, "ls-files"), "source")
+        self.assertFalse(run(self.base / "remote", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        (self.p / "later").write_text("keep local")
+        def check_no_commit_input(dlg):
+            from PySide6.QtWidgets import QLineEdit
+            self.assertFalse(dlg.findChildren(QLineEdit))
+        self.dialog_click("确认同步", check_no_commit_input)
+        self.w.sync_button.click()
+        self.wait()
+        self.assertIn("已同步并核对", self.w.details.toPlainText())
+        self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+        self.assertFalse(run(self.base / "remote", "ls-tree", "main", "later"))
+        self.assertEqual((self.p / "later").read_text(), "keep local")
 
     def test_sync_conflict_summary(self):
         self.conflict_batch(sync=True)
@@ -107,7 +139,7 @@ class Desktop(unittest.TestCase):
         self.w.rescan()
         self.wait()
         with patch("app.confirm", return_value="同步") as dlg:
-            self.w.synchronize()
+            self.w.synchronize_with_snapshot()
             self.wait()
             self.assertIn("【无远端项目】跳过", dlg.call_args.args[3])
         self.assertIn("本次同步共 1 个仓库未完成", self.w.details.toPlainText())
@@ -134,7 +166,7 @@ class Desktop(unittest.TestCase):
         self.wait()
         if sync:
             with patch("app.confirm", return_value="一次确认") as confirm:
-                self.w.synchronize()
+                self.w.synchronize_with_snapshot()
                 self.wait()
                 confirm.assert_called_once()
                 self.assertIn("待拉取 1", confirm.call_args.args[3])

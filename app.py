@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt, QSettings, QThread, Signal
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
     QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -22,7 +22,7 @@ import projects
 from accounts import Accounts
 from key_wizard import KeyWizard
 from relay import (LocalFolder, MergeConflict, Stop, batch, code_tracked_dirs, inspect,
-                   local_folders, preview, publish, pull, scan)
+                   local_folders, preview, preview_snapshot, publish, pull, save_snapshot, scan)
 
 CSS = """
 QWidget {background:#f4f6fa;color:#182d45;font-size:14px;}
@@ -30,9 +30,14 @@ QLabel#title {font-size:26px;font-weight:700;}
 QLabel#hint {color:#52677f;font-size:13px;}
 QPushButton {padding:8px 14px;background:white;border:1px solid #ced9e6;border-radius:6px;}
 QPushButton:hover {background:#e5eefb;}
-QPushButton#primary {background:#1763cb;color:white;border:1px solid #1763cb;font-weight:bold;}
-QPushButton#primary:hover {background:#0e50a9;}
-QPushButton:disabled,QPushButton#primary:disabled {background:#e5eaf1;color:#8491a6;border-color:#dde4ee;}
+QPushButton#primary,QPushButton#primary_left,QPushButton#primary_menu {background:#1763cb;color:white;border:1px solid #1763cb;font-weight:bold;}
+QPushButton#primary:hover,QPushButton#primary_left:hover,QPushButton#primary_menu:hover {background:#0e50a9;}
+QPushButton#primary_left {border-right:1px solid #4d8ce0;border-top-right-radius:0;border-bottom-right-radius:0;}
+QPushButton#primary_menu {border-left:0;border-top-left-radius:0;border-bottom-left-radius:0;padding:8px 0;min-width:26px;max-width:26px;}
+QPushButton:disabled,QPushButton#primary:disabled,QPushButton#primary_left:disabled,QPushButton#primary_menu:disabled {background:#e5eaf1;color:#8491a6;border-color:#dde4ee;}
+QMenu {background:white;border:1px solid #ced9e6;padding:4px;}
+QMenu::item {padding:7px 14px;border-radius:4px;}
+QMenu::item:selected {background:#e5eefb;color:#182d45;}
 QLineEdit, QTextEdit, QTableWidget {background:white;border:1px solid #d6dfe9;border-radius:7px;padding:6px;selection-background-color:#cfe3ff;selection-color:#12385a;}
 QTableWidget {alternate-background-color:#f7faff;}
 QHeaderView::section {background:#eaf0f7;color:#48607c;border:0;padding:9px;font-weight:600;}
@@ -81,7 +86,7 @@ class Worker(QThread):
             self.error = e
 
 
-def confirm(parent, title, hint, text, action, commit=False):
+def confirm(parent, title, hint, text, action, commit=False, default_message=None):
     dlg = QDialog(parent)
     dlg.setWindowTitle(title)
     dlg.resize(800, 550)
@@ -94,7 +99,7 @@ def confirm(parent, title, hint, text, action, commit=False):
     view.setReadOnly(True)
     view.setPlainText(text)
     layout.addWidget(view)
-    message = QLineEdit(datetime.now().strftime("同步工作区 %Y-%m-%d %H:%M"))
+    message = QLineEdit(default_message or datetime.now().strftime("同步工作区 %Y-%m-%d %H:%M"))
     ok = button(action, dlg.accept, True)
     if commit:
         line(layout, label("提交说明"), message)
@@ -151,9 +156,29 @@ class Window(QMainWindow):
         self.summary = label("请选择工作目录")
         self.ignored_button = button("已忽略 (0)", self.manage_ignored)
         self.ignored_button.setEnabled(False)
+        self.snapshot_button = button("保存当前快照", self.snapshot_only)
+        self.snapshot_button.setToolTip("仅在本地当前分支提交合规改动，不拉取也不推送")
+        sync_box = QWidget()
+        sync_row = QHBoxLayout(sync_box)
+        sync_row.setContentsMargins(0, 0, 0, 0)
+        sync_row.setSpacing(0)
+        self.sync_button = QPushButton("一键同步")
+        self.sync_button.setObjectName("primary_left")
+        self.sync_button.setToolTip("仅整合远端并推送已有提交，不自动提交未保存的本地改动")
+        self.sync_button.clicked.connect(self.synchronize)
+        self.sync_menu_button = QPushButton("▾")
+        self.sync_menu_button.setObjectName("primary_menu")
+        self.sync_menu_button.setFixedHeight(self.sync_button.sizeHint().height())
+        self.sync_menu_button.setToolTip("展开更多同步选项")
+        self.sync_menu = QMenu(self.sync_menu_button)
+        self.sync_snapshot_action = self.sync_menu.addAction(
+            "一键提交本地快照并同步", self.synchronize_with_snapshot)
+        self.sync_menu_button.clicked.connect(self.open_sync_menu)
+        sync_row.addWidget(self.sync_button)
+        sync_row.addWidget(self.sync_menu_button)
         line(layout, self.summary, None, self.ignored_button, button("全选", lambda: self.select(True)),
-             button("清空", lambda: self.select(False)), button("一键拉取", self.download),
-             button("预览并推送", self.prepare), button("一键同步", self.synchronize, True))
+             button("清空", lambda: self.select(False)), self.snapshot_button,
+             button("一键拉取", self.download), button("预览并推送", self.prepare), sync_box)
         self.catalog_bar = QWidget()
         catalog_line = QHBoxLayout(self.catalog_bar)
         catalog_line.setContentsMargins(0, 0, 0, 0)
@@ -187,7 +212,7 @@ class Window(QMainWindow):
         layout.addWidget(self.table, 3)
         self.details = QTextEdit()
         self.details.setReadOnly(True)
-        layout.addWidget(label("一键同步会先预览，确认后提交、合并并推送。一键拉取只在本地提交快照和合并。"))
+        layout.addWidget(label("保存当前快照仅在本地提交；一键同步仅整合已提交内容与远端并推送，展开右侧可一键提交本地快照并同步。一键拉取只在本地提交快照和合并。"))
         self.details.setPlaceholderText("操作记录会显示在这里。遇到合并冲突时，仅暂停对应仓库。")
         layout.addWidget(self.details, 1)
         if self.folder.text() and Path(self.folder.text()).is_dir():
@@ -384,9 +409,19 @@ class Window(QMainWindow):
             status = "已暂停 · " + str(value)
         elif error:
             status = ("跳过 · " if self.title == "扫描" else "未完成 · ") + str(value)
-        elif self.title in ("预览", "同步预览"):
+        elif self.title == "快照预览":
+            status = (f"待保存 {len(value.changes)} 项 · 排除 {len(value.skipped)} 项"
+                      if value.changes else f"无本地改动 · 排除 {len(value.skipped)} 项")
+        elif self.title == "同步预览":
+            if not (value.ahead or value.behind):
+                state = "已是最新" if value.repo.head else "空仓库"
+                status = f"{state} · 有未保存改动" if value.dirty else state
+            else:
+                status = f"待推 {value.ahead} · 待拉 {value.behind}" + (
+                    " · 有未保存改动" if value.dirty else "")
+        elif self.title in ("预览", "同步快照预览"):
             status = f"待提交 {len(value.changes)} 项 · 待推 {value.ahead} · 待拉 {value.behind} · 排除 {len(value.skipped)} 项"
-            if self.title == "同步预览" and not (value.changes or value.ahead or value.behind):
+            if self.title == "同步快照预览" and not (value.changes or value.ahead or value.behind):
                 state = "已是最新" if value.repo.head else "空仓库"
                 status = f"{state} · 排除 {len(value.skipped)} 项"
         elif self.title == "扫描":
@@ -576,7 +611,13 @@ class Window(QMainWindow):
         def action(path):
             identities[path].check()
             return fn(repos[path], children, identities[path])
-        is_preview = title in ("预览", "同步预览")
+        preview_modes = {
+            "快照预览": "snapshot",
+            "预览": "push",
+            "同步预览": "sync",
+            "同步快照预览": "sync_snapshot",
+        }
+        is_preview = title in preview_modes
         preview_failures = sum(isinstance(v, Exception) for v in self.events.values()) if title == "同步" else 0
         def refresh(path, updated):
             previous = repos[path]
@@ -584,13 +625,13 @@ class Window(QMainWindow):
                     and updated.url == previous.url):
                 repos[path] = updated
         def task(emit):
-            batch(paths, action, emit, reverse=title in ("推送", "同步"))
+            batch(paths, action, emit, reverse=title in ("推送", "同步", "保存快照"))
             if not is_preview:
                 batch(paths, inspect, refresh)
         def done():
             self.repos.update(repos)
             if is_preview:
-                self.approve(identities, sync=title == "同步预览")
+                self.approve(identities, mode=preview_modes[title])
             elif title in ("拉取", "同步"):
                 if preview_failures:
                     failed = sum(isinstance(v, Exception) for v in self.events.values())
@@ -633,6 +674,12 @@ class Window(QMainWindow):
         line(layout, None, button("知道了", dlg.accept, True))
         dlg.open()
 
+    def open_sync_menu(self):
+        self.sync_menu.exec(self.sync_button.mapToGlobal(self.sync_button.rect().bottomLeft()))
+
+    def snapshot_only(self):
+        self.operate("快照预览", preview_snapshot)
+
     def download(self):
         self.operate("拉取", pull)
 
@@ -640,11 +687,42 @@ class Window(QMainWindow):
         self.operate("预览", preview)
 
     def synchronize(self):
-        self.operate("同步预览", lambda r, c, k: preview(r, c, k, sync=True))
+        self.operate("同步预览", lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=False))
 
-    def approve(self, identities, *, sync=False):
+    def synchronize_with_snapshot(self):
+        self.operate("同步快照预览", lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=True))
+
+    def approve(self, identities, *, mode="push"):
         plans = {}
         lines = []
+        if mode == "snapshot":
+            for path, plan in sorted(self.events.items()):
+                if isinstance(plan, Exception):
+                    lines.append(f"【{self.name(path)}】跳过 · {plan}\n")
+                    continue
+                r = plan.repo
+                lines.append(f"【{self.name(path)}】{r.branch}   待保存 {len(plan.changes)} 项 · 排除 {len(plan.skipped)} 项")
+                lines.extend(f"  {op}   {name!r}" for name, op in plan.changes)
+                lines.extend(f"  跳过   {name!r} · {why}" for name, why in plan.skipped)
+                lines.append("")
+                if plan.changes:
+                    plans[path] = plan
+            if not plans:
+                self.log("没有可保存的本地改动。\n" + "\n".join(lines))
+                return
+            hint = ("请核对新增、修改与删除。常见产物目录、Git 忽略项和受保护文件默认不列出。"
+                    "确认后仅提交到本地当前分支，不拉取也不推送。取消不会生成提交。")
+            message = confirm(self, f"确认保存快照 {len(plans)} 个仓库", hint,
+                              "\n".join(lines), "确认保存快照", True,
+                              default_message=datetime.now().strftime("本地快照 %Y-%m-%d %H:%M"))
+            if message:
+                self.operate("保存快照", lambda r, c, k: save_snapshot(plans[r.path], c, k, message),
+                             list(plans), identities)
+            else:
+                self.log("已取消保存快照，未生成本地提交")
+            return
+        sync = mode in ("sync", "sync_snapshot")
+        take_snapshot = mode != "sync"
         for path, plan in sorted(self.events.items()):
             if isinstance(plan, Exception):
                 lines.append(f"【{self.name(path)}】跳过 · {plan}\n")
@@ -652,25 +730,34 @@ class Window(QMainWindow):
             r = plan.repo
             direction = "↔" if sync else "→"
             incoming = f" · 待拉取 {plan.behind} 个提交" if sync else ""
-            lines.append(f"【{self.name(path)}】凭证 {identities[path].label} · {r.branch} {direction} {r.remote}/{r.target}   已有 {plan.ahead} 个待推提交{incoming}")
+            dirty_note = " · 未保存本地改动（不提交）" if not take_snapshot and plan.dirty else ""
+            lines.append(f"【{self.name(path)}】凭证 {identities[path].label} · {r.branch} {direction} {r.remote}/{r.target}   已有 {plan.ahead} 个待推提交{incoming}{dirty_note}")
             if re.match(r"^(?:https?|ssh)://", r.url) or re.match(r"^[^/]+@[^:]+:", r.url):
                 safe_url = re.sub(r"(://)[^/]*@", r"\1", r.url).split("?")[0].split("#")[0]
                 lines.append("  " + safe_url)
-            lines.extend(f"  {op}   {name!r}" for name, op in plan.changes)
-            lines.extend(f"  跳过   {name!r} · {why}" for name, why in plan.skipped)
+            if take_snapshot:
+                lines.extend(f"  {op}   {name!r}" for name, op in plan.changes)
+                lines.extend(f"  跳过   {name!r} · {why}" for name, why in plan.skipped)
             lines.append("")
             if plan.changes or plan.ahead or plan.behind:
                 plans[path] = plan
         operation = "同步" if sync else "推送"
         if not plans:
-            self.log(f"没有可{operation}的内容。\n" + "\n".join(lines))
+            if mode == "sync" and any(not isinstance(p, Exception) and p.dirty for p in self.events.values()):
+                self.log("没有可同步的已提交内容（工作区有未保存改动，未自动提交）。\n" + "\n".join(lines))
+            else:
+                self.log(f"没有可{operation}的内容。\n" + "\n".join(lines))
             return
-        hint = ("确认后逐仓提交本地改动、合并远端并按需推送。冲突仓库暂停，其他仓库继续。已有提交会随历史推送。"
-                if sync else "请核对新增、修改与删除。常见产物目录和 Git 忽略项默认不列出。已有提交将原样推送，包含其中已提交的大文件。取消不会提交或推送。")
+        if mode == "sync":
+            hint = "确认后按需合并远端并推送已有提交，不自动提交未保存的本地改动。冲突仓库暂停，其他仓库继续。"
+        elif mode == "sync_snapshot":
+            hint = "确认后逐仓提交本地改动、合并远端并按需推送。冲突仓库暂停，其他仓库继续。已有提交会随历史推送。"
+        else:
+            hint = "请核对新增、修改与删除。常见产物目录和 Git 忽略项默认不列出。已有提交将原样推送，包含其中已提交的大文件。取消不会提交或推送。"
         message = confirm(self, f"确认{operation} {len(plans)} 个仓库", hint,
             "\n".join(lines), "确认同步" if sync else "确认提交并推送", any(p.changes for p in plans.values()))
         if message:
-            self.operate(operation, lambda r, c, k: publish(plans[r.path], c, k, message, sync=sync),
+            self.operate(operation, lambda r, c, k: publish(plans[r.path], c, k, message, sync=sync, take_snapshot=take_snapshot),
                          list(plans), identities)
         else:
             self.log("已取消同步，未提交、合并或推送" if sync else "已取消提交和推送")
