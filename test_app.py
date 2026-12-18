@@ -564,7 +564,8 @@ class Desktop(unittest.TestCase):
                 time.sleep(0.01)
             self.wait()
             self.assertEqual(gh.call_args_list[1].args, ("repo", "create", "alice/pub-repo", "--public"))
-        self.assertEqual(run(pub_remote, "show", "main:readme.txt"), "hello")
+        branch = run(no_remote, "branch", "--show-current")
+        self.assertEqual(run(pub_remote, "show", f"{branch}:readme.txt"), "hello")
         self.assertIn(no_remote, self.w.selected())
         self.assertEqual(self.w.accounts.selected(no_remote, expected_url), "alice")
 
