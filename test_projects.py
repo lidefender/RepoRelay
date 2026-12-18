@@ -177,3 +177,47 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(run(self.remote, "rev-parse", "dev^"), original)
         self.assertEqual(run(self.remote, "show", "dev:work"), "version 2")
         self.assertEqual(projects.handover(plan, tip), "父仓无需修改")
+
+    def test_public_create_and_verify(self):
+        name = "example/project"
+        bad = dict(sshUrl=self.url, isPrivate=True, nameWithOwner=name)
+        with patch("github_projects.gh", side_effect=["example", "", json.dumps(bad)]):
+            with self.assertRaisesRegex(Stop, "公开属性"):
+                github.create_repo(name, public=True)
+        good = dict(sshUrl=self.url, isPrivate=False, nameWithOwner=name)
+        gh = self.use(patch("github_projects.gh", side_effect=["example", "", json.dumps(good)]))
+        plan = projects.prepare(self.root, self.path, name, True, visibility="public")
+        tip = projects.send(plan, "", "public release")
+        self.assertEqual(gh.call_args_list[1].args, ("repo", "create", name, "--public"))
+        self.assertEqual(tip.head, run(self.remote, "rev-parse", "main"))
+
+    def test_allow_root_no_remote(self):
+        solo = self.base / "solo"
+        solo.mkdir()
+        run(solo, "init", "-b", "main")
+        (solo / "app.txt").write_text("root repo")
+        with self.assertRaises(Stop):
+            projects.prepare(solo, solo, self.url, False)
+        plan = projects.prepare(solo, solo, self.url, False, allow_root=True)
+        tip = projects.send(plan, "", "solo push")
+        self.assertEqual(run(self.remote, "show", "main:app.txt"), "root repo")
+        self.assertEqual(tip.url, self.url)
+
+    def test_external_project_prepare_and_guard(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "doc.txt").write_text("external")
+        with self.assertRaises(Stop):
+            projects.prepare(self.root, outside, self.url, False)
+        plan = projects.prepare(self.root, outside, self.url, False, allow_external=True)
+        tip = projects.send(plan, "", "external push")
+        self.assertEqual(run(self.remote, "show", "main:doc.txt"), "external")
+        self.assertEqual(tip.url, self.url)
+
+        nested_root = self.base / "another_repo"
+        nested_root.mkdir()
+        run(nested_root, "init", "-b", "main")
+        nested_child = nested_root / "sub"
+        nested_child.mkdir()
+        with self.assertRaisesRegex(Stop, "位于另一个 Git 仓库内"):
+            projects.prepare(self.root, nested_child, self.url, False, allow_external=True)

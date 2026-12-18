@@ -43,11 +43,14 @@ def actions(dlg, layout, title):
     return btn
 
 
-def setup(parent, path):
-    dlg, layout = dialog(parent, "项目文件夹独立建仓",
-        f"{path}\n\n下一步会在原目录初始化 main 或沿用已有仓库，并将父仓已忽略的内部文件记入本地排除规则。取消后续预览会保留这些本地设置。")
+def setup(parent, path, default_mode=0):
+    title = "绑定账号并发布项目" if default_mode else "项目文件夹独立建仓"
+    hint = (f"{path}\n\n选择目标 GitHub 账号与仓库可见性（私有或公开），或关联已有远端地址。确认预览后才会创建远端仓库并推送。"
+            if default_mode else
+            f"{path}\n\n下一步会在原目录初始化 main 或沿用已有仓库，并将父仓已忽略的内部文件记入本地排除规则。取消后续预览会保留这些本地设置。")
+    dlg, layout = dialog(parent, title, hint)
     mode = QComboBox()
-    mode.addItems(["关联已有远端", "在 GitHub 创建个人私有仓库"])
+    mode.addItems(["关联已有远端", "在 GitHub 创建个人私有仓库", "在 GitHub 创建个人公开仓库"])
     layout.addWidget(mode)
     address = QLineEdit()
     layout.addWidget(address)
@@ -65,24 +68,36 @@ def setup(parent, path):
 
     def update_owner():
         if mode.currentIndex():
-            address.setText(owner() + "/" + address.text().split("/")[-1])
+            address.setText(owner() + "/" + (address.text().split("/")[-1] or path.name))
     credential.currentIndexChanged.connect(update_owner)
     note = QLabel()
     note.setWordWrap(True)
     layout.addWidget(note)
-    ok = actions(dlg, layout, "初始化并预览")
+    ok = actions(dlg, layout, "预览并发布" if default_mode else "初始化并预览")
     ok.setEnabled(False)
     address.textChanged.connect(lambda text: ok.setEnabled(bool(text.strip())))
+    previous = [0]
 
     def change(index):
         address.setPlaceholderText("所有者/仓库名" if index else "git@github.com:所有者/仓库.git 或 GitHub HTTPS 地址")
-        address.setText(owner() + "/" + path.name if index else "")
-        note.setText("需要 gh auth login 登录对应账号。确认快照后才创建私有仓库，推送使用 SSH。"
-                     if index else "已有本地历史会一并推送。已配置远端的项目须填写原地址。")
+        if index:
+            repo_name = address.text().split("/")[-1] if previous[0] and address.text().strip() else path.name
+            address.setText(owner() + "/" + repo_name)
+        else:
+            address.setText("")
+        previous[0] = index
+        if index == 1:
+            note.setText("需要 gh auth login 登录对应账号。确认快照后才创建私有仓库，推送使用 SSH。")
+        elif index == 2:
+            note.setText("需要 gh auth login 登录对应账号。确认快照后才创建公开仓库，所有人可见，推送使用 SSH。")
+        else:
+            note.setText("已有本地历史会一并推送。已配置远端的项目须填写原地址。")
     mode.currentIndexChanged.connect(change)
-    change(0)
+    mode.setCurrentIndex(default_mode)
+    change(default_mode)
     if dlg.exec():
-        return address.text().strip(), bool(mode.currentIndex()), credential.currentData()
+        visibility = "public" if mode.currentIndex() == 2 else "private"
+        return address.text().strip(), mode.currentIndex() > 0, credential.currentData(), visibility
 
 
 def mapping(parent, choices, error=""):

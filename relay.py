@@ -31,6 +31,10 @@ class MergeConflict(Stop):
     """保留原生 Git 合并状态，交由用户解决。"""
 
 
+class NoRemote(Stop):
+    """本地仓库尚未配置任何远端。"""
+
+
 def merge_issue(path, cause=None):
     stages = run(path, "ls-files", "--unmerged", "-z")
     names = dict.fromkeys(row.split("\t", 1)[1] for row in stages.split("\0") if row)
@@ -231,6 +235,8 @@ def inspect(path, *, pending_url=""):
         url = run(path, "remote", "get-url", "--all", remote)
     except Stop as exc:
         if "No such remote" in str(exc):
+            if not run(path, "remote") and remote == "origin" and merge == ref:
+                raise NoRemote("请配置上游分支或 origin") from exc
             raise Stop("请配置上游分支或 origin") from exc
         raise
     pushurl = run(path, "remote", "get-url", "--push", "--all", remote)

@@ -23,8 +23,9 @@ import projects
 import updater
 from accounts import Accounts
 from key_wizard import KeyWizard
-from relay import (LocalFolder, MergeConflict, Stop, batch, code_tracked_dirs, inspect,
-                   local_folders, preview, preview_snapshot, publish, pull, save_snapshot, scan)
+from relay import (LocalFolder, MergeConflict, NoRemote, Stop, batch, code_tracked_dirs, inspect,
+                   inside_worktree, linked, local_folders, preview, preview_snapshot, publish,
+                   pull, save_snapshot, scan)
 from version import APP_VERSION, RELEASES_PAGE_URL
 
 CSS = """
@@ -41,6 +42,10 @@ QPushButton:disabled,QPushButton#primary:disabled,QPushButton#primary_left:disab
 QMenu {background:white;border:1px solid #ced9e6;padding:4px;}
 QMenu::item {padding:7px 14px;border-radius:4px;}
 QMenu::item:selected {background:#e5eefb;color:#182d45;}
+QMenuBar {background:white;border-bottom:1px solid #d6dfe9;padding:2px 8px;}
+QMenuBar::item {padding:6px 12px;border-radius:4px;background:transparent;}
+QMenuBar::item:selected {background:#e5eefb;color:#182d45;}
+QMenuBar::item:disabled {color:#8491a6;}
 QLineEdit, QTextEdit, QTableWidget {background:white;border:1px solid #d6dfe9;border-radius:7px;padding:6px;selection-background-color:#cfe3ff;selection-color:#12385a;}
 QTableWidget {alternate-background-color:#f7faff;}
 QHeaderView::section {background:#eaf0f7;color:#48607c;border:0;padding:9px;font-weight:600;}
@@ -130,6 +135,8 @@ class Window(QMainWindow):
         self.worktrees = []
         self.boundaries = []
         self.ignored = set()
+        self.extras = set()
+        self.extra_owners = {}
         self.rows = {}
         self.folders = {}
         self.book = None
@@ -141,11 +148,10 @@ class Window(QMainWindow):
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        self.match_button = button("匹配 code 子仓库", self.match_code)
-        self.update_button = button("检查更新", lambda: self.check_updates(silent=False))
-        line(layout, label("RepoRelay", "title"), label(f"多仓库同步  /  {APP_VERSION}"), self.update_button, None,
-             button("项目建仓", self.make_project), self.match_button,
-             button("导出清单", self.save_manifest), button("从清单恢复", self.load_manifest))
+        self.update_button = button("更新", lambda: self.check_updates(silent=False))
+        self.update_button.hide()
+        line(layout, label("RepoRelay", "title"), label(f"多仓库同步  /  {APP_VERSION}"), None,
+             self.update_button)
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
         self.folder.setPlaceholderText("选择包含各个项目的 code 目录")
         self.folder.textChanged.connect(self.invalidate)
@@ -158,8 +164,7 @@ class Window(QMainWindow):
              button("重新扫描", self.rescan))
         self.manage = button("管理账号", self.manage_keys)
         self.manage.setText(f"管理账号 ({len(self.accounts.keys)})")
-        line(layout, label("默认私钥"), self.key, button("选择私钥", self.choose_key), self.manage,
-             button("密钥配置向导", self.key_wizard, True))
+        line(layout, label("默认私钥"), self.key, button("选择私钥", self.choose_key), self.manage)
         self.summary = label("请选择工作目录")
         self.ignored_button = button("已忽略 (0)", self.manage_ignored)
         self.ignored_button.setEnabled(False)
@@ -212,7 +217,7 @@ class Window(QMainWindow):
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        for col, width in [(1, 110), (2, 145), (3, 185), (5, 78)]:
+        for col, width in [(1, 120), (2, 145), (3, 185), (5, 78)]:
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Interactive)
             self.table.setColumnWidth(col, width)
         self.table.itemChanged.connect(self.count)
@@ -222,6 +227,7 @@ class Window(QMainWindow):
         layout.addWidget(label("保存当前快照仅在本地提交；一键同步仅整合已提交内容与远端并推送，展开右侧可一键提交本地快照并同步。一键拉取只在本地提交快照和合并。"))
         self.details.setPlaceholderText("操作记录会显示在这里。遇到合并冲突时，仅暂停对应仓库。")
         layout.addWidget(self.details, 1)
+        self.setup_menubar()
         if self.folder.text() and Path(self.folder.text()).is_dir():
             self.rescan()
         if check_updates is None:
@@ -229,6 +235,52 @@ class Window(QMainWindow):
                              and not os.environ.get("REPORELAY_NO_UPDATE_CHECK"))
         if check_updates:
             QTimer.singleShot(800, lambda: self.check_updates(silent=True))
+
+    def setup_menubar(self):
+        bar = self.menuBar()
+        self._menus = []
+
+        def add_menu(title):
+            menu = QMenu(title, bar)
+            bar.addMenu(menu)
+            self._menus.append(menu)
+            return menu
+
+        repo_menu = add_menu("仓库")
+        repo_menu.addAction("选择工作目录…", self.choose_root)
+        repo_menu.addAction("重新扫描", self.rescan)
+        repo_menu.addSeparator()
+        repo_menu.addAction("新增其他目录项目…", self.add_external_project)
+        repo_menu.addAction("项目建仓…", self.make_project)
+        self.match_action = repo_menu.addAction("匹配 code 子仓库…", self.match_code)
+        repo_menu.addSeparator()
+        repo_menu.addAction("导出清单…", self.save_manifest)
+        repo_menu.addAction("从清单恢复…", self.load_manifest)
+        self.restore_action = repo_menu.addAction("恢复缺失仓库…", self.restore_missing)
+        self.restore_action.setEnabled(False)
+        self.ignored_action = repo_menu.addAction("已忽略项目 (0)", self.manage_ignored)
+        self.ignored_action.setEnabled(False)
+
+        account_menu = add_menu("账号")
+        account_menu.addAction("管理账号…", self.manage_keys)
+        account_menu.addAction("选择默认私钥…", self.choose_key)
+        account_menu.addAction("密钥配置向导…", self.key_wizard)
+
+        sync_menu = add_menu("同步")
+        sync_menu.addAction("保存当前快照", self.snapshot_only)
+        sync_menu.addAction("一键拉取", self.download)
+        sync_menu.addAction("预览并推送", self.prepare)
+        sync_menu.addSeparator()
+        sync_menu.addAction("一键同步", self.synchronize)
+        sync_menu.addAction("一键提交本地快照并同步", self.synchronize_with_snapshot)
+
+        help_menu = add_menu("帮助")
+        self.check_update_action = help_menu.addAction("检查更新…", lambda: self.check_updates(silent=False))
+        help_menu.addAction("打开发布页面", lambda: QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL)))
+
+    def set_busy(self, busy):
+        self.panel.setEnabled(not busy)
+        self.menuBar().setEnabled(not busy)
 
     def warn(self, text):
         QMessageBox.warning(self, "RepoRelay", str(text))
@@ -247,13 +299,16 @@ class Window(QMainWindow):
         self.rows.clear()
         self.folders.clear()
         self.catalog_bar.hide()
-        self.match_button.show()
+        self.match_action.setVisible(True)
+        self.restore_action.setEnabled(False)
         self.book = None
         self.missing.clear()
         self.catalog_rows.clear()
         self.worktrees.clear()
         self.boundaries.clear()
         self.ignored.clear()
+        self.extras.clear()
+        self.extra_owners.clear()
         self.update_ignored()
         self.repos.clear()
         self.table.setRowCount(0)
@@ -262,9 +317,32 @@ class Window(QMainWindow):
     def ignored_key(self):
         return "ignored_v1/" + hashlib.sha256(str(self.root).encode()).hexdigest()
 
+    def extra_key(self):
+        return "extra_v1/" + hashlib.sha256(str(self.root).encode()).hexdigest()
+
+    def save_extras(self):
+        self.settings.setValue(self.extra_key(), json.dumps(sorted(map(str, self.extras))))
+        self.settings.sync()
+        self.rescan(unchecked=set(self.rows).difference(self.selected()))
+
+    def remove_extra(self, path):
+        if self.worker or not self.root:
+            return
+        self.log(f"【{self.name(path)}】已从当前列表移除，磁盘文件保留")
+        self.extras.discard(path)
+        self.save_extras()
+
+    def install_remove(self, row, path):
+        remove = button("移除", lambda checked=False, p=path: self.remove_extra(p))
+        remove.setToolTip("仅从当前列表移除该外部目录项目，磁盘文件和 Git 历史保留")
+        self.table.setCellWidget(row, 5, remove)
+
     def update_ignored(self):
-        self.ignored_button.setText(f"已忽略 ({len(self.ignored)})")
-        self.ignored_button.setEnabled(bool(self.ignored))
+        count = len(self.ignored)
+        self.ignored_button.setText(f"已忽略 ({count})")
+        self.ignored_button.setEnabled(bool(count))
+        self.ignored_action.setText(f"已忽略项目 ({count})")
+        self.ignored_action.setEnabled(bool(count))
 
     def save_ignored(self):
         self.settings.setValue(self.ignored_key(), json.dumps(sorted(map(str, self.ignored))))
@@ -353,6 +431,8 @@ class Window(QMainWindow):
     def name(self, path):
         if path == self.root.parent / catalog.SIBLING and path != self.root:
             return "同级 / " + path.name
+        if not path.is_relative_to(self.root):
+            return f"外部 / {path.name}"
         rel = path.relative_to(self.root).as_posix()
         return "根仓库  /" if rel == "." else rel
 
@@ -366,7 +446,7 @@ class Window(QMainWindow):
         self.events = {}
         self.after = after
         self.summary.setText(title + "…")
-        self.panel.setEnabled(False)
+        self.set_busy(True)
         self.progress.setRange(0, total)
         self.progress.setValue(0)
         self.worker = Worker(task)
@@ -379,16 +459,24 @@ class Window(QMainWindow):
         row = self.table.rowCount()
         self.folders[path] = row
         self.table.insertRow(row)
-        state = "Git 已忽略" if folder.ignored else "新目录已跳过"
-        for col, text in enumerate([self.name(path), "—", "—", "", f"{state} · 非仓库"]):
+        external = path in self.extra_owners
+        if external:
+            state_text = "外部目录 · 非仓库"
+        else:
+            state = "Git 已忽略" if folder.ignored else "新目录已跳过"
+            state_text = f"{state} · 非仓库"
+        for col, text in enumerate([self.name(path), "—", "—", "", state_text]):
             item = QTableWidgetItem(text)
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            item.setToolTip(text)
+            item.setToolTip(str(path) if col == 0 else text)
             self.table.setItem(row, col, item)
-        create = button("项目建仓", lambda: self.setup_project(path))
-        create.setToolTip("将此目录作为独立仓库管理，根仓库不提交其中的文件")
+        create = button("项目建仓", lambda checked=False, p=path, ext=external: self.setup_project(p, allow_external=ext))
+        create.setToolTip("将此目录作为独立仓库管理" if external else "将此目录作为独立仓库管理，根仓库不提交其中的文件")
         self.table.setCellWidget(row, 1, create)
-        self.install_ignore(row, path)
+        if external:
+            self.install_remove(row, self.extra_owners[path])
+        else:
+            self.install_ignore(row, path)
 
     def result(self, path, value):
         if isinstance(value, LocalFolder):
@@ -403,22 +491,31 @@ class Window(QMainWindow):
             row = self.table.rowCount()
             self.rows[path] = row
             self.table.insertRow(row)
+            ext_owner = self.extra_owners.get(path)
             values = [self.name(path), "—", "—", "—", "就绪"]
             if not error:
                 self.repos[path] = value
                 values[1:3] = [value.branch, value.remote + "/" + value.target]
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
-                item.setToolTip(text)
+                item.setToolTip(str(path) if col == 0 and ext_owner else text)
                 if col == 0:
                     if error:
                         item.setFlags(Qt.ItemIsEnabled)
                     else:
                         item.setCheckState(Qt.Checked)
                 self.table.setItem(row, col, item)
-            self.install_ignore(row, path)
+            if ext_owner:
+                self.install_remove(row, ext_owner)
+            else:
+                self.install_ignore(row, path)
             if not error:
                 self.install_menu(value)
+            elif isinstance(value, NoRemote):
+                bind = button("绑定并发布", lambda checked=False, p=path, ext=bool(ext_owner):
+                              self.setup_project(p, default_mode=1, allow_external=ext))
+                bind.setToolTip("绑定到 GitHub 账号并创建私有或公开仓库后发布")
+                self.table.setCellWidget(row, 1, bind)
         if isinstance(value, MergeConflict):
             status = "已暂停 · " + str(value)
         elif error:
@@ -455,7 +552,7 @@ class Window(QMainWindow):
         error = self.worker.error
         self.worker.deleteLater()
         self.worker = None
-        self.panel.setEnabled(True)
+        self.set_busy(False)
         self.progress.setRange(0, 1)
         self.progress.setValue(1)
         self.count()
@@ -481,12 +578,32 @@ class Window(QMainWindow):
         self.settings.setValue("root", str(self.root))
         self.ignored = {Path(p) for p in json.loads(self.settings.value(self.ignored_key(), "[]"))
                         if Path(p).is_relative_to(self.root) or Path(p) == self.root.parent / catalog.SIBLING}
+        self.extras = {Path(p) for p in json.loads(self.settings.value(self.extra_key(), "[]"))
+                       if not Path(p).is_relative_to(self.root) and not self.root.is_relative_to(Path(p))}
         self.update_ignored()
         reports = []
         def task(emit):
             paths, errors = scan(self.root, worktrees=self.worktrees)
             for err in errors:
                 emit(None, err)
+            seen = set(paths)
+            ext_folders = []
+            for ext in sorted(self.extras):
+                if not ext.is_dir() or linked(ext) or inside_worktree(ext):
+                    emit(None, f"外部目录不可用，已跳过 · {ext}")
+                    continue
+                ext_paths, ext_errors = scan(ext, worktrees=self.worktrees)
+                for err in ext_errors:
+                    emit(None, err)
+                if ext_paths:
+                    for p in ext_paths:
+                        self.extra_owners[p] = ext
+                        if p not in seen:
+                            seen.add(p)
+                            paths.append(p)
+                elif not ext_errors:
+                    self.extra_owners[ext] = ext
+                    ext_folders.append(LocalFolder(ext, False))
             self.boundaries.extend(paths)
             folders, discovered = [], {}
             def found(path, value):
@@ -518,6 +635,8 @@ class Window(QMainWindow):
             for folder in folders:
                 if folder.path not in mapped and folder.path not in self.ignored:
                     emit(folder.path, folder)
+            for folder in ext_folders:
+                emit(folder.path, folder)
         def done():
             if reports:
                 self.display_catalog(*reports[0])
@@ -534,7 +653,7 @@ class Window(QMainWindow):
             self.catalog_label.setText(f"{catalog.FILENAME}  ·  格式异常，请查看操作记录")
             self.log(f"未加载 {catalog.FILENAME} · {statuses}")
             return
-        self.match_button.hide()
+        self.match_action.setVisible(False)
         matched, conflicts = 0, 0
         for entry, state in statuses.items():
             path = entry.target(self.root)
@@ -586,6 +705,7 @@ class Window(QMainWindow):
         self.catalog_label.setText(f"{catalog.FILENAME}   ·   已关联 {matched}   ·   本地缺失 {len(self.missing)}   ·   需核对 {conflicts}")
         self.restore_button.setVisible(bool(self.missing))
         self.restore_button.setText(f"恢复缺失仓库 ({len(self.missing)})")
+        self.restore_action.setEnabled(bool(self.missing))
         self.count()
 
     def open_folder(self, path):
@@ -804,6 +924,41 @@ class Window(QMainWindow):
                 self.warn(exc)
         self.single("查询 GitHub 子仓库", query, choose)
 
+    def add_external_project(self):
+        if not self.root:
+            return self.warn("请先选择并扫描工作目录")
+        raw = QFileDialog.getExistingDirectory(self, "选择要加入列表的其他目录项目",
+            str(self.root.parent), QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
+        if not raw:
+            return
+        self.add_external_path(Path(raw))
+
+    def add_external_path(self, raw_path):
+        if not self.root:
+            return self.warn("请先选择并扫描工作目录")
+        path = Path(raw_path)
+        if not path.is_dir() or linked(path):
+            return self.warn("请选择存在的普通文件夹（不支持符号链接）")
+        chosen = path.resolve()
+        if chosen == self.root:
+            return self.warn("该目录已经是当前工作目录")
+        if chosen.is_relative_to(self.root):
+            if chosen in self.ignored:
+                return self.warn("该目录已在当前工作目录中被忽略，请在「已忽略」中恢复显示")
+            if chosen in self.rows:
+                return self.warn("该项目已在当前列表中")
+            self.setup_project(chosen)
+            return
+        if self.root.is_relative_to(chosen):
+            return self.warn("不能将当前工作目录的上级目录作为外部项目添加")
+        if inside_worktree(chosen):
+            return self.warn("不支持添加关联工作树内的目录")
+        if any(chosen == ext or chosen.is_relative_to(ext) or ext.is_relative_to(chosen) for ext in self.extras):
+            return self.warn("该目录已在列表中")
+        self.extras.add(chosen)
+        self.log(f"已新增其他目录项目 · {chosen}")
+        self.save_extras()
+
     def make_project(self):
         if not self.root:
             return self.warn("请先选择并扫描工作目录")
@@ -813,13 +968,18 @@ class Window(QMainWindow):
             return
         self.setup_project(Path(raw))
 
-    def setup_project(self, path):
+    def setup_project(self, path, *, default_mode=0, allow_external=False):
         if path in self.ignored:
             return self.warn("此项目已忽略，请先在「已忽略」中恢复显示")
-        choice = project_ui.setup(self, path)
+        choice = (project_ui.setup(self, path, default_mode=default_mode)
+                  if default_mode else project_ui.setup(self, path))
         if not choice:
             return
-        destination, create, selection = choice
+        if len(choice) == 3:
+            destination, create, selection = choice
+            visibility = "private"
+        else:
+            destination, create, selection, visibility = choice
         try:
             url = github_projects.private_url(destination) if create else destination
         except Stop as exc:
@@ -827,8 +987,12 @@ class Window(QMainWindow):
         if not create and not selection:
             selection = self.accounts.selected(path, url)
         key = self.accounts.identity(path, url, selection)
+        allow_root = path == self.root and default_mode > 0
+        allow_external = allow_external or (not path.is_relative_to(self.root))
         self.single("检查项目快照",
-                    lambda: projects.prepare(self.root, path, destination, create, key),
+                    lambda: projects.prepare(self.root, path, destination, create, key,
+                                             visibility=visibility, allow_root=allow_root,
+                                             allow_external=allow_external),
                     lambda project: self.send_project(project, key, selection))
 
     def send_project(self, project, key, selection):
@@ -837,9 +1001,12 @@ class Window(QMainWindow):
         parent = project.parent
         lines = [self.name(repo.path), "凭证 · " + key.label, f"{repo.branch} → {repo.url}  [{repo.target}]",
                  f"已有 {plan.ahead} 个提交将随历史推送，新增快照包含 {len(plan.changes)} 项。"]
+        if project.create:
+            lines.insert(2, "可见性 · " + ("公开仓库（所有人可见）" if project.visibility == "public" else "私有仓库"))
         root_repo = self.repos.get(self.root)
-        record = self.book is not None or (root_repo and manifest.same_remote(
-            root_repo.url, "git@github.com:lidefender/code.git"))
+        record = (repo.path.is_relative_to(self.root)
+                  and (self.book is not None or (root_repo and manifest.same_remote(
+                      root_repo.url, "git@github.com:lidefender/code.git"))))
         try:
             catalog.slug_for(repo.url)
         except Stop:
@@ -851,10 +1018,13 @@ class Window(QMainWindow):
             lines.append(f"推送成功后将单独询问是否移交父仓，涉及 {len(parent.tracked)} 个跟踪文件。")
         lines.extend(f"{op}  {n!r}" for n, op in plan.changes)
         lines.extend(f"跳过  {n!r} · {why}" for n, why in plan.skipped)
+        if project.create:
+            confirm_label = "创建公开仓库并推送" if project.visibility == "public" else "创建私有仓库并推送"
+        else:
+            confirm_label = "确认提交并推送"
         message = confirm(self, "预览项目快照",
             "请核对文件与目标。已有提交将原样发送，历史中的大文件和密钥不会被过滤。",
-            "\n".join(lines), "创建私有仓库并推送" if project.create else "确认提交并推送",
-            bool(plan.changes))
+            "\n".join(lines), confirm_label, bool(plan.changes))
         if not message:
             self.log("取消发布，保留本地仓库和排除规则")
             self.rescan()
@@ -908,8 +1078,13 @@ class Window(QMainWindow):
     def save_manifest(self):
         if not self.selected():
             return self.warn("请先勾选 SSH 或 GitHub HTTPS 仓库")
+        inside = [self.repos[p] for p in self.selected() if p.is_relative_to(self.root)]
+        if not inside:
+            return self.warn("请先勾选当前工作目录内的 SSH 或 GitHub HTTPS 仓库（外部目录项目不写入工作区清单）")
+        if len(inside) < len(self.selected()):
+            self.log("导出清单已跳过工作目录外的外部项目")
         try:
-            text = manifest.export(self.root, [self.repos[p] for p in self.selected()])
+            text = manifest.export(self.root, inside)
             self.write_manifest(text)
         except (OSError, Stop) as e:
             self.warn(e)
@@ -956,8 +1131,8 @@ class Window(QMainWindow):
         if self.update_worker or self.download_worker:
             return
         if not silent:
-            self.update_button.setEnabled(False)
-            self.update_button.setText("正在检查…")
+            self.check_update_action.setEnabled(False)
+            self.check_update_action.setText("正在检查更新…")
         outcome = []
 
         def task(emit):
@@ -971,8 +1146,8 @@ class Window(QMainWindow):
             self.update_worker = None
             worker.deleteLater()
             if self.available_update is None:
-                self.update_button.setText("检查更新")
-            self.update_button.setEnabled(True)
+                self.check_update_action.setText("检查更新…")
+            self.check_update_action.setEnabled(True)
             if error:
                 if not silent:
                     self.warn(error)
@@ -984,7 +1159,9 @@ class Window(QMainWindow):
                 self.update_button.setObjectName("primary")
                 self.update_button.style().unpolish(self.update_button)
                 self.update_button.style().polish(self.update_button)
-                self.log(f"发现新版本 v{result.release.version}（当前 v{result.current}），点击顶部按钮可更新")
+                self.update_button.show()
+                self.check_update_action.setText(f"更新到 v{result.release.version}…")
+                self.log(f"发现新版本 v{result.release.version}（当前 v{result.current}），点击顶部按钮或菜单「帮助 → 更新」可更新")
                 if not silent:
                     self.prompt_update(result.release)
             elif not silent:
@@ -1029,7 +1206,7 @@ class Window(QMainWindow):
     def install_update(self, release, target_dir):
         if self.worker or self.download_worker:
             return self.warn("任务仍在执行，请等待结束后再更新")
-        self.panel.setEnabled(False)
+        self.set_busy(True)
         self.summary.setText(f"正在下载更新 v{release.version}…")
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -1053,7 +1230,7 @@ class Window(QMainWindow):
             self.download_worker = None
             worker.deleteLater()
             if error:
-                self.panel.setEnabled(True)
+                self.set_busy(False)
                 self.progress.setRange(0, 1)
                 self.progress.setValue(1)
                 self.count()
@@ -1064,7 +1241,7 @@ class Window(QMainWindow):
             try:
                 updater.launch_windows_update(package_dir, staging_root, target_dir)
             except Exception as exc:
-                self.panel.setEnabled(True)
+                self.set_busy(False)
                 self.progress.setRange(0, 1)
                 self.progress.setValue(1)
                 self.count()

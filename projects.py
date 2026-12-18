@@ -30,6 +30,9 @@ class Project:
     attached: bool
     parent: Parent | None
     plan: Plan
+    visibility: str = "private"
+    allow_root: bool = False
+    allow_external: bool = False
 
 
 def literal(name):
@@ -40,10 +43,21 @@ def ignore_rule(name):
     return "/" + re.sub(r"([*?\[\]\\])", r"\\\1", name)
 
 
-def parent_info(root, path):
-    if (not path.is_dir() or path == root or not path.is_relative_to(root)
+def parent_info(root, path, *, allow_root=False, allow_external=False):
+    outside = not path.is_relative_to(root)
+    if (not path.is_dir() or (path == root and not allow_root) or (outside and not allow_external)
             or path.resolve() != path or inside_worktree(path)):
         raise Stop("请选择工作区内的普通子文件夹，不能选择根目录、链接或工作树")
+    if path == root or outside:
+        for p in (path, *path.parents):
+            meta = p / ".git"
+            if linked(p) or linked(meta) or (meta.exists() and not meta.is_dir()):
+                raise Stop("不可选择链接、子模块或工作树")
+            if p != path and meta.exists() and outside:
+                raise Stop("外部目录位于另一个 Git 仓库内，请先打开该仓库所在工作目录")
+        if (path / ".git").exists() and run(path, "rev-parse", "--show-prefix"):
+            raise Stop("仓库根目录变更")
+        return None
     rel = path.relative_to(root).as_posix()
     manifest.validate_path(rel)
     owner = None
@@ -107,12 +121,14 @@ def inherit_excludes(path, parent):
             stream.write(("\n# RepoRelay\n" + "\n".join(rules) + "\n").encode())
 
 
-def prepare(root, path, destination, create, key=""):
+def prepare(root, path, destination, create, key="", *, visibility="private", allow_root=False, allow_external=False):
+    if visibility not in ("private", "public"):
+        raise Stop("仓库可见性必须是私有或公开")
     if isinstance(key, Identity):
         key.check()
         if create and key.login and key.login != destination.split("/")[0].casefold():
-            raise Stop("请核对所选账号与私有仓库所有者")
-    parent = parent_info(root, path)
+            raise Stop("请核对所选账号与目标仓库所有者")
+    parent = parent_info(root, path, allow_root=allow_root, allow_external=allow_external)
     url = github_projects.private_url(destination) if create else destination
     manifest.validate([dict(path=".", url=manifest.ssh_url(url), branch="main")])
     if not (path / ".git").exists():
@@ -148,7 +164,8 @@ def prepare(root, path, destination, create, key=""):
                             pending_url=url)
     if not plan.changes and not repo.head:
         raise Stop("没有可提交的文件，已保留本地空仓库，未创建远端")
-    return Project(root, destination, create, attached, parent, plan)
+    return Project(root, destination, create, attached, parent, plan,
+                   visibility=visibility, allow_root=allow_root, allow_external=allow_external)
 
 
 def send(project, key, message):
@@ -157,11 +174,14 @@ def send(project, key, message):
     path = repo.path
     if not message.strip():
         raise Stop("请填写提交说明")
-    if prepare(project.root, path, project.destination, project.create, key) != project:
+    if prepare(project.root, path, project.destination, project.create, key,
+               visibility=project.visibility, allow_root=project.allow_root,
+               allow_external=project.allow_external) != project:
         raise Stop("预览后项目或父仓库变化，请重新预览")
     if not project.attached:
         if project.create:
-            github_projects.create_private(project.destination, getattr(key, "login", ""))
+            github_projects.create_repo(project.destination, getattr(key, "login", ""),
+                                        public=(project.visibility == "public"))
         run(path, "remote", "add", "origin", repo.url)
     children, errors = scan(path)
     if errors or inspect(path) != repo:
