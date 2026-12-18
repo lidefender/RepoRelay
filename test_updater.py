@@ -1,6 +1,8 @@
 import hashlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -112,20 +114,57 @@ class UpdaterTests(unittest.TestCase):
 
     def test_windows_updater_script_and_resource_path(self):
         with tempfile.TemporaryDirectory() as tmp:
-            staging = Path(tmp)
-            cmd = updater.build_windows_updater_script(
+            root = Path(tmp)
+            staging = root / "staging"
+            staging.mkdir()
+            cmd, env = updater.build_windows_updater_script(
                 42, staging / "pkg", Path(r"D:\软件\RepoRelay"), staging
             )
-            script = staging / "apply_update.ps1"
+            script = staging.with_name("staging-apply.cmd")
             self.assertTrue(script.is_file())
-            self.assertIn("powershell", cmd[0])
-            self.assertIn("-ParentPid", cmd)
-            self.assertIn("WaitForExit", script.read_text(encoding="utf-8-sig"))
+            self.assertEqual(cmd[:3], ["cmd.exe", "/d", "/c"])
+            self.assertEqual(env["REPORELAY_PID"], "42")
+            self.assertIn("robocopy", script.read_text(encoding="ascii"))
 
             meipass = staging / "bundle"
             meipass.mkdir()
             with patch.object(sys, "frozen", True, create=True), patch.object(sys, "_MEIPASS", str(meipass), create=True):
                 self.assertEqual(relay.resource_path("github_known_hosts"), meipass / "github_known_hosts")
+
+    @unittest.skipUnless(os.name == "nt", "Windows 原地替换脚本实测")
+    def test_windows_updater_script_replaces_files_and_cleans_stale_internal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging = root / "staging"
+            source = staging / "RepoRelay"
+            target = root / "软件目录"
+            (source / "_internal").mkdir(parents=True)
+            (target / "_internal").mkdir(parents=True)
+            (source / "RepoRelay.exe").write_bytes(b"new-exe")
+            (source / "_internal" / "new.dll").write_bytes(b"new-dll")
+            (target / "RepoRelay.exe").write_bytes(b"old-exe")
+            (target / "_internal" / "stale.dll").write_bytes(b"old-dll")
+            (target / "user-notes.txt").write_text("keep", encoding="utf-8")
+
+            sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
+            cmd, extra_env = updater.build_windows_updater_script(
+                sleeper.pid, source, target, staging, relaunch=False
+            )
+            result = subprocess.run(
+                cmd,
+                cwd=tmp,
+                env=dict(os.environ, **extra_env),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+            self.assertEqual((target / "RepoRelay.exe").read_bytes(), b"new-exe")
+            self.assertTrue((target / "_internal" / "new.dll").is_file())
+            self.assertFalse((target / "_internal" / "stale.dll").exists())
+            self.assertEqual((target / "user-notes.txt").read_text(encoding="utf-8"), "keep")
+            self.assertFalse(staging.exists())
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -207,52 +208,61 @@ def self_update_target():
     return app_dir, ""
 
 
-def build_windows_updater_script(parent_pid, source_dir, target_dir, staging_dir, exe_name="RepoRelay.exe"):
+def build_windows_updater_script(parent_pid, source_dir, target_dir, staging_dir, exe_name="RepoRelay.exe", *, relaunch=True):
     exe_path = Path(target_dir) / exe_name
-    script = """param(
-    [int]$ParentPid,
-    [string]$SourceDir,
-    [string]$TargetDir,
-    [string]$ExePath,
-    [string]$StagingDir
-)
-$ErrorActionPreference = "Stop"
-try {
-    $proc = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
-    if ($proc) { $proc.WaitForExit(30000) | Out-Null }
-} catch {}
-for ($i = 0; $i -lt 20; $i++) {
-    try {
-        $internal = Join-Path $TargetDir "_internal"
-        if (Test-Path -LiteralPath $internal) {
-            Remove-Item -LiteralPath $internal -Recurse -Force
-        }
-        Get-ChildItem -LiteralPath $SourceDir -Force | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination $TargetDir -Recurse -Force
-        }
-        break
-    } catch {
-        if ($i -eq 19) { throw }
-        Start-Sleep -Milliseconds 500
+    log_path = Path(staging_dir).parent / "reporelay-update.log"
+    relaunch_line = 'start "" /D "%REPORELAY_DST%" "%REPORELAY_EXE%"\r\n' if relaunch else ""
+    script = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "echo [RepoRelay] start update > \"%REPORELAY_LOG%\"\r\n"
+        "for /L %%i in (1,1,30) do (\r\n"
+        "    tasklist /NH /FI \"PID eq %REPORELAY_PID%\" 2>nul | findstr /C:\" %REPORELAY_PID% \" >nul\r\n"
+        "    if errorlevel 1 goto copy\r\n"
+        "    ping -n 2 127.0.0.1 >nul\r\n"
+        ")\r\n"
+        ":copy\r\n"
+        "if exist \"%REPORELAY_SRC%\\_internal\" (\r\n"
+        "    robocopy \"%REPORELAY_SRC%\\_internal\" \"%REPORELAY_DST%\\_internal\" /MIR /R:20 /W:1 /NFL /NDL /NJH /NJS >> \"%REPORELAY_LOG%\" 2>&1\r\n"
+        "    if errorlevel 8 goto fail\r\n"
+        ")\r\n"
+        "robocopy \"%REPORELAY_SRC%\" \"%REPORELAY_DST%\" /E /IS /IT /R:20 /W:1 /XD _internal /NFL /NDL /NJH /NJS >> \"%REPORELAY_LOG%\" 2>&1\r\n"
+        "if errorlevel 8 goto fail\r\n"
+        f"{relaunch_line}"
+        "rmdir /s /q \"%REPORELAY_STAGING%\" >nul 2>&1\r\n"
+        "(goto) 2>nul & del /q \"%~f0\"\r\n"
+        ":fail\r\n"
+        "echo [RepoRelay] robocopy failed errorlevel=%ERRORLEVEL% >> \"%REPORELAY_LOG%\"\r\n"
+        "exit /b 1\r\n"
+    )
+    staging = Path(staging_dir)
+    script_path = staging.with_name(f"{staging.name}-apply.cmd")
+    script_path.write_bytes(script.encode("ascii"))
+    env = {
+        "REPORELAY_PID": str(parent_pid),
+        "REPORELAY_SRC": str(source_dir),
+        "REPORELAY_DST": str(target_dir),
+        "REPORELAY_EXE": str(exe_path),
+        "REPORELAY_STAGING": str(staging_dir),
+        "REPORELAY_LOG": str(log_path),
     }
-}
-Start-Process -FilePath $ExePath -WorkingDirectory $TargetDir
-try { Remove-Item -LiteralPath $StagingDir -Recurse -Force } catch {}
-"""
-    script_path = Path(staging_dir) / "apply_update.ps1"
-    script_path.write_text(script, encoding="utf-8-sig")
-    return [
-        "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-        "-ExecutionPolicy", "Bypass", "-File", str(script_path),
-        "-ParentPid", str(parent_pid),
-        "-SourceDir", str(source_dir),
-        "-TargetDir", str(target_dir),
-        "-ExePath", str(exe_path),
-        "-StagingDir", str(staging_dir),
-    ]
+    return ["cmd.exe", "/d", "/c", str(script_path)], env
 
 
 def launch_windows_update(source_dir, staging_dir, target_dir):
-    cmd = build_windows_updater_script(os.getpid(), source_dir, target_dir, staging_dir)
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(cmd, cwd=str(staging_dir), close_fds=True, creationflags=flags)
+    cmd, extra_env = build_windows_updater_script(os.getpid(), source_dir, target_dir, staging_dir)
+    env = dict(os.environ, **extra_env)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=tempfile.gettempdir(),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=flags,
+    )
+    time.sleep(0.2)
+    if proc.poll() not in (None, 0):
+        raise Stop(f"更新脚本启动失败（退出码 {proc.returncode}），请查看 {extra_env['REPORELAY_LOG']}")

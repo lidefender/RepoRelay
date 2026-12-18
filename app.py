@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -23,9 +24,9 @@ import projects
 import updater
 from accounts import Accounts
 from key_wizard import KeyWizard
-from relay import (LocalFolder, MergeConflict, NoRemote, Stop, batch, code_tracked_dirs, inspect,
-                   inside_worktree, linked, local_folders, preview, preview_snapshot, publish,
-                   pull, save_snapshot, scan)
+from relay import (LOCAL_WORKERS, LocalFolder, MergeConflict, NET_WORKERS, NoRemote, Stop, batch,
+                   code_tracked_dirs, inspect, inside_worktree, linked, local_folders, preview,
+                   preview_snapshot, publish, pull, save_snapshot, scan)
 from version import APP_VERSION, RELEASES_PAGE_URL
 
 CSS = """
@@ -583,38 +584,68 @@ class Window(QMainWindow):
         self.update_ignored()
         reports = []
         def task(emit):
-            paths, errors = scan(self.root, worktrees=self.worktrees)
-            for err in errors:
-                emit(None, err)
-            seen = set(paths)
-            ext_folders = []
-            for ext in sorted(self.extras):
+            def scan_tree(target):
+                wt = []
+                found_paths, found_errors = scan(target, worktrees=wt)
+                return found_paths, wt, found_errors
+
+            extras = sorted(self.extras)
+            valid_extras = []
+            for ext in extras:
                 if not ext.is_dir() or linked(ext) or inside_worktree(ext):
                     emit(None, f"外部目录不可用，已跳过 · {ext}")
-                    continue
-                ext_paths, ext_errors = scan(ext, worktrees=self.worktrees)
-                for err in ext_errors:
+                else:
+                    valid_extras.append(ext)
+
+            with ThreadPoolExecutor(max_workers=min(LOCAL_WORKERS, 1 + len(valid_extras))) as pool:
+                root_future = pool.submit(scan_tree, self.root)
+                ext_futures = [(ext, pool.submit(scan_tree, ext)) for ext in valid_extras]
+                paths, wt_root, errors = root_future.result()
+                self.worktrees.extend(wt_root)
+                for err in errors:
                     emit(None, err)
-                if ext_paths:
-                    for p in ext_paths:
-                        self.extra_owners[p] = ext
-                        if p not in seen:
-                            seen.add(p)
-                            paths.append(p)
-                elif not ext_errors:
-                    self.extra_owners[ext] = ext
-                    ext_folders.append(LocalFolder(ext, False))
+                seen = set(paths)
+                ext_folders = []
+                for ext, future in ext_futures:
+                    ext_paths, wt_ext, ext_errors = future.result()
+                    self.worktrees.extend(wt_ext)
+                    for err in ext_errors:
+                        emit(None, err)
+                    if ext_paths:
+                        for p in ext_paths:
+                            self.extra_owners[p] = ext
+                            if p not in seen:
+                                seen.add(p)
+                                paths.append(p)
+                    elif not ext_errors:
+                        self.extra_owners[ext] = ext
+                        ext_folders.append(LocalFolder(ext, False))
+
             self.boundaries.extend(paths)
             folders, discovered = [], {}
+
+            def inspect_and_folders(path):
+                repo = inspect(path)
+                found_folders, warn_msg = [], ""
+                try:
+                    found_folders = local_folders(repo, code_tracked_dirs(repo))
+                except (OSError, Stop) as exc:
+                    warn_msg = f"无法列出非仓库目录 · {path} · {exc}"
+                return repo, found_folders, warn_msg
+
             def found(path, value):
-                emit(path, value)
-                if not isinstance(value, Exception):
-                    discovered[path] = value
-                    try:
-                        folders.extend(local_folders(value, code_tracked_dirs(value)))
-                    except (OSError, Stop) as exc:
-                        emit(None, f"无法列出非仓库目录 · {path} · {exc}")
-            batch([p for p in paths if p not in self.ignored], inspect, found)
+                if isinstance(value, Exception):
+                    emit(path, value)
+                    return
+                repo, found_folders, warn_msg = value
+                emit(path, repo)
+                discovered[path] = repo
+                folders.extend(found_folders)
+                if warn_msg:
+                    emit(None, warn_msg)
+
+            batch([p for p in paths if p not in self.ignored], inspect_and_folders, found,
+                  workers=LOCAL_WORKERS)
             mapped = set()
             try:
                 book = catalog.load(self.root / catalog.FILENAME)
@@ -742,9 +773,6 @@ class Window(QMainWindow):
         repos = self.repos.copy()
         if identities is None:
             identities = {p: self.accounts.identity(p, repos[p].url) for p in paths}
-        def action(path):
-            identities[path].check()
-            return fn(repos[path], children, identities[path])
         preview_modes = {
             "快照预览": "snapshot",
             "预览": "push",
@@ -752,16 +780,34 @@ class Window(QMainWindow):
             "同步快照预览": "sync_snapshot",
         }
         is_preview = title in preview_modes
+        local_only = title in ("快照预览", "保存快照")
         preview_failures = sum(isinstance(v, Exception) for v in self.events.values()) if title == "同步" else 0
-        def refresh(path, updated):
-            previous = repos[path]
-            if (not isinstance(updated, Exception) and updated.branch == previous.branch
-                    and updated.url == previous.url):
-                repos[path] = updated
+        unchanged = {"已是最新", "空仓库，无需同步"}
+
+        def refresh_repo(path):
+            try:
+                updated = inspect(path)
+                previous = repos[path]
+                if updated.branch == previous.branch and updated.url == previous.url:
+                    repos[path] = updated
+            except Exception:
+                pass
+
+        def action(path):
+            identities[path].check()
+            try:
+                result = fn(repos[path], children, identities[path])
+            except Exception as exc:
+                if not is_preview and not isinstance(exc, MergeConflict):
+                    refresh_repo(path)
+                raise
+            if not is_preview and not (isinstance(result, str) and (result in unchanged or result.startswith("无需"))):
+                refresh_repo(path)
+            return result
+
         def task(emit):
-            batch(paths, action, emit, reverse=title in ("推送", "同步", "保存快照"))
-            if not is_preview:
-                batch(paths, inspect, refresh)
+            batch(paths, action, emit, reverse=title in ("推送", "同步", "保存快照"),
+                  workers=LOCAL_WORKERS if local_only else NET_WORKERS)
         def done():
             self.repos.update(repos)
             if is_preview:

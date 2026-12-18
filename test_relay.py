@@ -103,6 +103,23 @@ class Local(unittest.TestCase):
             for p in siblings[1:]:
                 self.assertIs(finished[p], not reverse)
 
+    def test_batch_dag_does_not_block_unrelated_depths(self):
+        shallow = self.a / "shallow"
+        deep = self.a / "group" / "nested" / "deep"
+        started = set()
+        gate = threading.Barrier(2, timeout=5)
+
+        def action(path):
+            started.add(path)
+            if path in (shallow, deep):
+                gate.wait()
+            return "ok"
+
+        done = {}
+        batch([shallow, deep], action, done.__setitem__, reverse=True, workers=2)
+        self.assertEqual(done, {shallow: "ok", deep: "ok"})
+        self.assertEqual(started, {shallow, deep})
+
     def test_sync_both_directions(self):
         self.pair()
         (self.a / "remote").write_text("new")
