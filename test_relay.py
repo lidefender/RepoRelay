@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import manifest
-from relay import Stop, batch, inspect, preview, publish, pull, run, scan
+from relay import Stop, batch, inspect, preview, preview_snapshot, publish, pull, run, save_snapshot, scan
 
 
 class Local(unittest.TestCase):
@@ -692,3 +692,53 @@ class Local(unittest.TestCase):
             preview(inspect(self.b), repos + hidden)
         self.assertEqual(run(self.b, "write-tree"), staged)
         self.assertTrue((path / "a.txt").exists())
+
+    def test_preview_snapshot_and_save_snapshot(self):
+        self.pair()
+        (self.b / "local.txt").write_text("draft")
+        (self.b / ".env").write_text("secret")
+        before = inspect(self.b).head
+        with patch("relay.fetch") as fetch:
+            plan = preview_snapshot(inspect(self.b), [])
+            self.assertEqual(dict(plan.changes), {"local.txt": "新增"})
+            self.assertIn((".env", "可能含密码或密钥"), plan.skipped)
+            (self.b / "local.txt").write_text("edited")
+            with self.assertRaisesRegex(Stop, "预览后"):
+                save_snapshot(plan, [], "", "本地快照")
+            plan = preview_snapshot(inspect(self.b), [])
+            result = save_snapshot(plan, [], "", "保存进度")
+            fetch.assert_not_called()
+        self.assertIn("已保存快照", result)
+        head = inspect(self.b).head
+        self.assertNotEqual(head, before)
+        self.assertEqual(run(self.b, "show", "HEAD:local.txt"), "edited")
+        self.assertEqual(run(self.base / "origin.git", "rev-parse", "HEAD"), before)
+
+    def test_sync_without_snapshot(self):
+        self.pair()
+        (self.b / "draft.txt").write_text("untracked")
+        plan = preview(inspect(self.b), [], sync=True, take_snapshot=False)
+        self.assertEqual((plan.changes, plan.ahead, plan.behind, plan.dirty), ((), 0, 0, True))
+        self.assertEqual(publish(plan, [], "", "sync", sync=True, take_snapshot=False), "已是最新")
+        (self.a / "remote.txt").write_text("from remote")
+        self.send(self.a)
+        plan = preview(inspect(self.b), [], sync=True, take_snapshot=False)
+        self.assertEqual((plan.ahead, plan.behind, plan.dirty), (0, 1, True))
+        result = publish(plan, [], "", "sync", sync=True, take_snapshot=False)
+        self.assertIn("快进", result)
+        self.assertIn("保留未提交改动", result)
+        self.assertEqual((self.b / "draft.txt").read_text(), "untracked")
+        self.assertEqual((self.b / "remote.txt").read_text(), "from remote")
+        (self.b / "a.txt").write_text("dirty tracked")
+        (self.a / "remote2.txt").write_text("second")
+        self.send(self.a)
+        with self.assertRaisesRegex(Stop, "保存当前快照"):
+            preview(inspect(self.b), [], sync=True, take_snapshot=False)
+        run(self.b, "checkout", "--", "a.txt")
+        run(self.b, "add", "draft.txt")
+        run(self.b, "commit", "-m", "saved")
+        plan = preview(inspect(self.b), [], sync=True, take_snapshot=False)
+        (self.b / "extra.txt").write_text("staged after")
+        run(self.b, "add", "extra.txt")
+        with self.assertRaisesRegex(Stop, "暂存区变化"):
+            publish(plan, [], "", "sync", sync=True, take_snapshot=False)

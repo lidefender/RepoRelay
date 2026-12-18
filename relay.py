@@ -6,6 +6,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -28,6 +29,10 @@ class Stop(Exception):
 
 class MergeConflict(Stop):
     """保留原生 Git 合并状态，交由用户解决。"""
+
+
+class NoRemote(Stop):
+    """本地仓库尚未配置任何远端。"""
 
 
 def merge_issue(path, cause=None):
@@ -118,9 +123,16 @@ def batch(paths, action, notify, *, reverse=False, workers=MAX_WORKERS):
                 notify(jobs[job], value)
 
 
+def resource_path(name):
+    """返回随源码或打包目录附带的资源文件路径。"""
+    base = (Path(sys._MEIPASS) if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
+            else Path(__file__).resolve().parent)
+    return base / name
+
+
 def github_ssh(private):
     # 仅用于 github.com。向导和命名账号的 Git 传输使用同一份官方主机公钥。
-    hosts = Path(__file__).resolve().with_name("github_known_hosts")
+    hosts = resource_path("github_known_hosts")
     if not hosts.is_file() or linked(hosts):
         raise Stop("缺少 GitHub 主机公钥文件，请完整解压 RepoRelay")
     filename = hosts.as_posix().replace("%", "%%").replace('"', '\\"')
@@ -223,6 +235,8 @@ def inspect(path, *, pending_url=""):
         url = run(path, "remote", "get-url", "--all", remote)
     except Stop as exc:
         if "No such remote" in str(exc):
+            if not run(path, "remote") and remote == "origin" and merge == ref:
+                raise NoRemote("请配置上游分支或 origin") from exc
             raise Stop("请配置上游分支或 origin") from exc
         raise
     pushurl = run(path, "remote", "get-url", "--push", "--all", remote)
@@ -437,6 +451,23 @@ class Plan:
     changes: tuple
     skipped: tuple
     behind: int = 0
+    dirty: bool = False
+
+
+def _untracked(repo, tracked):
+    path = repo.path
+    scope = [] if tracked is None else [
+        "--", ":(top,glob)*", *(":(top,literal)" + d + "/" for d in sorted(tracked))
+    ]
+    other = run(path, "ls-files", "-z", "--others", "--exclude-standard",
+                *["--exclude=" + d + "/" for d in sorted(OUTPUT)], "--exclude=._*", *scope)
+    names = []
+    for n in other.split("\0"):
+        if tracked is not None and "/" in n and n.split("/", 1)[0] not in tracked:
+            continue
+        if n and not (n.endswith("/") and is_worktree(path / n)):
+            names.append(n)
+    return names
 
 
 def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
@@ -447,10 +478,9 @@ def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
     items = {line[3:]: line[:2] for line in raw.split("\0") if line}
     guard_worktrees(path, items)
     tracked = code_tracked_dirs(repo)
-    scope, skipped = [], []
+    skipped = []
     if tracked is not None:
         # 不遍历新项目的未跟踪内容。顶层文件和已有目录仍按原规则收集。
-        scope = ["--", ":(top,glob)*", *(":(top,literal)" + d + "/" for d in sorted(tracked))]
         skipped = [(f.path.name + "/", "新顶层目录，请用「项目建仓」独立管理")
                    for f in local_folders(repo, tracked) if not f.ignored]
         for name, xy in list(items.items()):
@@ -459,13 +489,8 @@ def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
                 if xy[0] != " ":
                     raise Stop(f"新顶层目录有暂存改动，请先处理 · {name}")
                 del items[name]
-    other = run(path, "ls-files", "-z", "--others", "--exclude-standard",
-                *["--exclude=" + d + "/" for d in sorted(OUTPUT)], "--exclude=._*", *scope)
-    for n in other.split("\0"):
-        if tracked is not None and "/" in n and n.split("/", 1)[0] not in tracked:
-            continue
-        if n and not (n.endswith("/") and is_worktree(path / n)):
-            items.setdefault(n, "??")
+    for n in _untracked(repo, tracked):
+        items.setdefault(n, "??")
     ignored = set(run(path, "check-ignore", "--no-index", "--stdin", "-z",
                       data=paths_input(items), optional=True).split("\0")) if items else set()
     changes = []
@@ -508,7 +533,30 @@ def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
     return Plan(repo, upstream, ahead, staged_tree, tree, tuple(changes), tuple(skipped))
 
 
-def preview(repo, children, key="", *, sync=False):
+def preview_snapshot(repo, children, key=""):
+    if inspect(repo.path) != repo:
+        raise Stop("仓库已变化，请重新扫描")
+    with tempfile.TemporaryDirectory() as tmp:
+        return snapshot(repo, children, key, Path(tmp) / "index", "", 0)
+
+
+def save_snapshot(plan, children, key, message):
+    repo = plan.repo
+    path = repo.path
+    if inspect(path) != repo:
+        raise Stop("分支、提交或远端已变化，请重新扫描")
+    if not plan.changes:
+        return f"无需保存 · 已排除 {len(plan.skipped)} 项"
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / "index"
+        current = snapshot(repo, children, key, index, "", 0)
+        if current != plan:
+            raise Stop("预览后文件或暂存区变化，请重新预览")
+        head = commit_snapshot(plan, index, message)
+    return f"已保存快照 {head[:8]}（{len(plan.changes)} 项）· 排除 {len(plan.skipped)} 项"
+
+
+def preview(repo, children, key="", *, sync=False, take_snapshot=True):
     if inspect(repo.path) != repo:
         raise Stop("仓库已变化，请重新扫描")
     upstream = fetch(repo, key, allow_new=True)
@@ -528,6 +576,16 @@ def preview(repo, children, key="", *, sync=False):
                 raise Stop("两端没有共同历史，请核对远端和分支")
     else:
         ahead = int(run(repo.path, "rev-list", "--count", repo.head)) if repo.head else 0
+    if not take_snapshot:
+        check_children(repo.path, children)
+        tracked_dirty = bool(run(repo.path, "status", "--porcelain=v1", "-z", "-uno",
+                                 "--ignore-submodules=none"))
+        if behind and tracked_dirty:
+            raise Stop("本地有未提交的已跟踪改动，请先保存当前快照或使用「一键提交本地快照并同步」")
+        dirty = tracked_dirty or bool(_untracked(repo, code_tracked_dirs(repo)))
+        staged_tree = run(repo.path, "write-tree")
+        tree = run(repo.path, "rev-parse", "--verify", repo.head + "^{tree}") if repo.head else staged_tree
+        return Plan(repo, upstream, ahead, staged_tree, tree, (), (), behind=behind, dirty=dirty)
     with tempfile.TemporaryDirectory() as tmp:
         plan = snapshot(repo, children, key, Path(tmp) / "index", upstream, ahead)
         return replace(plan, behind=behind)
@@ -549,7 +607,7 @@ def commit_snapshot(plan, index, message):
     return head
 
 
-def publish(plan, children, key, message, *, sync=False):
+def publish(plan, children, key, message, *, sync=False, take_snapshot=True):
     repo = plan.repo
     path = repo.path
     if inspect(path) != repo:
@@ -563,13 +621,17 @@ def publish(plan, children, key, message, *, sync=False):
     if fetch(repo, key, allow_new=True) != plan.upstream:
         raise Stop("远端已更新，请重新预览")
     head = repo.head
-    with tempfile.TemporaryDirectory() as tmp:
-        index = Path(tmp) / "index"
-        current = snapshot(repo, children, key, index, plan.upstream, plan.ahead)
-        if current != replace(plan, behind=0):
-            raise Stop("预览后文件或暂存区变化，请重新预览")
-        if plan.changes:
-            head = commit_snapshot(plan, index, message)
+    if take_snapshot:
+        with tempfile.TemporaryDirectory() as tmp:
+            index = Path(tmp) / "index"
+            current = snapshot(repo, children, key, index, plan.upstream, plan.ahead)
+            if current != replace(plan, behind=0):
+                raise Stop("预览后文件或暂存区变化，请重新预览")
+            if plan.changes:
+                head = commit_snapshot(plan, index, message)
+    else:
+        if run(path, "write-tree") != plan.staged:
+            raise Stop("预览后暂存区变化，请重新预览")
     notes = []
     if sync and plan.changes:
         notes.append(f"本地快照 {head[:8]}")
@@ -595,4 +657,5 @@ def publish(plan, children, key, message, *, sync=False):
     except Stop as e:
         raise Stop(" · ".join([*notes, f"本地提交 {head[:8]} 已保留", str(e)])) from e
     action = "已同步并核对" if sync else "已推送并核对"
-    return " · ".join([*notes, f"{action} {head[:8]}", f"排除 {len(plan.skipped)} 项"])
+    tail = f"排除 {len(plan.skipped)} 项" if take_snapshot else ("保留未提交改动" if plan.dirty else "")
+    return " · ".join(part for part in [*notes, f"{action} {head[:8]}", tail] if part)

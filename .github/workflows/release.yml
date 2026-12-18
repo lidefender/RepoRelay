@@ -1,0 +1,86 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '创建或更新 GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          git config --global user.name "RepoRelay CI"
+          git config --global user.email "ci@example.invalid"
+          python -m unittest discover -v
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = python -c "import version; print(version.APP_VERSION)"
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "v$ver" }
+          if ("${{ github.ref_type }}" -eq "tag" -and $tag -ne "v$ver") {
+            throw "Git tag ($tag) 与 version.APP_VERSION (v$ver) 不一致"
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows package
+        shell: pwsh
+        run: |
+          python build_win.py --tag "${{ steps.meta.outputs.tag }}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RepoRelay-win64
+          path: |
+            dist/RepoRelay-win64.zip
+            dist/version.json
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag 2>$null 1>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/RepoRelay-win64.zip dist/version.json --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag dist/RepoRelay-win64.zip dist/version.json `
+              --title "RepoRelay $tag" `
+              --generate-notes `
+              --target "${{ github.sha }}"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

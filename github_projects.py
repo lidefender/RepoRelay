@@ -6,11 +6,11 @@ import subprocess
 from pathlib import Path
 
 import manifest
-from relay import Stop
+from relay import Stop, resource_path
 
 
 def profile():
-    return json.loads(Path(__file__).with_name("lidefender-code.json").read_text(encoding="utf-8"))
+    return json.loads(resource_path("lidefender-code.json").read_text(encoding="utf-8"))
 
 
 def gh(*args, login=""):
@@ -44,18 +44,23 @@ def private_url(name):
     return f"git@github.com:{name}.git"
 
 
-def create_private(name, login=""):
+def create_repo(name, login="", *, public=False):
     url = private_url(name)
     expected = name.split("/")[0].casefold()
+    label = "公开" if public else "私有"
     if login and login.casefold() != expected:
-        raise Stop("私有仓库所有者与所选账号不符")
+        raise Stop(f"{label}仓库所有者与所选账号不符")
     if gh("api", "user", "--jq", ".login", login=login).casefold() != expected:
         raise Stop("请使用 gh auth login 登录所填写的个人账号")
-    gh("repo", "create", name, "--private", login=login)
+    gh("repo", "create", name, "--public" if public else "--private", login=login)
     data = json.loads(gh("repo", "view", name, "--json", "nameWithOwner,isPrivate,sshUrl", login=login))
-    if (data.get("isPrivate") is not True or data["nameWithOwner"].casefold() != name.casefold()
+    if (data.get("isPrivate") is not (not public) or data["nameWithOwner"].casefold() != name.casefold()
             or data["sshUrl"].casefold() != url.casefold()):
-        raise Stop("创建后未能核实私有属性或仓库地址，已停止推送")
+        raise Stop(f"创建后未能核实{label}属性或仓库地址，已停止推送")
+
+
+def create_private(name, login=""):
+    create_repo(name, login, public=False)
 
 
 def list_projects(login=""):

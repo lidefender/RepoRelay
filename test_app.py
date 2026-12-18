@@ -88,16 +88,48 @@ class Desktop(unittest.TestCase):
 
     def test_sync_cancel_and_initial_push(self):
         with patch("app.confirm", return_value=None) as dlg:
-            self.w.synchronize()
+            self.w.synchronize_with_snapshot()
             self.wait()
             self.assertIn("source", dlg.call_args.args[3])
         self.assertFalse(run(self.p, "ls-files"))
         self.assertFalse(run(self.base / "remote", "rev-parse", "--verify", "-q", "HEAD", optional=True))
         self.dialog_click("确认同步")
-        self.w.synchronize()
+        self.w.sync_snapshot_action.trigger()
         self.wait()
         self.assertIn("已同步并核对", self.w.details.toPlainText())
         self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+
+    def test_snapshot_button_and_plain_sync(self):
+        (self.p / ".env").write_text("secret")
+        with patch("app.confirm") as dlg:
+            self.w.sync_button.click()
+            self.wait()
+            dlg.assert_not_called()
+        self.assertIn("未自动提交", self.w.details.toPlainText())
+        self.assertFalse(run(self.p, "ls-files"))
+        self.assertFalse(run(self.base / "remote", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.snapshot_button.click()
+            self.wait()
+            self.assertIn("source", dlg.call_args.args[3])
+        self.assertFalse(run(self.p, "ls-files"))
+        self.dialog_click("确认保存快照")
+        self.w.snapshot_button.click()
+        self.wait()
+        self.assertIn("已保存快照", self.w.details.toPlainText())
+        self.assertEqual(run(self.p, "ls-files"), "source")
+        self.assertFalse(run(self.base / "remote", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        (self.p / "later").write_text("keep local")
+        def check_no_commit_input(dlg):
+            from PySide6.QtWidgets import QLineEdit
+            self.assertFalse(dlg.findChildren(QLineEdit))
+        self.dialog_click("确认同步", check_no_commit_input)
+        self.w.sync_button.click()
+        self.wait()
+        self.assertIn("已同步并核对", self.w.details.toPlainText())
+        self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+        self.assertFalse(run(self.base / "remote", "ls-tree", "main", "later"))
+        self.assertEqual((self.p / "later").read_text(), "keep local")
 
     def test_sync_conflict_summary(self):
         self.conflict_batch(sync=True)
@@ -108,7 +140,7 @@ class Desktop(unittest.TestCase):
         self.w.rescan()
         self.wait()
         with patch("app.confirm", return_value="同步") as dlg:
-            self.w.synchronize()
+            self.w.synchronize_with_snapshot()
             self.wait()
             self.assertIn("【无远端项目】跳过", dlg.call_args.args[3])
         self.assertIn("本次同步共 1 个仓库未完成", self.w.details.toPlainText())
@@ -169,7 +201,7 @@ class Desktop(unittest.TestCase):
         self.wait()
         if sync:
             with patch("app.confirm", return_value="一次确认") as confirm:
-                self.w.synchronize()
+                self.w.synchronize_with_snapshot()
                 self.wait()
                 confirm.assert_called_once()
                 self.assertIn("待拉取 1", confirm.call_args.args[3])
@@ -481,3 +513,163 @@ class Desktop(unittest.TestCase):
         self.dialog_click("确认并导出清单", choose)
         selection = project_ui.mapping(self.w, choices)
         self.assertFalse(any(selection.values()))
+
+    def test_update_check_and_install_prompt(self):
+        import updater
+        import version
+        self.assertTrue(self.w.update_button.isHidden())
+        release = updater.ReleaseInfo(
+            "9.9.9", "v9.9.9",
+            "https://github.com/lidefender/RepoRelay/releases/download/v9.9.9/RepoRelay-win64.zip",
+            "a" * 64,
+            "新增自动更新",
+        )
+        check = updater.UpdateCheck(True, version.APP_VERSION, release)
+        with patch("updater.check_update", return_value=check):
+            self.w.check_updates(silent=True)
+            deadline = time.monotonic() + 10
+            while self.w.update_worker is not None:
+                self.gui.processEvents()
+                time.sleep(0.01)
+                self.assertLess(time.monotonic(), deadline)
+            self.gui.processEvents()
+        self.assertFalse(self.w.update_button.isHidden())
+        self.assertEqual(self.w.update_button.text(), "更新到 v9.9.9")
+        self.assertEqual(self.w.check_update_action.text(), "更新到 v9.9.9…")
+        self.assertIn("发现新版本 v9.9.9", self.w.details.toPlainText())
+        with patch("updater.self_update_target", return_value=(self.base, "")), \
+                patch.object(self.w, "install_update") as install:
+            self.dialog_click("立即下载并更新")
+            self.w.update_button.click()
+            install.assert_called_once_with(release, self.base)
+
+    def test_no_remote_bind_and_publish_private_or_public(self):
+        import json
+        from PySide6.QtWidgets import QComboBox, QLineEdit
+        no_remote = self.root / "无远端项目"
+        row = self.w.rows[no_remote]
+        bind_btn = self.w.table.cellWidget(row, 1)
+        self.assertIsInstance(bind_btn, QPushButton)
+        self.assertEqual(bind_btn.text(), "绑定并发布")
+        (no_remote / "readme.txt").write_text("hello")
+        run(no_remote, "config", "user.name", "测试")
+        run(no_remote, "config", "user.email", "gui@example.invalid")
+        key = self.base / "alice-key"
+        key.touch()
+        self.w.accounts.replace([("alice", str(key))])
+        pub_remote = self.base / "pub-remote.git"
+        run(self.base, "init", "--bare", "-b", "main", str(pub_remote))
+        expected_url = "git@github.com:alice/pub-repo.git"
+
+        def configure(dlg):
+            combos = dlg.findChildren(QComboBox)
+            self.assertEqual(combos[0].currentIndex(), 1)
+            combos[0].setCurrentIndex(2)
+            combos[1].setCurrentIndex(combos[1].findData("alice"))
+            edit = dlg.findChild(QLineEdit)
+            self.assertEqual(edit.text(), "alice/无远端项目")
+            edit.setText("alice/pub-repo")
+
+        def local_git(p, *args, **kwargs):
+            if args[0] in ("ls-remote", "fetch", "push") and "--get-url" not in args:
+                args = ("-c", f"url.{pub_remote.as_posix()}.insteadOf={expected_url}", *args)
+            return run(p, *args, **kwargs)
+
+        def confirm_public():
+            dlg = self.gui.activeModalWidget()
+            if not isinstance(dlg, QDialog) or dlg.windowTitle() != "预览项目快照":
+                QTimer.singleShot(20, confirm_public)
+                return
+            for b in dlg.findChildren(QPushButton):
+                if b.text() == "创建公开仓库并推送":
+                    b.click()
+                    return
+            dlg.reject()
+
+        data = json.dumps({"nameWithOwner": "alice/pub-repo", "isPrivate": False, "sshUrl": expected_url})
+        self.dialog_click("预览并发布", configure)
+        QTimer.singleShot(40, confirm_public)
+        with patch("projects.run", side_effect=local_git), \
+                patch("relay.run", side_effect=local_git), \
+                patch("github_projects.gh", side_effect=["alice", "", data]) as gh:
+            bind_btn.click()
+            self.wait()
+            while self.w.worker is not None:
+                self.gui.processEvents()
+                time.sleep(0.01)
+            self.wait()
+            self.assertEqual(gh.call_args_list[1].args, ("repo", "create", "alice/pub-repo", "--public"))
+        branch = run(no_remote, "branch", "--show-current")
+        self.assertEqual(run(pub_remote, "show", f"{branch}:readme.txt"), "hello")
+        self.assertIn(no_remote, self.w.selected())
+        self.assertEqual(self.w.accounts.selected(no_remote, expected_url), "alice")
+
+    def test_menubar_actions_and_visibility(self):
+        import catalog
+        titles = [a.text() for a in self.w.menuBar().actions()]
+        self.assertEqual(titles, ["仓库", "账号", "同步", "帮助"])
+        repo_actions = {a.text(): a for a in self.w.menuBar().actions()[0].menu().actions() if a.text()}
+        for name in ("选择工作目录…", "重新扫描", "新增其他目录项目…", "项目建仓…", "匹配 code 子仓库…", "导出清单…", "从清单恢复…"):
+            self.assertIn(name, repo_actions)
+        account_actions = {a.text(): a for a in self.w.menuBar().actions()[1].menu().actions() if a.text()}
+        for name in ("管理账号…", "选择默认私钥…", "密钥配置向导…"):
+            self.assertIn(name, account_actions)
+        self.assertTrue(self.w.match_action.isVisible())
+        self.assertFalse(self.w.restore_action.isEnabled())
+        file = self.root / catalog.FILENAME
+        file.write_text('{"alice":{"repositories":{"missing":"https://github.com/alice/tools"}}}')
+        self.w.rescan()
+        self.wait()
+        self.assertFalse(self.w.match_action.isVisible())
+        self.assertTrue(self.w.restore_action.isEnabled())
+
+    def test_add_and_remove_external_directory_projects(self):
+        import json
+        ext_remote = self.base / "ext-remote.git"
+        run(self.base, "init", "--bare", "-b", "main", str(ext_remote))
+        ext_git = self.base / "外部仓库"
+        run(self.base, "clone", str(ext_remote), str(ext_git))
+        run(ext_git, "config", "user.name", "测试")
+        run(ext_git, "config", "user.email", "gui@example.invalid")
+        (ext_git / "ext.txt").write_text("external code")
+
+        ext_plain = self.base / "外部普通目录"
+        ext_plain.mkdir()
+        (ext_plain / "note.txt").write_text("plain")
+
+        add_action = next(a for a in self.w.menuBar().actions()[0].menu().actions() if a.text() == "新增其他目录项目…")
+        with patch("app.QFileDialog.getExistingDirectory", return_value=str(ext_git)):
+            add_action.trigger()
+            self.wait()
+        with patch("app.QFileDialog.getExistingDirectory", return_value=str(ext_plain)):
+            add_action.trigger()
+            self.wait()
+
+        self.assertIn(ext_git, self.w.selected())
+        self.assertIn(ext_plain, self.w.folders)
+        self.assertEqual(self.w.table.item(self.w.rows[ext_git], 0).text(), "外部 / 外部仓库")
+        self.assertIn("外部目录", self.w.table.item(self.w.folders[ext_plain], 4).text())
+
+        with patch("app.confirm", return_value="sync ext"):
+            self.w.synchronize_with_snapshot()
+            self.wait()
+        self.assertEqual(run(ext_remote, "show", "main:ext.txt"), "external code")
+
+        run(self.p, "remote", "set-url", "origin", "git@github.com:alice/p1.git")
+        self.w.rescan()
+        self.wait()
+        exported = self.base / "exported.json"
+        with patch("app.QFileDialog.getSaveFileName", return_value=(str(exported), "")):
+            self.w.save_manifest()
+        entries = json.loads(exported.read_text(encoding="utf-8"))
+        self.assertEqual([e["path"] for e in entries], ["项目一"])
+
+        self.w.table.cellWidget(self.w.rows[ext_git], 5).click()
+        self.wait()
+        self.assertNotIn(ext_git, self.w.rows)
+        self.assertTrue((ext_git / "ext.txt").exists())
+
+        self.w.table.cellWidget(self.w.folders[ext_plain], 5).click()
+        self.wait()
+        self.assertNotIn(ext_plain, self.w.folders)
+        self.assertTrue((ext_plain / "note.txt").exists())
