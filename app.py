@@ -873,10 +873,23 @@ class Window(QMainWindow):
         self.operate("同步快照预览", lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=True))
 
     def approve(self, identities, *, mode="push"):
+        def preview_order(item):
+            path, plan = item
+            if isinstance(plan, Exception):
+                tier = 1
+            elif plan.changes or plan.ahead or plan.behind:
+                tier = 0
+            elif plan.dirty or plan.skipped:
+                tier = 2
+            else:
+                tier = 3
+            return tier, path
+
+        ordered = sorted(self.events.items(), key=preview_order)
         plans = {}
         lines = []
         if mode == "snapshot":
-            for path, plan in sorted(self.events.items()):
+            for path, plan in ordered:
                 if isinstance(plan, Exception):
                     lines.append(f"【{self.name(path)}】跳过 · {plan}\n")
                     continue
@@ -903,7 +916,7 @@ class Window(QMainWindow):
             return
         sync = mode in ("sync", "sync_snapshot")
         take_snapshot = mode != "sync"
-        for path, plan in sorted(self.events.items()):
+        for path, plan in ordered:
             if isinstance(plan, Exception):
                 lines.append(f"【{self.name(path)}】跳过 · {plan}\n")
                 continue

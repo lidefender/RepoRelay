@@ -638,3 +638,36 @@ class Desktop(unittest.TestCase):
         self.wait()
         self.assertNotIn(ext_plain, self.w.folders)
         self.assertTrue((ext_plain / "note.txt").exists())
+
+    def test_preview_prioritizes_active_changes_pushes_and_pulls(self):
+        from relay import Plan, Repo, Stop
+        base_repos = {}
+        for name in ("a_clean", "b_dirty", "c_error", "d_pull", "e_push", "f_change"):
+            p = self.root / name
+            base_repos[name] = Repo(p, "main", "origin", "main", "git@github.com:u/r.git", "11111111")
+        self.w.repos.update(base_repos)
+        self.w.events = {
+            base_repos["a_clean"].path: Plan(base_repos["a_clean"], "11111111", 0, "t", "t", (), ()),
+            base_repos["b_dirty"].path: Plan(base_repos["b_dirty"], "11111111", 0, "t", "t", (), (), dirty=True),
+            base_repos["c_error"].path: Stop("无网络"),
+            base_repos["d_pull"].path: Plan(base_repos["d_pull"], "22222222", 0, "t", "t", (), (), behind=2),
+            base_repos["e_push"].path: Plan(base_repos["e_push"], "00000000", 1, "t", "t", (), ()),
+            base_repos["f_change"].path: Plan(base_repos["f_change"], "11111111", 0, "t", "t", (("m.py", "修改"),), ()),
+        }
+        ids = {r.path: self.w.accounts.identity(r.path, r.url) for r in base_repos.values()}
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.approve(ids, mode="sync_snapshot")
+        text = dlg.call_args.args[3]
+        positions = [text.index(f"【{name}】") for name in ("d_pull", "e_push", "f_change", "c_error", "b_dirty", "a_clean")]
+        self.assertEqual(positions, sorted(positions))
+
+        self.w.events = {
+            base_repos["a_clean"].path: Plan(base_repos["a_clean"], "", 0, "t", "t", (), ()),
+            base_repos["c_error"].path: Stop("异常"),
+            base_repos["f_change"].path: Plan(base_repos["f_change"], "", 0, "t", "t", (("m.py", "新增"),), ()),
+        }
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.approve(ids, mode="snapshot")
+        snap_text = dlg.call_args.args[3]
+        self.assertLess(snap_text.index("【f_change】"), snap_text.index("【c_error】"))
+        self.assertLess(snap_text.index("【c_error】"), snap_text.index("【a_clean】"))
