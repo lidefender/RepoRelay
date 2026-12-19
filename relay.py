@@ -34,6 +34,10 @@ class MergeConflict(Stop):
     """保留原生 Git 合并状态，交由用户解决。"""
 
 
+class MergePending(Stop):
+    """MERGE_HEAD 仍存在但无未合并项，等待完成合并提交。"""
+
+
 class NoRemote(Stop):
     """本地仓库尚未配置任何远端。"""
 
@@ -230,13 +234,84 @@ def safe_abort_merge(repo_path) -> AbortResult:
     )
 
 
+def finish_merge(repo_path) -> str:
+    """完成已解决冲突的合并提交（要求无 unmerged 项、MERGE_MSG 非空、无残留冲突标记）。"""
+    path = Path(repo_path)
+    if not path.is_dir() or linked(path):
+        raise Stop(f"仓库目录不可用或为链接：{path}")
+
+    merge_head_raw = run(path, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").rstrip("\r\n")
+    merge_head_path = Path(merge_head_raw) if Path(merge_head_raw).is_absolute() else (path / merge_head_raw)
+    if not merge_head_path.exists():
+        raise Stop("当前仓库不在合并状态（未找到 MERGE_HEAD）")
+
+    stages = run(path, "ls-files", "--unmerged", "-z")
+    names = dict.fromkeys(row.split("\t", 1)[1] for row in stages.split("\0") if row)
+    if names:
+        raise MergeConflict("合并冲突 · " + "、".join(names))
+
+    # 校验 MERGE_MSG 存在且含有效非注释行
+    merge_msg_raw = run(path, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_MSG").rstrip("\r\n")
+    merge_msg_path = Path(merge_msg_raw) if Path(merge_msg_raw).is_absolute() else (path / merge_msg_raw)
+    if not merge_msg_path.is_file() or linked(merge_msg_path):
+        raise Stop("缺少有效的合并提交说明（MERGE_MSG），请先手动检查并提交")
+    msg_lines = [
+        ln for ln in merge_msg_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if not msg_lines:
+        raise Stop("合并提交说明为空（MERGE_MSG），请先手动填写并执行 git merge --continue")
+
+    # 扫描已修改/已暂存跟踪文本文件是否仍有残留冲突标记
+    raw_status = run(path, "status", "--porcelain=v1", "-z", "-uno",
+                     "--no-renames", "--ignore-submodules=none")
+    marker_hits = []
+    for entry in raw_status.split("\0"):
+        if not entry or len(entry) < 4:
+            continue
+        rel = entry[3:]
+        if _has_internal_link(path, rel):
+            continue
+        fp = path / rel
+        if not fp.is_file() or linked(fp):
+            continue
+        try:
+            if fp.stat().st_size > MAX_SIZE:
+                continue
+            blob = fp.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in blob:
+            continue
+        text = blob.decode("utf-8", errors="replace")
+        has_start = has_end = False
+        for line in text.splitlines():
+            if line.startswith(("<<<<<<< ", "||||||| ")):
+                has_start = True
+            elif line.startswith(">>>>>>> "):
+                has_end = True
+        if has_start or has_end:
+            marker_hits.append(rel)
+    if marker_hits:
+        raise Stop("检测到残留冲突标记，请先清理后再完成合并 · " + "、".join(marker_hits))
+
+    try:
+        run(path, "-c", "core.editor=true", "merge", "--continue")
+    except Stop as exc:
+        raise Stop(f"完成合并失败，已保留现场 · {exc}") from exc
+
+    if merge_head_path.exists():
+        raise Stop("完成合并后仍存在 MERGE_HEAD，请手动检查仓库状态")
+    return run(path, "rev-parse", "--verify", "HEAD")
+
+
 def merge_issue(path, cause=None):
     stages = run(path, "ls-files", "--unmerged", "-z")
     names = dict.fromkeys(row.split("\t", 1)[1] for row in stages.split("\0") if row)
     if names:
         return MergeConflict("合并冲突 · " + "、".join(names))
     detail = f" · {cause}" if cause else ""
-    return Stop("合并待提交，请核对后执行 git merge --continue" + detail)
+    return MergePending("合并待提交，请核对后执行 git merge --continue" + detail)
 
 
 @dataclass(frozen=True)
@@ -363,7 +438,8 @@ def github_ssh(private):
 def run(path, *args, key="", index=None, data=b"", optional=False, timeout=180):
     env = {k: v for k, v in os.environ.items() if k not in {
         "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
-        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_ASKPASS"}}
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_ASKPASS",
+        "GIT_EDITOR", "VISUAL", "EDITOR"}}
     env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never", LC_ALL="C",
                GIT_LITERAL_PATHSPECS="1" if args[0] == "add" else "0", GIT_OPTIONAL_LOCKS="0", SSH_ASKPASS_REQUIRE="never")
     ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
@@ -743,8 +819,8 @@ def pull(repo, children, key=""):
         target = fetch(repo, key)
         result, _ = integrate(repo, target, children)
         return prefix + result
-    except MergeConflict as exc:
-        raise MergeConflict(prefix + str(exc)) from exc
+    except (MergeConflict, MergePending) as exc:
+        raise type(exc)(prefix + str(exc)) from exc
     except (Stop, OSError) as exc:
         raise Stop(prefix + str(exc)) from exc
 
@@ -1070,7 +1146,7 @@ def publish(plan, children, key, message, *, sync=False, take_snapshot=True):
             result, head = integrate(replace(repo, head=head), plan.upstream, children)
             notes.append(result)
         except (Stop, OSError) as exc:
-            error = MergeConflict if isinstance(exc, MergeConflict) else Stop
+            error = type(exc) if isinstance(exc, (MergeConflict, MergePending)) else Stop
             raise error(" · ".join([*notes, str(exc)])) from exc
     if inspect(path) != replace(repo, head=head):
         raise Stop("推送前仓库已变化，保留本地提交")

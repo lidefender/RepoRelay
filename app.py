@@ -28,10 +28,10 @@ import rules_ui
 import updater
 from accounts import Accounts
 from key_wizard import KeyWizard
-from relay import (LOCAL_WORKERS, LocalFolder, MergeConflict, NET_WORKERS, NoRemote, Stop, batch,
-                   code_tracked_dirs, inspect, inside_worktree, linked, local_folders,
-                   open_in_vscode, preview, preview_snapshot, publish, pull, safe_abort_merge,
-                   save_snapshot, scan)
+from relay import (LOCAL_WORKERS, LocalFolder, MergeConflict, MergePending, NET_WORKERS, NoRemote,
+                   Stop, batch, code_tracked_dirs, finish_merge, inspect, inside_worktree, linked,
+                   local_folders, open_in_vscode, preview, preview_snapshot, publish, pull,
+                   safe_abort_merge, save_snapshot, scan)
 from version import APP_VERSION, RELEASES_PAGE_URL
 
 CSS = """
@@ -40,6 +40,8 @@ QLabel#title {font-size:26px;font-weight:700;}
 QLabel#hint {color:#52677f;font-size:13px;}
 QPushButton {padding:8px 14px;background:white;border:1px solid #ced9e6;border-radius:6px;}
 QPushButton:hover {background:#e5eefb;}
+QPushButton#row_btn {padding:3px 8px;font-size:13px;border-radius:5px;}
+QPushButton#row_btn:hover {background:#e5eefb;}
 QPushButton#primary,QPushButton#primary_left,QPushButton#primary_menu {background:#1763cb;color:white;border:1px solid #1763cb;font-weight:bold;}
 QPushButton#primary:hover,QPushButton#primary_left:hover,QPushButton#primary_menu:hover {background:#0e50a9;}
 QPushButton#primary_left {border-right:1px solid #4d8ce0;border-top-right-radius:0;border-bottom-right-radius:0;}
@@ -148,6 +150,8 @@ class Window(QMainWindow):
         self.book = None
         self.missing = {}
         self.catalog_rows = {}
+        self.catalog_overrides = {}
+        self.row_states = {}
         self.events = {}
         self.panel = QWidget()
         self.setCentralWidget(self.panel)
@@ -198,9 +202,10 @@ class Window(QMainWindow):
         self.sync_menu_button.clicked.connect(self.open_sync_menu)
         sync_row.addWidget(self.sync_button)
         sync_row.addWidget(self.sync_menu_button)
-        line(layout, self.summary, None, self.ignored_button, button("全选", lambda: self.select(True)),
-             button("清空", lambda: self.select(False)), self.edit_rules_button, self.rules_button,
-             self.snapshot_button, button("一键拉取", self.download), button("预览并推送", self.prepare), sync_box)
+        line(layout, self.summary, None, self.ignored_button,
+             button("全选", lambda: self.select(True)), button("清空", lambda: self.select(False)))
+        line(layout, self.edit_rules_button, self.rules_button, None, self.snapshot_button,
+             button("一键拉取", self.download), button("预览并推送", self.prepare), sync_box)
         self.catalog_bar = QWidget()
         catalog_line = QHBoxLayout(self.catalog_bar)
         catalog_line.setContentsMargins(0, 0, 0, 0)
@@ -218,7 +223,7 @@ class Window(QMainWindow):
         self.progress.setValue(0)
         layout.addWidget(self.progress)
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["目录", "分支 / 操作", "远端分支 / 仓库", "GitHub 凭证", "状态与结果", "列表"])
+        self.table.setHorizontalHeaderLabels(["目录", "分支 / 操作", "远端分支 / 仓库", "GitHub 凭证", "状态与结果", "操作"])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
@@ -227,7 +232,7 @@ class Window(QMainWindow):
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        for col, width in [(1, 120), (2, 145), (3, 185), (5, 78)]:
+        for col, width in [(1, 120), (2, 145), (3, 185), (5, 132)]:
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Interactive)
             self.table.setColumnWidth(col, width)
         self.table.itemChanged.connect(self.count)
@@ -324,6 +329,8 @@ class Window(QMainWindow):
         self.book = None
         self.missing.clear()
         self.catalog_rows.clear()
+        self.catalog_overrides.clear()
+        self.row_states.clear()
         self.worktrees.clear()
         self.boundaries.clear()
         self.ignored.clear()
@@ -399,6 +406,7 @@ class Window(QMainWindow):
 
     def install_remove(self, row, path):
         remove = button("移除", lambda checked=False, p=path: self.remove_extra(p))
+        remove.setObjectName("row_btn")
         remove.setToolTip("仅从当前列表移除该外部目录项目，磁盘文件和 Git 历史保留")
         self.table.setCellWidget(row, 5, remove)
 
@@ -429,8 +437,244 @@ class Window(QMainWindow):
 
     def install_ignore(self, row, path):
         hide = button("忽略", lambda: self.ignore_project(path))
+        hide.setObjectName("row_btn")
         hide.setToolTip("仅从本机当前列表隐藏，可恢复。文件和清单记录保留。")
         self.table.setCellWidget(row, 5, hide)
+
+    def _eligible_for_rules(self, path):
+        if not self.root:
+            return False
+        sibling = self.root.parent / catalog.SIBLING
+        return (
+            path != self.root
+            and path.is_relative_to(self.root)
+            and path != sibling
+            and path not in self.ignored
+            and path not in self.extra_owners
+            and path not in self.worktrees
+            and not linked(path)
+            and not inside_worktree(path)
+        )
+
+    def install_row_actions(self, row, path, ext_owner=None):
+        box = QWidget()
+        layout = QHBoxLayout(box)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(4)
+        rescan_btn = QPushButton("重扫")
+        rescan_btn.setObjectName("row_btn")
+        rescan_btn.setToolTip("单独重新扫描此仓库，不改变其他行的勾选状态")
+        rescan_btn.clicked.connect(lambda _=False, p=path: self.rescan_single(p))
+        more_btn = QPushButton("⋯")
+        more_btn.setObjectName("row_btn")
+        more_btn.setFixedWidth(30)
+        more_btn.setToolTip("更多操作")
+        menu = QMenu(more_btn)
+
+        def populate():
+            menu.clear()
+            menu.addAction("重新扫描此仓库", lambda p=path: self.rescan_single(p))
+            menu.addAction("在 VS Code 中打开", lambda p=path: self.open_vscode_for(p))
+            state = self.row_states.get(path)
+            if isinstance(state, MergePending):
+                menu.addAction("完成合并（提交）", lambda p=path: self.finish_merge_for(p))
+                menu.addAction("放弃合并（保留改动）", lambda p=path: self.abort_merge_for(p))
+            elif isinstance(state, MergeConflict):
+                menu.addAction("放弃合并（保留改动）", lambda p=path: self.abort_merge_for(p))
+            if self._eligible_for_rules(path):
+                menu.addAction("编辑此仓规则…", lambda p=path: self.edit_rules(initial_path=p))
+            menu.addSeparator()
+            if ext_owner:
+                menu.addAction("从列表移除", lambda p=ext_owner: self.remove_extra(p))
+            else:
+                menu.addAction("忽略（本机隐藏）", lambda p=path: self.ignore_project(p))
+
+        menu.aboutToShow.connect(populate)
+        more_btn.setMenu(menu)
+        layout.addWidget(rescan_btn)
+        layout.addWidget(more_btn)
+        self.table.setCellWidget(row, 5, box)
+
+    def open_vscode_for(self, path):
+        repo_name = self.name(path) if self.root else path.name
+        try:
+            open_in_vscode(path)
+            self.log(f"【{repo_name}】已在 VS Code 中打开目录 · {path}")
+        except Stop as exc:
+            self.log(f"【{repo_name}】打开 VS Code 失败 · {exc}")
+            self.warn(exc)
+
+    def finish_merge_for(self, path):
+        if self.worker or not self.root:
+            return
+        repo_name = self.name(path)
+        ans = QMessageBox.question(
+            self,
+            "确认完成合并",
+            f"确定完成【{repo_name}】的合并提交吗？\n\n"
+            "将检查无未解决冲突且无残留冲突标记，然后以现有 MERGE_MSG 提交。",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Yes,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            head = finish_merge(path)
+        except (Stop, OSError) as exc:
+            self.log(f"【{repo_name}】完成合并失败 · {exc}")
+            self.warn(exc)
+            return
+        self.log(f"【{repo_name}】已完成合并提交 · {head[:8]}")
+        self.rescan_single(path)
+
+    def abort_merge_for(self, path):
+        if self.worker or not self.root:
+            return
+        repo_name = self.name(path)
+        ans = QMessageBox.question(
+            self,
+            "确认放弃合并",
+            f"确定放弃【{repo_name}】本次合并吗？\n\n"
+            "将回到合并前本地提交（保留拉取前快照、未跟踪文件与已忽略文件），"
+            "并在执行前把冲突及已修改文件备份到 .git/reporelay-merge-backup-… 目录，"
+            "同时保留非冲突文件的未提交改动。",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            res = safe_abort_merge(path)
+        except (Stop, OSError) as exc:
+            self.log(f"【{repo_name}】放弃合并失败 · {exc}")
+            self.warn(exc)
+            return
+        notes = [f"已放弃合并，回到本地提交 {res.head[:8]}"]
+        if res.restored:
+            notes.append(f"已保留非冲突未提交改动 {len(res.restored)} 项")
+        if res.backup_dir is not None:
+            notes.append(f"备份位置：{res.backup_dir}")
+        self.log(f"【{repo_name}】{' · '.join(notes)}")
+        self.rescan_single(path)
+
+    def _catalog_entry_for(self, path):
+        if not self.book:
+            return None
+        for entry in self.book.entries:
+            if entry.target(self.root, self.catalog_overrides) == path:
+                return entry
+        return None
+
+    def _refresh_catalog_summary(self):
+        if not self.book:
+            return
+        active_file = self.catalog_file()
+        display_file = active_file.name if active_file else catalog.FILENAME
+        if self.has_custom_catalog():
+            display_file += "（自定义）"
+        matched, conflicts = 0, 0
+        for entry in self.book.entries:
+            p = entry.target(self.root, self.catalog_overrides)
+            if p is not None and p in self.ignored:
+                continue
+            if p is not None and any(p == wt or wt in p.parents for wt in self.worktrees):
+                continue
+            if p is not None and p in self.rows:
+                if p in self.repos and manifest.same_remote(self.repos[p].url, entry.url):
+                    matched += 1
+                else:
+                    conflicts += 1
+            elif p is not None and (p if p is not None else entry) not in self.missing:
+                cell = self.table.item(self.catalog_rows[p], 4) if p in self.catalog_rows else None
+                if cell and cell.text().startswith("需要核对"):
+                    conflicts += 1
+                elif cell and cell.text() == catalog.MATCH:
+                    matched += 1
+        self.catalog_label.setText(
+            f"{display_file}   ·   已关联 {matched}   ·   本地缺失 {len(self.missing)}   ·   需核对 {conflicts}"
+        )
+
+    def rescan_single(self, path):
+        if self.worker or not self.root:
+            if self.worker:
+                self.warn("任务仍在执行，请等待结束后再单独重扫")
+            return
+        if path not in self.rows:
+            return
+        row = self.rows[path]
+        ext_owner = self.extra_owners.get(path)
+        prev_item = self.table.item(row, 0)
+        was_checkable = bool(prev_item and (prev_item.flags() & Qt.ItemIsUserCheckable))
+        prev_checked = prev_item.checkState() if was_checkable else Qt.Checked
+        try:
+            value = inspect(path)
+        except Exception as exc:
+            value = exc
+
+        error = isinstance(value, Exception)
+        self.row_states[path] = value
+        self.table.blockSignals(True)
+        try:
+            if not error:
+                self.table.removeCellWidget(row, 1)
+                entry = self._catalog_entry_for(path)
+                self.table.item(row, 1).setText(value.branch)
+                self.table.item(row, 2).setText(value.remote + "/" + value.target)
+                if entry is not None and not manifest.same_remote(value.url, entry.url):
+                    self.repos.pop(path, None)
+                    self.row_states[path] = Stop("仓库地址不匹配")
+                    item0 = self.table.item(row, 0)
+                    item0.setCheckState(Qt.Unchecked)
+                    item0.setFlags(Qt.ItemIsEnabled)
+                    self.table.removeCellWidget(row, 3)
+                    self.table.item(row, 3).setText(entry.slug.split("/", 1)[0])
+                    status_text = "需要核对 · 仓库地址不匹配"
+                    cell4 = self.table.item(row, 4)
+                    cell4.setText(status_text)
+                    cell4.setToolTip(f"{status_text} · {entry.url}")
+                    cell4.setForeground(Qt.darkRed)
+                else:
+                    self.repos[path] = value
+                    item0 = self.table.item(row, 0)
+                    item0.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                    item0.setCheckState(prev_checked if was_checkable else Qt.Checked)
+                    self.install_menu(value)
+                    status_text = "已关联 · 就绪" if entry is not None else "就绪"
+                    cell4 = self.table.item(row, 4)
+                    cell4.setText(status_text)
+                    cell4.setToolTip(entry.slug if entry is not None else status_text)
+                    cell4.setForeground(Qt.darkGreen)
+            else:
+                self.repos.pop(path, None)
+                item0 = self.table.item(row, 0)
+                item0.setCheckState(Qt.Unchecked)
+                item0.setFlags(Qt.ItemIsEnabled)
+                self.table.removeCellWidget(row, 3)
+                self.table.item(row, 3).setText("—")
+                self.table.item(row, 2).setText("—")
+                if isinstance(value, NoRemote):
+                    self.table.item(row, 1).setText("—")
+                    bind = button("绑定并发布", lambda checked=False, p=path, ext=bool(ext_owner):
+                                  self.setup_project(p, default_mode=1, allow_external=ext))
+                    bind.setToolTip("绑定到 GitHub 账号并创建私有或公开仓库后发布")
+                    self.table.setCellWidget(row, 1, bind)
+                else:
+                    self.table.removeCellWidget(row, 1)
+                    self.table.item(row, 1).setText("—")
+                if isinstance(value, (MergeConflict, MergePending)):
+                    status_text = "已暂停 · " + str(value)
+                else:
+                    status_text = "跳过 · " + str(value)
+                cell4 = self.table.item(row, 4)
+                cell4.setText(status_text.replace("\n", " "))
+                cell4.setToolTip(status_text)
+                cell4.setForeground(Qt.darkRed)
+        finally:
+            self.table.blockSignals(False)
+
+        self._refresh_catalog_summary()
+        self.count()
+        self.log(f"【{self.name(path)}】单仓重扫 · {self.table.item(row, 4).text()}")
 
     def choose_root(self):
         path = QFileDialog.getExistingDirectory(self, "选择工作目录", self.folder.text())
@@ -575,6 +819,7 @@ class Window(QMainWindow):
             if not error:
                 self.repos[path] = value
                 values[1:3] = [value.branch, value.remote + "/" + value.target]
+            self.row_states[path] = value
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 item.setToolTip(str(path) if col == 0 and ext_owner else text)
@@ -584,10 +829,7 @@ class Window(QMainWindow):
                     else:
                         item.setCheckState(Qt.Checked)
                 self.table.setItem(row, col, item)
-            if ext_owner:
-                self.install_remove(row, ext_owner)
-            else:
-                self.install_ignore(row, path)
+            self.install_row_actions(row, path, ext_owner=ext_owner)
             if not error:
                 self.install_menu(value)
             elif isinstance(value, NoRemote):
@@ -595,7 +837,7 @@ class Window(QMainWindow):
                               self.setup_project(p, default_mode=1, allow_external=ext))
                 bind.setToolTip("绑定到 GitHub 账号并创建私有或公开仓库后发布")
                 self.table.setCellWidget(row, 1, bind)
-        if isinstance(value, MergeConflict):
+        if isinstance(value, (MergeConflict, MergePending)):
             status = "已暂停 · " + str(value)
         elif error:
             status = ("跳过 · " if self.title == "扫描" else "未完成 · ") + str(value)
@@ -794,6 +1036,7 @@ class Window(QMainWindow):
 
     def display_catalog(self, book, statuses, overrides=None):
         self.book = book
+        self.catalog_overrides = dict(overrides or {})
         self.catalog_bar.show()
         self.restore_button.setVisible(False)
         active_file = self.catalog_file()
@@ -824,9 +1067,12 @@ class Window(QMainWindow):
                     continue
                 state = "需要核对 · 仓库地址不匹配"
                 self.repos.pop(path)
+                self.row_states[path] = Stop("仓库地址不匹配")
                 self.table.item(row, 0).setCheckState(Qt.Unchecked)
                 self.table.item(row, 0).setFlags(Qt.ItemIsEnabled)
-                self.table.cellWidget(row, 3).setEnabled(False)
+                cred = self.table.cellWidget(row, 3)
+                if cred is not None:
+                    cred.setEnabled(False)
             else:
                 row = self.table.rowCount()
                 self.table.insertRow(row)
@@ -969,11 +1215,14 @@ class Window(QMainWindow):
             conflicts.append((path, self.name(path)))
             lines.append(f"【{self.name(path)}】\n{error}")
             self.repos.pop(path, None)
+            self.row_states[path] = error
             row = self.rows[path]
             item = self.table.item(row, 0)
             item.setCheckState(Qt.Unchecked)
             item.setFlags(Qt.ItemIsEnabled)
-            self.table.cellWidget(row, 3).setEnabled(False)
+            cred = self.table.cellWidget(row, 3)
+            if cred is not None:
+                cred.setEnabled(False)
         if not lines:
             return
         self.count()
@@ -1030,11 +1279,7 @@ class Window(QMainWindow):
                 msg = " · ".join(notes)
                 status_lbl.setText(f"{repo_name} · 已放弃合并")
                 self.log(f"【{repo_name}】{msg}")
-                if repo_path in self.rows:
-                    cell = self.table.item(self.rows[repo_path], 4)
-                    cell.setText("已放弃合并 · 请重新扫描")
-                    cell.setToolTip(msg)
-                    cell.setForeground(Qt.darkGreen)
+                self.rescan_single(repo_path)
             return on_abort
 
         for path, repo_name in conflicts:
@@ -1106,12 +1351,20 @@ class Window(QMainWindow):
             and not inside_worktree(p)
         ]
 
-    def edit_rules(self, *, return_to_mode=None):
+    def edit_rules(self, *, return_to_mode=None, initial_path=None):
         if self.worker:
             return
         if not self.root:
             return self.warn("请先选择并扫描工作目录")
-        action, saved_any = rules_ui.editor_dialog(self, self.root, self.all_rule_repos())
+        repo_list = list(self.all_rule_repos())
+        initial_target = None
+        if initial_path is not None and self._eligible_for_rules(initial_path):
+            if initial_path not in repo_list:
+                repo_list.append(initial_path)
+            initial_target = (initial_path, rules.SOURCE_NAME, False)
+        action, saved_any = rules_ui.editor_dialog(
+            self, self.root, repo_list, initial_target=initial_target
+        )
         if saved_any:
             self.log("规则文件已保存（未修改 Git 索引）")
         if action == "sync" or return_to_mode is not None:

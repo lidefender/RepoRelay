@@ -910,3 +910,38 @@ class Local(unittest.TestCase):
         self.assertEqual((self.b / "a.txt").read_text(encoding="utf-8"), "local-change\n")
         self.assertIsNotNone(res.backup_dir)
         self.assertEqual((res.backup_dir / "a.txt").read_text(encoding="utf-8"), "manual-conflict-edit\n")
+
+    def test_merge_pending_and_finish_merge(self):
+        from relay import MergeConflict, MergePending, finish_merge
+
+        self.pair()
+        with self.assertRaisesRegex(Stop, "不在合并状态"):
+            finish_merge(self.b)
+
+        (self.a / "a.txt").write_text("remote-v\n", encoding="utf-8")
+        self.send(self.a)
+        (self.b / "a.txt").write_text("local-v\n", encoding="utf-8")
+        with self.assertRaises(MergeConflict):
+            pull(inspect(self.b), [])
+
+        # 仍有冲突时拒绝 finish_merge
+        with self.assertRaises(MergeConflict):
+            finish_merge(self.b)
+
+        # 仍含冲突标记即使 git add 也被拦截
+        (self.b / "a.txt").write_text("<<<<<<< HEAD\nlocal\n=======\nremote\n>>>>>>> other\n", encoding="utf-8")
+        run(self.b, "add", "a.txt")
+        with self.assertRaises(MergePending):
+            inspect(self.b)
+        with self.assertRaisesRegex(Stop, "残留冲突标记"):
+            finish_merge(self.b)
+
+        # 清理标记并暂存后完成合并（模拟 GIT_EDITOR 被污染也应正常完成）
+        (self.b / "a.txt").write_text("merged-ok\n", encoding="utf-8")
+        run(self.b, "add", "a.txt")
+        with patch.dict(os.environ, {"GIT_EDITOR": "false"}):
+            head = finish_merge(self.b)
+        self.assertFalse((self.b / ".git/MERGE_HEAD").exists())
+        self.assertEqual(run(self.b, "rev-parse", "HEAD"), head)
+        self.assertEqual((self.b / "a.txt").read_text(encoding="utf-8"), "merged-ok\n")
+        self.assertEqual(inspect(self.b).head, head)

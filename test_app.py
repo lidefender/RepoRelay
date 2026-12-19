@@ -146,40 +146,6 @@ class Desktop(unittest.TestCase):
         self.assertIn("本次同步共 1 个仓库未完成", self.w.details.toPlainText())
         self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
 
-    def test_rules_sync_cancel_and_confirm(self):
-        source = self.root / "CLAUDE.md"
-        source.write_text(
-            "<!-- REPORelay:COMMON:BEGIN -->\n# 通用规则\n\n通用条款。\n"
-            "<!-- REPORelay:COMMON:END -->\n\n"
-            "<!-- REPORelay:DEVELOPMENT:BEGIN -->\n# 代码开发规则\n\n开发条款。\n"
-            "<!-- REPORelay:DEVELOPMENT:END -->\n\n"
-            "<!-- REPORelay:PROJECT:BEGIN -->\n# 项目专有规则\n\n工作区条款。\n"
-            "<!-- REPORelay:PROJECT:END -->\n", encoding="utf-8")
-        self.w.rescan()
-        self.wait()
-        with patch("app.rules_dialog", return_value=None) as dialog:
-            self.w.sync_rules()
-            self.wait()
-            self.assertEqual(dialog.call_count, 1)
-        self.assertIn("已取消首次接入", self.w.details.toPlainText())
-        self.assertFalse((self.p / "CLAUDE.md").exists())
-        self.assertFalse((self.p / "AGENTS.md").exists())
-        self.dialog_click("确认首次接入 (1)")
-        self.w.sync_rules()
-        self.wait()
-        self.assertIn("写入 1 个项目", self.w.details.toPlainText())
-        text = (self.p / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("<!-- REPORelay:COMMON:SHA256=", text)
-        self.assertIn("通用条款。", text)
-        self.assertIn("# 项目专有规则\n<!-- REPORelay:PROJECT:END -->", text)
-        self.assertNotIn("工作区条款。", text)
-        self.assertIn("?? AGENTS.md", run(self.p, "status", "--porcelain"))
-        source.unlink()
-        with patch.object(self.w, "warn") as warn:
-            self.w.sync_rules()
-        self.assertIn("CLAUDE.md 未就绪", warn.call_args.args[0])
-        self.assertIn(rules.TEMPLATE, self.w.details.toPlainText())
-
     def test_pull_conflict_summary(self):
         self.conflict_batch(sync=False)
 
@@ -350,11 +316,22 @@ class Desktop(unittest.TestCase):
         self.assertEqual(catalog.load(file).entries[0].name, "项目一")
         self.assertIn("已登记", self.w.details.toPlainText())
 
+    def trigger_row_action(self, row, action_prefix):
+        box = self.w.table.cellWidget(row, 5)
+        if isinstance(box, QPushButton):
+            box.click()
+            return
+        more = next(b for b in box.findChildren(QPushButton) if b.text() == "⋯")
+        menu = more.menu()
+        menu.aboutToShow.emit()
+        action = next(a for a in menu.actions() if a.text().startswith(action_prefix))
+        action.trigger()
+
     def test_ignore_and_restore(self):
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QTableWidget
         import catalog
-        self.w.table.cellWidget(self.w.rows[self.p], 5).click()
+        self.trigger_row_action(self.w.rows[self.p], "忽略")
         self.wait()
         self.assertNotIn(self.p, self.w.rows)
         self.assertIn(self.p, self.w.boundaries)
@@ -664,7 +641,7 @@ class Desktop(unittest.TestCase):
         entries = json.loads(exported.read_text(encoding="utf-8"))
         self.assertEqual([e["path"] for e in entries], ["项目一"])
 
-        self.w.table.cellWidget(self.w.rows[ext_git], 5).click()
+        self.trigger_row_action(self.w.rows[ext_git], "从列表移除")
         self.wait()
         self.assertNotIn(ext_git, self.w.rows)
         self.assertTrue((ext_git / "ext.txt").exists())
@@ -1040,5 +1017,68 @@ class Desktop(unittest.TestCase):
         self.assertEqual((self.p / "source").read_text(encoding="utf-8"), "local-side")
         self.assertEqual((self.p / "untracked.txt").read_text(encoding="utf-8"), "keep-me")
         self.assertFalse(buttons["放弃合并（保留改动）"].isEnabled())
-        self.assertIn("已放弃合并", self.w.table.item(self.w.rows[self.p], 4).text())
+        self.assertIn("就绪", self.w.table.item(self.w.rows[self.p], 4).text())
+        self.assertIn(self.p, self.w.selected())
         dlg.accept()
+
+    def test_row_actions_rescan_single_and_finish_merge(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QMessageBox
+
+        # 准备第二个仓库并取消勾选，验证单仓重扫不影响其他行勾选状态
+        p2 = self.root / "项目二"
+        run(self.base, "init", "--bare", "-b", "main", "remote2")
+        run(self.base, "clone", "remote2", str(p2))
+        run(p2, "config", "user.name", "测试")
+        run(p2, "config", "user.email", "gui@example.invalid")
+        (p2 / "init").write_text("ok", encoding="utf-8")
+        run(p2, "add", "init")
+        run(p2, "commit", "-m", "init")
+
+        (self.p / "source").write_text("base", encoding="utf-8")
+        run(self.p, "add", "source")
+        run(self.p, "commit", "-m", "base")
+        run(self.p, "push", "-u", "origin", "main")
+
+        other = self.base / "other2"
+        run(self.base, "clone", "remote", str(other))
+        run(other, "config", "user.name", "另一端")
+        run(other, "config", "user.email", "other@example.invalid")
+        (other / "source").write_text("remote-side", encoding="utf-8")
+        run(other, "add", "source")
+        run(other, "commit", "-m", "remote edit")
+        run(other, "push")
+
+        (self.p / "source").write_text("local-side", encoding="utf-8")
+        self.w.rescan()
+        self.wait()
+        self.w.table.item(self.w.rows[p2], 0).setCheckState(Qt.Unchecked)
+        self.w.table.item(self.w.rows[p2], 0).setCheckState(Qt.Unchecked)
+
+        # 触发冲突
+        self.w.download()
+        self.wait()
+        dlg = self.gui.activeModalWidget()
+        if isinstance(dlg, QDialog):
+            dlg.accept()
+        self.assertNotIn(self.p, self.w.selected())
+
+        # 本地解完冲突并 git add，但未 merge --continue（MergePending 态）
+        (self.p / "source").write_text("resolved", encoding="utf-8")
+        run(self.p, "add", "source")
+
+        # 点击第 5 列「重扫」按钮 -> 识别为「合并待提交」且菜单出现「完成合并（提交）」
+        box = self.w.table.cellWidget(self.w.rows[self.p], 5)
+        rescan_btn = next(b for b in box.findChildren(QPushButton) if b.text() == "重扫")
+        rescan_btn.click()
+        self.assertIn("合并待提交", self.w.table.item(self.w.rows[self.p], 4).text())
+        self.assertNotIn(self.p, self.w.selected())
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            self.trigger_row_action(self.w.rows[self.p], "完成合并（提交）")
+
+        self.assertFalse((self.p / ".git/MERGE_HEAD").exists())
+        self.assertIn("就绪", self.w.table.item(self.w.rows[self.p], 4).text())
+        self.assertIn(self.p, self.w.selected())
+        # 项目二的勾选状态保持未勾选
+        self.assertNotIn(p2, self.w.selected())

@@ -55,6 +55,7 @@
 
 - **本地快照**会提交到当前分支，包含符合过滤规则的新增、修改和删除。没有合规改动就不创建快照。拉取失败时已提交的快照仍在，底部日志显示短哈希。拉取不会自动推送，下一次确认「预览并推送」时，这些快照和合并提交会随已有历史一起上传。推送预览仅显示已有提交的数量，必要时先在 Git 中查看内容。
 - **合并远端**时，只有远端领先就快进。两端都有新提交且有共同历史时执行普通合并，成功后自动生成合并提交。仅本地领先时保留现状。无共同历史、尚无本地提交、暂存状态异常或路径重叠时会给出原因，其他仓库继续处理。
+- **表格每行操作列与单仓重扫（`0.18.0`）**：顶部工具栏拆分为「状态与选择行」和「工具与同步操作行」；表格第 5 列升级为 **操作**，每行提供 **重扫**（仅原地重检该仓库并恢复可勾选，不影响其他行勾选状态）与 **⋯** 更多操作菜单（动态提供 `在 VS Code 中打开`、`完成合并（提交）`、`放弃合并（保留改动）`、`编辑此仓规则…`、`忽略`/`移除`）。在冲突弹窗或行内菜单放弃/完成合并后会自动单仓重扫并立即恢复可勾选。
 - **遇到冲突**时保留 Git 合并现场，该仓库暂停并取消勾选。整批结束后统一列出冲突仓库、文件和本次快照编号，并逐仓提供 **在 VS Code 中打开**（直接定位该仓库目录，跨平台无 `shell=True`）和 **放弃合并（保留改动）** 按钮。点击放弃合并前会自动把冲突与已修改文件备份至 `<git_dir>/reporelay-merge-backup-…`，绝不执行 `git reset --hard` 或 `git clean -fd`；回退到合并前快照提交后，保留未跟踪/已忽略文件并自动恢复非冲突文件的未提交改动。处理完成后重新扫描。
 
 ## 工作区地址清单
@@ -113,4 +114,4 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md)、[规则编辑与预览规格](.scratch/reporelay-sync/rules-editor.md) [DSH 配置分包规格](.scratch/reporelay-sync/dsh-pack.md) 和 [合并冲突操作规格](.scratch/reporelay-sync/conflict-actions.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md)、[规则编辑与预览规格](.scratch/reporelay-sync/rules-editor.md) [DSH 配置分包规格](.scratch/reporelay-sync/dsh-pack.md) [合并冲突操作规格](.scratch/reporelay-sync/conflict-actions.md) 和 [每行操作优化规格](.scratch/reporelay-sync/row-actions.md)。
