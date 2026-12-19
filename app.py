@@ -174,6 +174,8 @@ class Window(QMainWindow):
         self.ignored_button.setEnabled(False)
         self.snapshot_button = button("保存当前快照", self.snapshot_only)
         self.snapshot_button.setToolTip("仅在本地当前分支提交合规改动，不拉取也不推送")
+        self.edit_rules_button = button("编辑规则", self.edit_rules)
+        self.edit_rules_button.setToolTip("编辑根目录 CLAUDE.md 或子仓库项目专有段，实时预览差异后可一键同步")
         self.rules_button = button("同步规则", self.sync_rules)
         self.rules_button.setToolTip("从工作区根目录 CLAUDE.md 离线同步通用与代码开发规则到勾选的子仓库，不改 Git 索引")
         sync_box = QWidget()
@@ -195,8 +197,8 @@ class Window(QMainWindow):
         sync_row.addWidget(self.sync_button)
         sync_row.addWidget(self.sync_menu_button)
         line(layout, self.summary, None, self.ignored_button, button("全选", lambda: self.select(True)),
-             button("清空", lambda: self.select(False)), self.rules_button, self.snapshot_button,
-             button("一键拉取", self.download), button("预览并推送", self.prepare), sync_box)
+             button("清空", lambda: self.select(False)), self.edit_rules_button, self.rules_button,
+             self.snapshot_button, button("一键拉取", self.download), button("预览并推送", self.prepare), sync_box)
         self.catalog_bar = QWidget()
         catalog_line = QHBoxLayout(self.catalog_bar)
         catalog_line.setContentsMargins(0, 0, 0, 0)
@@ -283,6 +285,7 @@ class Window(QMainWindow):
         sync_menu.addAction("一键同步", self.synchronize)
         sync_menu.addAction("一键提交本地快照并同步", self.synchronize_with_snapshot)
         sync_menu.addSeparator()
+        sync_menu.addAction("编辑规则…", self.edit_rules)
         sync_menu.addAction("同步规则…", self.sync_rules)
 
         help_menu = add_menu("帮助")
@@ -1006,6 +1009,40 @@ class Window(QMainWindow):
             and not inside_worktree(p)
         ]
 
+    def all_rule_repos(self):
+        if not self.root:
+            return []
+        sibling = self.root.parent / catalog.SIBLING
+        return [
+            p for p in self.repos
+            if p != self.root
+            and p.is_relative_to(self.root)
+            and p != sibling
+            and p not in self.ignored
+            and p not in self.extra_owners
+            and p not in self.worktrees
+            and not linked(p)
+            and not inside_worktree(p)
+        ]
+
+    def edit_rules(self, *, return_to_mode=None):
+        if self.worker:
+            return
+        if not self.root:
+            return self.warn("请先选择并扫描工作目录")
+        action, saved_any = rules_ui.editor_dialog(self, self.root, self.all_rule_repos())
+        if saved_any:
+            self.log("规则文件已保存（未修改 Git 索引）")
+        if action == "sync" or return_to_mode is not None:
+            mode = return_to_mode or "daily"
+            if not self.rule_targets():
+                self.warn(
+                    "请先在主窗口勾选工作目录内的独立子仓库后再预览同步"
+                    "（根仓库、同级知识库与外部目录项目不参与规则同步）"
+                )
+                return
+            self.sync_rules(mode=mode)
+
     def sync_rules(self, *, mode="daily"):
         if self.worker:
             return
@@ -1038,6 +1075,9 @@ class Window(QMainWindow):
             kind, payload = action
             if kind == "switch_mode":
                 self.sync_rules(mode=payload)
+                return
+            if kind == "edit_source":
+                self.edit_rules(return_to_mode=payload)
                 return
             selected_paths = payload
             if not selected_paths:

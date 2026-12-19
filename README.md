@@ -102,6 +102,7 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 ## 重要边界
 
 - 通过 `git worktree add` 创建的关联工作树自动整棵忽略，无需配置 .gitignore。工作树及其内部仓库不进入列表和清单，树内已暂存、未暂存、未跟踪的改动都保留在本机，不影响父仓库同步。若父仓库已跟踪同一路径或远端更新将写入工作树，则暂停该父仓库以保护文件。
+- **规则编辑与实时预览（`0.15.0`）**：工具栏 **编辑规则**、菜单栏 **同步 → 编辑规则…** 及同步预览窗口的 **编辑主规则…** 均可打开三段式编辑与实时差异预览窗口。主规则 `CLAUDE.md` 可编辑全部三段（缺失时支持按示例模板预填充创建）并一键 **保存并预览同步**；子仓库 `CLAUDE.md` / `AGENTS.md` 仅允许编辑 `PROJECT` 专有段，共享段只读展示并逐字节保护 `SHA256` 校验注释。保存前校验标题、非空段、注入标记与磁盘并发修改，保留原有 BOM、换行与权限，不改 Git 索引。
 - **三段式规则同步（`0.14.0`）**：工具栏与菜单栏 **同步 → 同步规则…** 支持从工作区根目录 `CLAUDE.md` 单向离线同步 `COMMON`（通用规则）和 `DEVELOPMENT`（代码开发规则）到已勾选独立子仓库根目录的 `CLAUDE.md` 与 `AGENTS.md`，各自保留 `PROJECT`（项目专有规则）及区间外原始字节、BOM、换行与文件权限。主仓专有段永不下发；根仓、同级知识库、外部目录项目、已忽略项、关联工作树及冲突项自动排除。日常更新要求两个共享段均带 `SHA256` 校验值且未被手改；无校验的三段式草稿仅在切换「首次接入」模式后放行预览。旧版 `migrated-root-rules` 标记、大小写错误（固定 `REPORelay:`）、未分区旧文、已暂存/冲突/忽略/删除/符号链接文件均会暂停该仓（同仓两文件任一不通过则整仓不写）。规则同步不调用 AI、不联网、不修改 Git 索引、不提交或推送。
 - **独立建仓与常规同步边界**：常规同步不会创建托管仓库、强推或解决冲突。父仓库的 .gitignore 应忽略普通独立子仓库路径。父仓库跟踪了子仓库内容时暂停父仓操作。子模块和链接目录不批量同步。
 - 扫描和新增文件发现跳过 bin、obj、build、dist、node_modules 等常见产物目录，完整清单见 [relay.py](relay.py) 的 OUTPUT。真实项目若放在这些目录里，请直接选择其仓库根目录。
@@ -111,4 +112,4 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md) 和 [规则同步计划](.scratch/reporelay-sync/rules-plan.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md) 和 [规则编辑与预览规格](.scratch/reporelay-sync/rules-editor.md)。

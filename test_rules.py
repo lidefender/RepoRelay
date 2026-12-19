@@ -377,6 +377,115 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(rereport.count("written"), 1)
         self.assertEqual(rereport.count("unchanged"), 1)
 
+    def test_editor_source_crlf_bom_idempotent_and_validation(self):
+        src_path = self.root / "CLAUDE.md"
+        original = make_source(common="通用 v1\n", dev="开发 v1\n", project="主仓专有\n", eol="\r\n", bom=True)
+        src_path.write_bytes(original)
+        os.chmod(src_path, 0o644)
+
+        entry = rules.load_editable_doc(self.root, self.root, "CLAUDE.md", is_source=True)
+        self.assertTrue(entry.editable)
+        self.assertFalse(entry.can_create_template)
+
+        # CRLF + BOM 原样保存零字节差异
+        after, diff = rules.build_edited_bytes(entry, entry.sections_lf)
+        self.assertEqual(after, original)
+        self.assertEqual(diff, "")
+
+        # 仅修改 COMMON 段：保留 BOM、CRLF、DEVELOPMENT 与 PROJECT 原文
+        updated = dict(entry.sections_lf)
+        updated["COMMON"] = "# 通用规则\n\n通用 v2"
+        saved_raw, diff2 = rules.save_edited_doc(entry, updated)
+        self.assertTrue(saved_raw.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"\r\n", saved_raw)
+        self.assertNotIn(b"\n", saved_raw.replace(b"\r\n", b""))
+        self.assertIn("通用 v2", diff2)
+        self.assertIn("开发 v1".encode("utf-8"), saved_raw)
+        self.assertIn("主仓专有".encode("utf-8"), saved_raw)
+
+        # 外部并发修改后拒绝覆盖
+        src_path.write_bytes(make_source(common="外部抢先改\n"))
+        with self.assertRaises(rules.RuleError):
+            rules.save_edited_doc(entry, updated)
+
+        # 空共享段或注入标记均被拦截
+        entry2 = rules.load_editable_doc(self.root, self.root, "CLAUDE.md", is_source=True)
+        bad_empty = dict(entry2.sections_lf, COMMON="# 通用规则\n\n   ")
+        with self.assertRaises(rules.RuleError):
+            rules.build_edited_bytes(entry2, bad_empty)
+        bad_inject = dict(entry2.sections_lf, COMMON="# 通用规则\n\n<!-- REPORelay:PROJECT:BEGIN -->")
+        with self.assertRaises(rules.RuleError):
+            rules.build_edited_bytes(entry2, bad_inject)
+
+    def test_editor_missing_root_template_and_root_git_guard(self):
+        # 缺失主文件允许模板预填充，并发被创建时拒绝覆盖
+        (self.root / "CLAUDE.md").unlink()
+        entry = rules.load_editable_doc(self.root, self.root, "CLAUDE.md", is_source=True)
+        self.assertFalse(entry.editable)
+        self.assertTrue(entry.can_create_template)
+
+        (self.root / "CLAUDE.md").write_bytes(make_source(common="并发写入\n"))
+        with self.assertRaises(rules.RuleError):
+            rules.save_edited_doc(entry, entry.sections_lf)
+
+        # 干净缺失时可按模板保存创建
+        (self.root / "CLAUDE.md").unlink()
+        entry2 = rules.load_editable_doc(self.root, self.root, "CLAUDE.md", is_source=True)
+        raw, diff = rules.save_edited_doc(entry2, entry2.sections_lf)
+        self.assertIn("COMMON:BEGIN", raw.decode("utf-8"))
+        self.assertIn("+# 通用规则", diff)
+
+        # 若根仓是 Git 仓且 CLAUDE.md 已暂存，拒绝编辑
+        init_git(self.root)
+        git_cmd(self.root, "add", "CLAUDE.md")
+        blocked = rules.load_editable_doc(self.root, self.root, "CLAUDE.md", is_source=True)
+        self.assertFalse(blocked.editable)
+        self.assertIn("暂存", blocked.reason)
+
+    def test_editor_child_project_only_and_guards(self):
+        child = self.make_child("editor_child")
+        init_raw = make_target(common="通用规则 v1\n", dev="开发规则 v1\n", project="旧专有\n")
+        (child / "CLAUDE.md").write_bytes(init_raw)
+        (child / "AGENTS.md").write_bytes(init_raw)
+
+        entry = rules.load_editable_doc(self.root, child, "CLAUDE.md", is_source=False)
+        self.assertTrue(entry.editable)
+        self.assertEqual(entry.editable_sections, ("PROJECT",))
+
+        # 即使尝试改 COMMON 也会被忽略，仅写回 PROJECT
+        updated = dict(entry.sections_lf, COMMON="# 通用规则\n\n恶意篡改", PROJECT="# 项目专有规则\n\n新专有说明")
+        saved, diff = rules.save_edited_doc(entry, updated)
+        self.assertIn("新专有说明", diff)
+        self.assertNotIn("恶意篡改", saved.decode("utf-8"))
+        self.assertEqual(
+            saved[:saved.index(b"<!-- REPORelay:PROJECT:BEGIN -->")],
+            init_raw[:init_raw.index(b"<!-- REPORelay:PROJECT:BEGIN -->")],
+        )
+        # 日常同步预览仍为 unchanged
+        plan = rules.preview(self.root, [child], mode="daily")
+        self.assertEqual(plan.repos[0].status, "unchanged")
+
+        # 未分区 / 旧标记 / 共享段篡改 / 已暂存均进入只读态
+        bad_child = self.make_child("editor_bad")
+        for fname, content in [
+            ("CLAUDE.md", b"# old unpartitioned\n"),
+            ("AGENTS.md", b"<!-- migrated-root-rules: AGENTS.md sha256=abc -->\n"),
+        ]:
+            (bad_child / fname).write_bytes(content)
+            e = rules.load_editable_doc(self.root, bad_child, fname, is_source=False)
+            self.assertFalse(e.editable)
+
+        (bad_child / "CLAUDE.md").write_bytes(make_target(common="被手改\n", common_sha="0" * 64))
+        e_tampered = rules.load_editable_doc(self.root, bad_child, "CLAUDE.md", is_source=False)
+        self.assertFalse(e_tampered.editable)
+        self.assertIn("本地修改", e_tampered.reason)
+
+        (bad_child / "CLAUDE.md").write_bytes(make_target())
+        git_cmd(bad_child, "add", "CLAUDE.md")
+        e_staged = rules.load_editable_doc(self.root, bad_child, "CLAUDE.md", is_source=False)
+        self.assertFalse(e_staged.editable)
+        self.assertIn("暂存", e_staged.reason)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -834,3 +834,217 @@ def apply(plan: RulePlan, selected_paths=None) -> RuleReport:
                 results.append(FileResult(rp.repo_path, rp.rel_name, fp.name, "failed", f"写入失败：{exc}"))
 
     return RuleReport(plan.mode, False, "", tuple(results))
+
+
+@dataclass(frozen=True)
+class EditableRuleDoc:
+    root: Path
+    repo_path: Path
+    name: str
+    path: Path
+    is_source: bool
+    label: str
+    editable: bool
+    can_create_template: bool
+    reason: str
+    before_raw: bytes | None
+    doc: ParsedDoc | None
+    mode_bits: int | None
+    sections_lf: dict[str, str]
+    editable_sections: tuple[str, ...]
+    toplevel: Path | None = None
+    branch: str = ""
+    head: str = ""
+
+
+def _strip_one_eol(text_lf: str) -> str:
+    return text_lf[:-1] if text_lf.endswith("\n") else text_lf
+
+
+def _root_git_guard(root: Path, name: str):
+    """仅当工作目录本身就是有效独立 Git 仓库根时执行文件级 Git 保护检查。"""
+    git_entry = root / ".git"
+    if not git_entry.exists() or linked(git_entry) or inside_worktree(root):
+        return
+    try:
+        toplevel = Path(run(root, "rev-parse", "--show-toplevel")).resolve()
+    except (Stop, OSError):
+        return
+    if toplevel != root.resolve():
+        return
+    _git_file_guard(root, name)
+
+
+def _doc_sections_lf(doc: ParsedDoc) -> dict[str, str]:
+    return {
+        name: _strip_one_eol(normalize_lf(doc.sections[name].body))
+        for name in SECTIONS
+    }
+
+
+def load_editable_doc(root: Path, repo_path: Path, name: str, *,
+                      is_source: bool = False, label: str = "") -> EditableRuleDoc:
+    root = Path(root).resolve()
+    repo_path = Path(repo_path).resolve() if not linked(Path(repo_path)) else Path(repo_path)
+    display = label or ("主规则 · " + SOURCE_NAME if is_source else f"{repo_path.name} · {name}")
+    editable_sections = SECTIONS if is_source else ("PROJECT",)
+    toplevel, branch, head = None, "", ""
+
+    def blocked(reason, *, before_raw=None, doc=None, mode_bits=None,
+                can_create_template=False, sections_lf=None):
+        return EditableRuleDoc(
+            root=root, repo_path=repo_path, name=name, path=repo_path / name,
+            is_source=is_source, label=display, editable=False,
+            can_create_template=can_create_template, reason=reason,
+            before_raw=before_raw, doc=doc, mode_bits=mode_bits,
+            sections_lf=sections_lf or {}, editable_sections=editable_sections,
+            toplevel=toplevel, branch=branch, head=head,
+        )
+
+    try:
+        if is_source:
+            if not root.is_dir() or linked(root):
+                raise RuleError("工作目录不可用或为链接")
+            state, path = _exact_entry_state(root, SOURCE_NAME)
+            _root_git_guard(root, SOURCE_NAME)
+        else:
+            toplevel, branch, head = _repo_snapshot(repo_path, root)
+            state, path = _exact_entry_state(repo_path, name)
+            _git_file_guard(repo_path, name)
+    except (RuleError, Stop, OSError) as exc:
+        return blocked(str(exc))
+
+    if state == "missing":
+        if is_source:
+            tpl_doc = parse_document(EXAMPLE_TEMPLATE.encode("utf-8"), is_source=True)
+            return blocked(
+                f"未找到主规则文件 {path}，可点击「使用示例模板创建」后编辑并保存",
+                can_create_template=True,
+                sections_lf=_doc_sections_lf(tpl_doc),
+            )
+        return blocked(f"{name} 尚未创建，请先通过「同步规则」首次接入创建三段式文件")
+
+    try:
+        before_raw = path.read_bytes()
+        mode_bits = stat.S_IMODE(path.lstat().st_mode)
+    except OSError as exc:
+        return blocked(f"读取失败：{exc}")
+
+    try:
+        doc = parse_document(before_raw, is_source=is_source)
+    except (UnpartitionedError, RuleError) as exc:
+        return blocked(str(exc), before_raw=before_raw, mode_bits=mode_bits)
+
+    sections_lf = _doc_sections_lf(doc)
+    if not is_source:
+        if not doc.has_hashes:
+            return blocked(
+                "校验缺失，请先通过「同步规则（首次接入模式）」补齐校验值",
+                before_raw=before_raw, doc=doc, mode_bits=mode_bits, sections_lf=sections_lf,
+            )
+        edited = [
+            f"{SECTION_LABELS[s]}（{s}）"
+            for s in SHARED_SECTIONS
+            if doc.sections[s].normalized_hash != doc.sections[s].sha256
+        ]
+        if edited:
+            return blocked(
+                f"共享段检测到本地修改：{'、'.join(edited)}；请先核对或恢复共享段后再编辑专有段",
+                before_raw=before_raw, doc=doc, mode_bits=mode_bits, sections_lf=sections_lf,
+            )
+
+    return EditableRuleDoc(
+        root=root, repo_path=repo_path, name=name, path=path,
+        is_source=is_source, label=display, editable=True,
+        can_create_template=False, reason="",
+        before_raw=before_raw, doc=doc, mode_bits=mode_bits,
+        sections_lf=sections_lf, editable_sections=editable_sections,
+        toplevel=toplevel, branch=branch, head=head,
+    )
+
+
+def build_edited_bytes(entry: EditableRuleDoc, updated_sections_lf: dict[str, str]) -> tuple[bytes, str]:
+    """根据编辑内容构造新文件字节与 unified diff，并严格校验三段式结构与共享段不变量。"""
+    if entry.before_raw is None:
+        if not entry.is_source or not entry.can_create_template:
+            raise RuleError("当前文件不允许模板创建")
+        eol = "\n"
+        blocks = [
+            _make_marker_block(name, updated_sections_lf.get(name, ""), eol, include_sha=False)
+            for name in SECTIONS
+        ]
+        after_raw = (eol.join(blocks)).encode("utf-8")
+        parse_document(after_raw, is_source=True)
+        after_text = after_raw.decode("utf-8")
+        return after_raw, _unified_diff(entry.name, "", after_text)
+
+    if not entry.editable or entry.doc is None:
+        raise RuleError(entry.reason or "当前文件为只读状态，不可保存")
+
+    doc = entry.doc
+    text = doc.text
+    changed = [
+        name for name in entry.editable_sections
+        if normalize_lf(updated_sections_lf.get(name, "")) != entry.sections_lf.get(name, "")
+    ]
+    if not changed:
+        return entry.before_raw, ""
+
+    # 从后往前替换 body_start..end_start，绝不触碰 BEGIN / SHA256 / END 行及未改动段
+    for name in sorted(changed, key=lambda s: doc.sections[s].body_start, reverse=True):
+        sec = doc.sections[name]
+        replacement = _format_section_body(updated_sections_lf.get(name, ""), doc.eol)
+        text = text[:sec.body_start] + replacement + text[sec.end_start:]
+
+    encoded = text.encode("utf-8")
+    after_raw = (b"\xef\xbb\xbf" + encoded) if doc.has_bom else encoded
+    new_doc = parse_document(after_raw, is_source=entry.is_source)
+
+    # 子仓写回不变量：COMMON / DEVELOPMENT 正文、SHA256 注释与区间外字节必须完全一致
+    if not entry.is_source:
+        for sec_name in SHARED_SECTIONS:
+            old_sec = doc.sections[sec_name]
+            new_sec = new_doc.sections[sec_name]
+            if old_sec.sha256 != new_sec.sha256:
+                raise RuleError(f"安全校验拦截：{sec_name} 校验注释发生变化")
+            if doc.text[old_sec.begin_start:old_sec.end_finish] != new_doc.text[new_sec.begin_start:new_sec.end_finish]:
+                raise RuleError(f"安全校验拦截：{sec_name} 共享段内容发生变化")
+        old_p = doc.sections["PROJECT"]
+        new_p = new_doc.sections["PROJECT"]
+        if doc.text[:old_p.body_start] != new_doc.text[:new_p.body_start]:
+            raise RuleError("安全校验拦截：专有段之前的内容发生变化")
+        if doc.text[old_p.end_start:] != new_doc.text[new_p.end_start:]:
+            raise RuleError("安全校验拦截：专有段之后的内容发生变化")
+
+    after_text, _ = decode_utf8(after_raw)
+    return after_raw, _unified_diff(entry.name, doc.text, after_text)
+
+
+def save_edited_doc(entry: EditableRuleDoc, updated_sections_lf: dict[str, str]) -> tuple[bytes, str]:
+    """写前复核仓库边界、Git 状态与磁盘原文并发变动，原子写回。"""
+    if entry.is_source:
+        if not entry.root.is_dir() or linked(entry.root):
+            raise RuleError("工作目录不可用或为链接")
+        state, path = _exact_entry_state(entry.root, SOURCE_NAME)
+        _root_git_guard(entry.root, SOURCE_NAME)
+    else:
+        toplevel, branch, head = _repo_snapshot(entry.repo_path, entry.root)
+        if (toplevel, branch, head) != (entry.toplevel, entry.branch, entry.head):
+            raise RuleError("打开后仓库分支、HEAD 或目录状态已变化，请重新载入后再保存")
+        state, path = _exact_entry_state(entry.repo_path, entry.name)
+        _git_file_guard(entry.repo_path, entry.name)
+
+    if entry.before_raw is None:
+        if state != "missing":
+            raise RuleError(f"保存前 {entry.name} 已被外部创建，请重新载入")
+    else:
+        if state != "exists":
+            raise RuleError(f"保存前 {entry.name} 已不存在，请重新载入")
+        if path.read_bytes() != entry.before_raw:
+            raise RuleError(f"保存前 {entry.name} 已被外部修改，请重新载入后再保存")
+
+    after_raw, diff_text = build_edited_bytes(entry, updated_sections_lf)
+    if entry.before_raw is not None and after_raw == entry.before_raw:
+        return after_raw, ""
+    _atomic_write(path, after_raw, entry.mode_bits)
+    return after_raw, diff_text

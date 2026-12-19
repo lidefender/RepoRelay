@@ -3,7 +3,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel,
-    QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
+    QMessageBox, QPushButton, QSplitter, QTabWidget, QTableWidget,
+    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
 import rules
@@ -101,6 +102,9 @@ def preview_dialog(parent, plan: rules.RulePlan):
     top_row.addWidget(mode_box)
     switch_btn = QPushButton("按所选模式重新预览")
     top_row.addWidget(switch_btn)
+    edit_src_btn = QPushButton("编辑主规则…")
+    edit_src_btn.setToolTip("打开规则编辑与预览窗口修改根目录 CLAUDE.md，完成后返回重新预览")
+    top_row.addWidget(edit_src_btn)
     layout.addLayout(top_row)
 
     ready_n = sum(1 for rp in plan.repos if rp.actionable)
@@ -198,6 +202,10 @@ def preview_dialog(parent, plan: rules.RulePlan):
         outcome["result"] = ("switch_mode", mode_box.currentData())
         dlg.accept()
 
+    def on_edit_source():
+        outcome["result"] = ("edit_source", mode_box.currentData())
+        dlg.accept()
+
     def on_confirm():
         outcome["result"] = ("confirm", selected_paths())
         dlg.accept()
@@ -205,6 +213,7 @@ def preview_dialog(parent, plan: rules.RulePlan):
     table.itemChanged.connect(lambda _item: update_confirm())
     table.itemSelectionChanged.connect(on_select)
     switch_btn.clicked.connect(on_switch)
+    edit_src_btn.clicked.connect(on_edit_source)
     confirm_btn.clicked.connect(on_confirm)
     update_confirm()
     if plan.repos:
@@ -216,6 +225,7 @@ def preview_dialog(parent, plan: rules.RulePlan):
     dlg._diff_view = diff_view
     dlg._mode_box = mode_box
     dlg._switch_btn = switch_btn
+    dlg._edit_src_btn = edit_src_btn
     dlg._confirm_btn = confirm_btn
 
     dlg.exec()
@@ -266,3 +276,289 @@ def result_dialog(parent, report: rules.RuleReport) -> bool:
     dlg.exec()
     dlg.deleteLater()
     return repreview["yes"]
+
+
+class RuleEditorDialog(QDialog):
+    """三段式规则编辑与实时差异预览对话框。"""
+
+    def __init__(self, parent, root, target_repos, *, initial_target=None):
+        super().__init__(parent)
+        self.root = root
+        self.setWindowTitle("编辑规则与实时预览")
+        self.resize(1020, 740)
+        self.entry = None
+        self.template_active = False
+        self.dirty = False
+        self.valid = False
+        self.saved_any = False
+        self._loading = False
+        self._action = "closed"
+        self._current_index = 0
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(10)
+        layout.addWidget(_plain_label("编辑规则与实时预览", "title"))
+
+        top = QHBoxLayout()
+        top.addWidget(_plain_label("编辑对象："))
+        self._target_box = QComboBox()
+        self._target_box.addItem(f"主规则 · {rules.SOURCE_NAME}", (root, rules.SOURCE_NAME, True))
+        for repo_path in sorted(target_repos, key=lambda p: p.relative_to(root).as_posix().casefold()):
+            rel = repo_path.relative_to(root).as_posix()
+            for fname in rules.TARGET_NAMES:
+                self._target_box.addItem(f"{rel} · {fname}", (repo_path, fname, False))
+        top.addWidget(self._target_box, 1)
+        self._template_btn = QPushButton("使用示例模板创建")
+        self._template_btn.hide()
+        top.addWidget(self._template_btn)
+        self._reload_btn = QPushButton("重新载入")
+        top.addWidget(self._reload_btn)
+        layout.addLayout(top)
+
+        self._banner = _plain_label("")
+        layout.addWidget(self._banner)
+
+        splitter = QSplitter(Qt.Vertical)
+        self._tabs = QTabWidget()
+        self._editors = {}
+        for sec_name in rules.SECTIONS:
+            edit = _mono_edit("", readonly=True)
+            edit.textChanged.connect(self._on_text_changed)
+            self._editors[sec_name] = edit
+            self._tabs.addTab(edit, f"{rules.SECTION_LABELS[sec_name]} ({sec_name})")
+        splitter.addWidget(self._tabs)
+
+        preview_widget = QWidget()
+        preview_wrap = QVBoxLayout(preview_widget)
+        preview_wrap.setContentsMargins(0, 4, 0, 0)
+        preview_wrap.setSpacing(6)
+        self._status_label = _plain_label("")
+        self._diff_view = _mono_edit("", readonly=True)
+        preview_wrap.addWidget(self._status_label)
+        preview_wrap.addWidget(self._diff_view, 1)
+        splitter.addWidget(preview_widget)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        layout.addWidget(splitter, 1)
+
+        btn_row = QHBoxLayout()
+        self._revert_btn = QPushButton("还原")
+        self._save_btn = QPushButton("保存")
+        self._save_sync_btn = QPushButton("保存并预览同步")
+        self._save_sync_btn.setObjectName("primary")
+        self._close_btn = QPushButton("关闭")
+        btn_row.addWidget(self._revert_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(self._close_btn)
+        btn_row.addWidget(self._save_btn)
+        btn_row.addWidget(self._save_sync_btn)
+        layout.addLayout(btn_row)
+
+        self._target_box.currentIndexChanged.connect(self._on_target_changed)
+        self._template_btn.clicked.connect(self._activate_template)
+        self._reload_btn.clicked.connect(self._reload_current)
+        self._revert_btn.clicked.connect(self._revert)
+        self._save_btn.clicked.connect(self._save_only)
+        self._save_sync_btn.clicked.connect(self._save_and_sync)
+        self._close_btn.clicked.connect(self.reject)
+
+        if initial_target is not None:
+            idx = self._target_box.findData(initial_target)
+            if idx >= 0:
+                self._target_box.blockSignals(True)
+                self._target_box.setCurrentIndex(idx)
+                self._target_box.blockSignals(False)
+                self._current_index = idx
+        self._load_index(self._current_index)
+
+    def _confirm_discard(self, prompt="有未保存的规则改动，确定放弃当前修改吗？"):
+        if not self.dirty:
+            return True
+        ans = QMessageBox.question(
+            self, "未保存的改动", prompt,
+            QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        return ans == QMessageBox.Discard
+
+    def _current_sections(self):
+        return {name: self._editors[name].toPlainText() for name in rules.SECTIONS}
+
+    def _load_index(self, idx):
+        repo_path, fname, is_source = self._target_box.itemData(idx)
+        label = self._target_box.itemText(idx)
+        entry = rules.load_editable_doc(self.root, repo_path, fname, is_source=is_source, label=label)
+        self.entry = entry
+        self.template_active = False
+        self._loading = True
+        try:
+            for name in rules.SECTIONS:
+                edit = self._editors[name]
+                edit.setPlainText(entry.sections_lf.get(name, ""))
+                edit.setReadOnly(not (entry.editable and name in entry.editable_sections))
+        finally:
+            self._loading = False
+
+        self._template_btn.setVisible(entry.can_create_template)
+        if entry.editable:
+            if entry.is_source:
+                self._banner.setStyleSheet("")
+                self._banner.setText(
+                    f"路径：{entry.path} · 可编辑全部三段；保存时仅修改变动段，保留原有 BOM、换行与权限。"
+                )
+            else:
+                self._banner.setStyleSheet("")
+                self._banner.setText(
+                    f"路径：{entry.path} · 子仓库仅允许编辑「项目专有规则 (PROJECT)」段，"
+                    "共享段只读（请在主规则 CLAUDE.md 统一维护）。"
+                )
+                self._tabs.setCurrentIndex(2)
+        else:
+            self._banner.setStyleSheet("color:#8b1a1a;")
+            self._banner.setText(f"只读 · {entry.path} · {entry.reason}")
+        self._refresh_preview()
+
+    def _activate_template(self):
+        if not self.entry or not self.entry.can_create_template:
+            return
+        self.template_active = True
+        self._template_btn.hide()
+        for name in rules.SECTIONS:
+            self._editors[name].setReadOnly(False)
+        self._banner.setStyleSheet("")
+        self._banner.setText(
+            f"新建模板草稿 · {self.entry.path}（点击「保存」或「保存并预览同步」后写入磁盘）"
+        )
+        self._refresh_preview()
+
+    def _on_target_changed(self, new_idx):
+        if new_idx == self._current_index:
+            return
+        if not self._confirm_discard("有未保存的规则改动，确定放弃并切换文件吗？"):
+            self._target_box.blockSignals(True)
+            self._target_box.setCurrentIndex(self._current_index)
+            self._target_box.blockSignals(False)
+            return
+        self._current_index = new_idx
+        self._load_index(new_idx)
+
+    def _reload_current(self):
+        if not self._confirm_discard("有未保存的规则改动，确定放弃并重新载入磁盘内容吗？"):
+            return
+        self._load_index(self._current_index)
+
+    def _revert(self):
+        if not self.entry:
+            return
+        self._loading = True
+        try:
+            for name in rules.SECTIONS:
+                self._editors[name].setPlainText(self.entry.sections_lf.get(name, ""))
+        finally:
+            self._loading = False
+        self._refresh_preview()
+
+    def _on_text_changed(self):
+        if not self._loading:
+            self._refresh_preview()
+
+    def _refresh_preview(self):
+        entry = self.entry
+        if entry is None:
+            return
+        can_edit = entry.editable or self.template_active
+        if not can_edit:
+            self.dirty = False
+            self.valid = False
+            self._status_label.setStyleSheet("color:#8b1a1a;")
+            self._status_label.setText(f"只读状态 · {entry.reason}")
+            self._diff_view.setPlainText("当前文件不可编辑。")
+            self._revert_btn.setEnabled(False)
+            self._save_btn.setEnabled(False)
+            self._save_sync_btn.setEnabled(False)
+            return
+
+        sections = self._current_sections()
+        if self.template_active:
+            self.dirty = True
+        else:
+            self.dirty = any(
+                rules.normalize_lf(sections[name]) != entry.sections_lf.get(name, "")
+                for name in entry.editable_sections
+            )
+
+        try:
+            after_raw, diff_text = rules.build_edited_bytes(entry, sections)
+            parsed = rules.parse_document(after_raw, is_source=entry.is_source)
+        except (rules.RuleError, ValueError) as exc:
+            self.valid = False
+            self._status_label.setStyleSheet("color:#8b1a1a;")
+            self._status_label.setText(f"实时校验未通过 · {exc}")
+            self._diff_view.setPlainText("")
+            self._revert_btn.setEnabled(self.dirty)
+            self._save_btn.setEnabled(False)
+            self._save_sync_btn.setEnabled(False)
+            return
+
+        self.valid = True
+        c_sec = parsed.sections["COMMON"]
+        d_sec = parsed.sections["DEVELOPMENT"]
+        c_bytes = len(rules.normalize_lf(c_sec.body).encode("utf-8"))
+        d_bytes = len(rules.normalize_lf(d_sec.body).encode("utf-8"))
+        state_note = "有未保存改动" if self.dirty else "与磁盘一致"
+        self._status_label.setStyleSheet("color:#145a32;" if self.dirty else "")
+        self._status_label.setText(
+            f"实时校验：通过（{state_note}） · "
+            f"COMMON {c_bytes} B ({c_sec.normalized_hash[:12]}) · "
+            f"DEVELOPMENT {d_bytes} B ({d_sec.normalized_hash[:12]})"
+        )
+        self._diff_view.setPlainText(diff_text or "当前与磁盘文件一致（无未保存改动）。")
+        self._revert_btn.setEnabled(self.dirty and not self.template_active)
+        self._save_btn.setEnabled(self.dirty)
+        self._save_sync_btn.setEnabled(entry.is_source and self.valid)
+
+    def _do_save(self) -> bool:
+        entry = self.entry
+        if entry is None or not self.valid:
+            return False
+        try:
+            rules.save_edited_doc(entry, self._current_sections())
+        except (rules.RuleError, OSError) as exc:
+            QMessageBox.warning(self, "保存失败", str(exc))
+            return False
+        self.saved_any = True
+        self._load_index(self._current_index)
+        return True
+
+    def _save_only(self):
+        if self._do_save():
+            self._status_label.setText("已保存到磁盘 · " + self._status_label.text())
+
+    def _save_and_sync(self):
+        if not self.entry or not self.entry.is_source:
+            return
+        if self.dirty:
+            if not self._do_save():
+                return
+        self._action = "sync"
+        self.accept()
+
+    def reject(self):
+        if not self._confirm_discard("有未保存的规则改动，确定放弃并关闭吗？"):
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if not self._confirm_discard("有未保存的规则改动，确定放弃并关闭吗？"):
+            event.ignore()
+            return
+        event.accept()
+
+
+def editor_dialog(parent, root, target_repos, *, initial_target=None):
+    dlg = RuleEditorDialog(parent, root, target_repos, initial_target=initial_target)
+    dlg.exec()
+    result = (dlg._action, dlg.saved_any)
+    dlg.deleteLater()
+    return result

@@ -162,4 +162,8 @@ README、CONTEXT 和 ADR 记录相对稳定的入口、领域语境和长期决�
 
 <!-- REPORelay:PROJECT:BEGIN -->
 # 项目专有规则
+
+- **发版规则**：RepoRelay 每个 `0.1.0` 级版本升级（M/L 级功能迭代）完成后，在全量回归通过的前提下默认提交代码、打与 `version.APP_VERSION` 一致的 `vX.Y.Z` 标签并推送远端，以触发 GitHub Actions `Windows Release`（[.github/workflows/release.yml](.github/workflows/release.yml)）自动构建并发布 Windows 绿色发布包。
+- **测试目录约定**：本仓库采用根目录平铺 `test_*.py` 约定，新测试继续沿用此结构。
+- **发布包命名**：Windows 绿色包目录保持 `RepoRelay/`，压缩包保持 `RepoRelay-win64.zip`，主程序为 `syntecRepoRelay.exe`。
 <!-- REPORelay:PROJECT:END -->

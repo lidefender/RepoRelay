@@ -847,3 +847,74 @@ class Desktop(unittest.TestCase):
         # 不修改 Git 索引
         self.assertIn("?? CLAUDE.md", run(self.p, "status", "--porcelain=v1"))
         self.assertIn("?? AGENTS.md", run(self.p, "status", "--porcelain=v1"))
+
+    def test_rule_editor_and_preview_jump(self):
+        from PySide6.QtWidgets import QMessageBox
+        import rules
+        import rules_ui
+        import test_rules
+
+        # 工具栏与「同步」菜单均有「编辑规则」入口
+        self.assertEqual(self.w.edit_rules_button.text(), "编辑规则")
+        sync_menu_actions = [a.text() for a in self.w.menuBar().actions()[2].menu().actions() if a.text()]
+        self.assertIn("编辑规则…", sync_menu_actions)
+
+        # 写入主规则并初始化子仓规则
+        (self.root / "CLAUDE.md").write_bytes(test_rules.make_source(
+            common="通用规则 A\n", dev="开发规则 A\n", project="主仓专有\n"
+        ))
+        plan = rules.preview(self.root, [self.p], mode="daily")
+        rules.apply(plan)
+        self.w.rescan()
+        self.wait()
+
+        # 编辑窗口：主规则编辑 COMMON，未保存切换弹出确认并可取消，保存并预览同步返回 sync
+        dlg = rules_ui.RuleEditorDialog(self.w, self.root, [self.p])
+        self.assertFalse(dlg._editors["COMMON"].isReadOnly())
+        dlg._editors["COMMON"].setPlainText("# 通用规则\n\n通用规则 B")
+        self.assertTrue(dlg.dirty)
+        self.assertTrue(dlg.valid)
+        self.assertIn("通用规则 B", dlg._diff_view.toPlainText())
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel):
+            dlg._target_box.setCurrentIndex(1)
+            self.assertEqual(dlg._target_box.currentIndex(), 0)
+            self.assertIn("通用规则 B", dlg._editors["COMMON"].toPlainText())
+
+        dlg._save_sync_btn.click()
+        self.assertEqual(dlg._action, "sync")
+        self.assertTrue(dlg.saved_any)
+        self.assertIn("通用规则 B", (self.root / "CLAUDE.md").read_text(encoding="utf-8"))
+        dlg.deleteLater()
+
+        # 切换子仓 CLAUDE.md：共享段只读，仅编辑 PROJECT 段后日常同步仍为 unchanged
+        dlg2 = rules_ui.RuleEditorDialog(self.w, self.root, [self.p])
+        dlg2._target_box.setCurrentIndex(1)
+        self.assertTrue(dlg2._editors["COMMON"].isReadOnly())
+        self.assertTrue(dlg2._editors["DEVELOPMENT"].isReadOnly())
+        self.assertFalse(dlg2._editors["PROJECT"].isReadOnly())
+        self.assertFalse(dlg2._save_sync_btn.isEnabled())
+        dlg2._editors["PROJECT"].setPlainText("# 项目专有规则\n\n子仓新增专有说明")
+        dlg2._save_btn.click()
+        self.assertIn("子仓新增专有说明", (self.p / "CLAUDE.md").read_text(encoding="utf-8"))
+        dlg2.deleteLater()
+
+        # preview_dialog 含「编辑主规则…」按钮，点击返回 ("edit_source", mode)
+        sync_plan = rules.preview(self.root, [self.p], mode="onboard")
+        def click_edit_src(d):
+            self.assertEqual(d._edit_src_btn.text(), "编辑主规则…")
+            d._edit_src_btn.click()
+        self.dialog_click("", click_edit_src)
+        action = rules_ui.preview_dialog(self.w, sync_plan)
+        self.assertEqual(action, ("edit_source", "onboard"))
+
+        # 从 app.py sync_rules 跳转到 edit_rules 再回到 onboard 预览仅触发一次
+        called_modes = []
+        seq = iter([("edit_source", "onboard"), None])
+        with patch("rules_ui.preview_dialog", side_effect=lambda _p, pl: (called_modes.append(pl.mode), next(seq))[1]), \
+                patch("rules_ui.editor_dialog", return_value=("saved", True)) as mock_ed:
+            self.w.sync_rules(mode="onboard")
+            self.wait()
+            self.wait()
+        self.assertEqual(mock_ed.call_count, 1)
+        self.assertEqual(called_modes, ["onboard", "onboard"])
