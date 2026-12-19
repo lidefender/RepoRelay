@@ -29,8 +29,9 @@ import updater
 from accounts import Accounts
 from key_wizard import KeyWizard
 from relay import (LOCAL_WORKERS, LocalFolder, MergeConflict, NET_WORKERS, NoRemote, Stop, batch,
-                   code_tracked_dirs, inspect, inside_worktree, linked, local_folders, preview,
-                   preview_snapshot, publish, pull, save_snapshot, scan)
+                   code_tracked_dirs, inspect, inside_worktree, linked, local_folders,
+                   open_in_vscode, preview, preview_snapshot, publish, pull, safe_abort_merge,
+                   save_snapshot, scan)
 from version import APP_VERSION, RELEASES_PAGE_URL
 
 CSS = """
@@ -960,10 +961,12 @@ class Window(QMainWindow):
         self.start(title, task, len(paths), done)
 
     def report_conflicts(self):
+        conflicts = []
         lines = []
         for path, error in sorted(self.events.items()):
             if not isinstance(error, MergeConflict):
                 continue
+            conflicts.append((path, self.name(path)))
             lines.append(f"【{self.name(path)}】\n{error}")
             self.repos.pop(path, None)
             row = self.rows[path]
@@ -977,7 +980,7 @@ class Window(QMainWindow):
         dlg = QDialog(self)
         dlg.setAttribute(Qt.WA_DeleteOnClose)
         dlg.setWindowTitle("RepoRelay · 合并冲突")
-        dlg.resize(680, 380)
+        dlg.resize(740, 480)
         layout = QVBoxLayout(dlg)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
@@ -985,9 +988,69 @@ class Window(QMainWindow):
         view = QTextEdit()
         view.setReadOnly(True)
         view.setPlainText("\n\n".join(lines))
-        layout.addWidget(view)
-        info = label("在对应仓库解决冲突，暂存已处理的文件，再执行 git merge --continue。"
-                     "如需取消本次合并，可执行 git merge --abort，拉取前的快照会保留。处理后请重新扫描。")
+        layout.addWidget(view, 1)
+
+        def make_vscode_handler(repo_path, repo_name):
+            def on_open():
+                try:
+                    open_in_vscode(repo_path)
+                    self.log(f"【{repo_name}】已在 VS Code 中打开目录 · {repo_path}")
+                except Stop as exc:
+                    self.log(f"【{repo_name}】打开 VS Code 失败 · {exc}")
+                    QMessageBox.warning(dlg, "打开 VS Code 失败", str(exc))
+            return on_open
+
+        def make_abort_handler(repo_path, repo_name, status_lbl, abort_btn):
+            def on_abort():
+                ans = QMessageBox.question(
+                    dlg,
+                    "确认放弃合并",
+                    f"确定放弃【{repo_name}】本次合并吗？\n\n"
+                    "将回到合并前本地提交（保留拉取前快照、未跟踪文件与已忽略文件），"
+                    "并在执行前把冲突及已修改文件备份到 .git/reporelay-merge-backup-… 目录，"
+                    "同时保留非冲突文件的未提交改动。",
+                    QMessageBox.Yes | QMessageBox.Cancel,
+                    QMessageBox.Cancel,
+                )
+                if ans != QMessageBox.Yes:
+                    return
+                abort_btn.setEnabled(False)
+                try:
+                    res = safe_abort_merge(repo_path)
+                except (Stop, OSError) as exc:
+                    abort_btn.setEnabled(True)
+                    self.log(f"【{repo_name}】放弃合并失败 · {exc}")
+                    QMessageBox.warning(dlg, "放弃合并失败", str(exc))
+                    return
+                notes = [f"已放弃合并，回到本地提交 {res.head[:8]}"]
+                if res.restored:
+                    notes.append(f"已保留非冲突未提交改动 {len(res.restored)} 项")
+                if res.backup_dir is not None:
+                    notes.append(f"备份位置：{res.backup_dir}")
+                msg = " · ".join(notes)
+                status_lbl.setText(f"{repo_name} · 已放弃合并")
+                self.log(f"【{repo_name}】{msg}")
+                if repo_path in self.rows:
+                    cell = self.table.item(self.rows[repo_path], 4)
+                    cell.setText("已放弃合并 · 请重新扫描")
+                    cell.setToolTip(msg)
+                    cell.setForeground(Qt.darkGreen)
+            return on_abort
+
+        for path, repo_name in conflicts:
+            row_layout = QHBoxLayout()
+            status_lbl = label(repo_name)
+            status_lbl.setToolTip(str(path))
+            open_btn = button("在 VS Code 中打开", make_vscode_handler(path, repo_name))
+            abort_btn = QPushButton("放弃合并（保留改动）")
+            abort_btn.clicked.connect(make_abort_handler(path, repo_name, status_lbl, abort_btn))
+            row_layout.addWidget(status_lbl, 1)
+            row_layout.addWidget(open_btn)
+            row_layout.addWidget(abort_btn)
+            layout.addLayout(row_layout)
+
+        info = label("点击「在 VS Code 中打开」解决冲突并执行 git merge --continue；"
+                     "或点击「放弃合并（保留改动）」安全回退到合并前快照。处理后请重新扫描。")
         info.setWordWrap(True)
         layout.addWidget(info)
         line(layout, None, button("知道了", dlg.accept, True))

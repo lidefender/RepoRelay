@@ -847,3 +847,66 @@ class Local(unittest.TestCase):
         run(self.b, "add", "extra.txt")
         with self.assertRaisesRegex(Stop, "暂存区变化"):
             publish(plan, [], "", "sync", sync=True, take_snapshot=False)
+
+    def test_open_in_vscode_and_safe_abort_merge(self):
+        from relay import MergeConflict, open_in_vscode, safe_abort_merge
+
+        self.pair()
+        # open_in_vscode：含空格中文目录，无 shell=True；缺失时抛中文 Stop
+        spaced = self.base / "中文 目录"
+        spaced.mkdir()
+        with patch("relay._find_vscode_command", return_value=["/usr/local/bin/code"]), \
+                patch("relay.subprocess.Popen") as popen:
+            open_in_vscode(spaced)
+            popen.assert_called_once()
+            args, kwargs = popen.call_args
+            self.assertEqual(args[0], ["/usr/local/bin/code", str(spaced)])
+            self.assertNotIn("shell", kwargs)
+
+        with patch("relay._find_vscode_command", return_value=None):
+            with self.assertRaisesRegex(Stop, "未检测到 VS Code"):
+                open_in_vscode(spaced)
+
+        # 无 MERGE_HEAD 时拒绝放弃合并
+        with self.assertRaisesRegex(Stop, "不在合并冲突状态"):
+            safe_abort_merge(self.b)
+
+        # 构造分叉冲突 + 未跟踪文件 + 已忽略文件 + 非冲突跟踪文件 + 新暂存文件 + 冲突手工编辑
+        (self.b / ".gitignore").write_text("ignored.log\n", encoding="utf-8")
+        (self.b / "keep.txt").write_text("base-keep\n", encoding="utf-8")
+        run(self.b, "add", ".gitignore", "keep.txt")
+        run(self.b, "commit", "-m", "add base files")
+        self.send(self.b)
+        run(self.a, "pull", "--ff-only")
+
+        (self.a / "a.txt").write_text("remote-change\n", encoding="utf-8")
+        self.send(self.a)
+
+        (self.b / "a.txt").write_text("local-change\n", encoding="utf-8")
+        (self.b / "untracked.txt").write_text("keep-untracked\n", encoding="utf-8")
+        (self.b / "ignored.log").write_text("keep-ignored\n", encoding="utf-8")
+        with self.assertRaises(MergeConflict):
+            pull(inspect(self.b), [])
+        snap_head = run(self.b, "rev-parse", "HEAD")
+
+        # 冲突后手工修改冲突文件、修改非冲突跟踪文件、并新暂存一个文件
+        (self.b / "a.txt").write_text("manual-conflict-edit\n", encoding="utf-8")
+        (self.b / "keep.txt").write_text("keep-dirty-uncommitted\n", encoding="utf-8")
+        (self.b / "new_staged.txt").write_text("staged-during-conflict\n", encoding="utf-8")
+        run(self.b, "add", "new_staged.txt")
+
+        res = safe_abort_merge(self.b)
+        self.assertEqual(res.head, snap_head)
+        self.assertFalse((self.b / ".git/MERGE_HEAD").exists())
+        # 本地快照、未跟踪、已忽略、非冲突修改及新暂存文件全部保留
+        self.assertEqual((self.b / "untracked.txt").read_text(encoding="utf-8"), "keep-untracked\n")
+        self.assertEqual((self.b / "ignored.log").read_text(encoding="utf-8"), "keep-ignored\n")
+        self.assertEqual((self.b / "keep.txt").read_text(encoding="utf-8"), "keep-dirty-uncommitted\n")
+        self.assertEqual((self.b / "new_staged.txt").read_text(encoding="utf-8"), "staged-during-conflict\n")
+        # keep.txt 本身已被 git merge --abort 保留，new_staged.txt 由安全备份自动恢复
+        self.assertIn("new_staged.txt", res.restored)
+        self.assertIn("keep.txt", res.backed_up)
+        # 冲突文件回到本地快照内容，手工编辑已安全备份在 .git/reporelay-merge-backup-*
+        self.assertEqual((self.b / "a.txt").read_text(encoding="utf-8"), "local-change\n")
+        self.assertIsNotNone(res.backup_dir)
+        self.assertEqual((res.backup_dir / "a.txt").read_text(encoding="utf-8"), "manual-conflict-edit\n")

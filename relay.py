@@ -38,6 +38,198 @@ class NoRemote(Stop):
     """本地仓库尚未配置任何远端。"""
 
 
+@dataclass(frozen=True)
+class AbortResult:
+    head: str
+    backup_dir: Path | None
+    backed_up: tuple[str, ...]
+    restored: tuple[str, ...]
+
+
+def _find_vscode_command():
+    """定位 VS Code 可执行命令，避免 Windows 直接以 shell=False 执行 .cmd。"""
+    if os.name == "nt":
+        candidates = []
+        which_code = shutil.which("code")
+        if which_code:
+            p = Path(which_code)
+            if p.suffix.lower() == ".exe":
+                return [str(p)]
+            exe_near = p.parent.parent / "Code.exe"
+            if exe_near.is_file():
+                return [str(exe_near)]
+            candidates.append(p)
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("PROGRAMFILES", "")
+        for base in (local_app, prog_files):
+            if not base:
+                continue
+            for rel in (
+                Path("Programs/Microsoft VS Code/Code.exe"),
+                Path("Microsoft VS Code/Code.exe"),
+            ):
+                exe = Path(base) / rel
+                if exe.is_file():
+                    return [str(exe)]
+        if candidates:
+            cmd_path = candidates[0]
+            if cmd_path.suffix.lower() in (".cmd", ".bat"):
+                return ["cmd.exe", "/d", "/c", str(cmd_path)]
+            return [str(cmd_path)]
+        return None
+
+    which_code = shutil.which("code")
+    if which_code:
+        return [which_code]
+    if sys.platform == "darwin":
+        for app_path in (
+            Path("/Applications/Visual Studio Code.app"),
+            Path.home() / "Applications" / "Visual Studio Code.app",
+        ):
+            cli = app_path / "Contents/Resources/app/bin/code"
+            if cli.is_file():
+                return [str(cli)]
+            if app_path.is_dir():
+                return ["open", "-a", str(app_path)]
+    return None
+
+
+def open_in_vscode(path):
+    """用 VS Code 打开指定目录（跨平台，无 shell=True）。"""
+    target = Path(path)
+    if not target.is_dir() or linked(target):
+        raise Stop(f"目录不可用或为链接，无法在 VS Code 中打开：{target}")
+    cmd = _find_vscode_command()
+    if not cmd:
+        raise Stop("未检测到 VS Code（code 命令），请先安装或手动打开该目录")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        subprocess.Popen(
+            [*cmd, str(target)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+    except (OSError, ValueError) as exc:
+        raise Stop(f"启动 VS Code 失败：{exc}") from exc
+
+
+def _has_internal_link(root: Path, rel: str) -> bool:
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.exists() and linked(cur):
+            return True
+    return False
+
+
+def _unique_backup_dir(git_dir: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = git_dir / f"reporelay-merge-backup-{stamp}"
+    idx = 2
+    while candidate.exists():
+        candidate = git_dir / f"reporelay-merge-backup-{stamp}-{idx}"
+        idx += 1
+    return candidate
+
+
+def safe_abort_merge(repo_path) -> AbortResult:
+    """安全放弃合并：备份冲突与已改文件，绝不执行 reset --hard / clean -fd，并恢复非冲突未提交改动。"""
+    path = Path(repo_path)
+    if not path.is_dir() or linked(path):
+        raise Stop(f"仓库目录不可用或为链接：{path}")
+
+    merge_head_raw = run(path, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").rstrip("\r\n")
+    merge_head_path = Path(merge_head_raw) if Path(merge_head_raw).is_absolute() else (path / merge_head_raw)
+    if not merge_head_path.exists():
+        raise Stop("当前仓库不在合并冲突状态（未找到 MERGE_HEAD）")
+
+    git_dir_raw = run(path, "rev-parse", "--path-format=absolute", "--git-dir").rstrip("\r\n")
+    git_dir = Path(git_dir_raw) if Path(git_dir_raw).is_absolute() else (path / git_dir_raw)
+    head_before = run(path, "rev-parse", "--verify", "HEAD")
+
+    raw_status = run(path, "status", "--porcelain=v1", "-z", "-uno",
+                     "--no-renames", "--ignore-submodules=none")
+    unmerged_codes = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+    conflicted: set[str] = set()
+    non_conflict_dirty: list[str] = []
+    to_backup: list[str] = []
+    for entry in raw_status.split("\0"):
+        if not entry or len(entry) < 4:
+            continue
+        xy = entry[:2]
+        rel = entry[3:]
+        if xy in unmerged_codes:
+            conflicted.add(rel)
+            to_backup.append(rel)
+        elif xy[0] != " " or xy[1] != " ":
+            non_conflict_dirty.append(rel)
+            to_backup.append(rel)
+
+    backup_dir: Path | None = None
+    backed_up: list[str] = []
+    backed_up_non_conflict: list[str] = []
+    backup_items: list[tuple[str, Path]] = []
+    for rel in dict.fromkeys(to_backup):
+        if _has_internal_link(path, rel):
+            continue
+        src = path / rel
+        if src.is_file() and not linked(src):
+            backup_items.append((rel, src))
+
+    if backup_items:
+        candidate = _unique_backup_dir(git_dir)
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(candidate, 0o700)
+            for rel, src in backup_items:
+                dst = candidate / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                if os.name != "nt":
+                    os.chmod(dst, 0o600)
+                backed_up.append(rel)
+                if rel in non_conflict_dirty:
+                    backed_up_non_conflict.append(rel)
+            backup_dir = candidate
+        except OSError as exc:
+            raise Stop(f"放弃合并前备份失败，已中止（未改动工作区）：{exc}") from exc
+
+    try:
+        run(path, "merge", "--abort")
+    except Stop as exc:
+        bak_note = f"；备份已保存在 {backup_dir}" if backup_dir else ""
+        raise Stop(f"放弃合并失败，已保留现场未强行重置{bak_note}：{exc}") from exc
+
+    if merge_head_path.exists():
+        raise Stop("执行放弃合并后仍存在 MERGE_HEAD，请手动检查仓库状态")
+    head_after = run(path, "rev-parse", "--verify", "HEAD")
+    if head_after != head_before:
+        raise Stop(f"放弃合并后 HEAD 发生变化（原 {head_before[:8]} → 现 {head_after[:8]}），请核对")
+
+    restored: list[str] = []
+    if backup_dir is not None:
+        for rel in backed_up_non_conflict:
+            bak_file = backup_dir / rel
+            dst_file = path / rel
+            if not bak_file.is_file() or _has_internal_link(path, rel):
+                continue
+            bak_bytes = bak_file.read_bytes()
+            if not dst_file.is_file() or dst_file.read_bytes() != bak_bytes:
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(bak_file, dst_file)
+                restored.append(rel)
+
+    return AbortResult(
+        head=head_after,
+        backup_dir=backup_dir,
+        backed_up=tuple(backed_up),
+        restored=tuple(restored),
+    )
+
+
 def merge_issue(path, cause=None):
     stages = run(path, "ls-files", "--unmerged", "-z")
     names = dict.fromkeys(row.split("\t", 1)[1] for row in stages.split("\0") if row)

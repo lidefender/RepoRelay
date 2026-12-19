@@ -963,3 +963,47 @@ class Desktop(unittest.TestCase):
         self.assertEqual(dlg.last_result[0], "import")
         self.assertEqual((dst_dsh / ".credentials.yaml").read_text(encoding="utf-8"), "KEEP-EXISTING\n")
         dlg.deleteLater()
+
+    def test_conflict_dialog_vscode_and_safe_abort(self):
+        from PySide6.QtWidgets import QMessageBox
+        (self.p / "source").write_text("base", encoding="utf-8")
+        run(self.p, "add", "source")
+        run(self.p, "commit", "-m", "base")
+        run(self.p, "push", "-u", "origin", "main")
+
+        other = self.base / "other"
+        run(self.base, "clone", "remote", str(other))
+        run(other, "config", "user.name", "另一端")
+        run(other, "config", "user.email", "other@example.invalid")
+        (other / "source").write_text("remote-side", encoding="utf-8")
+        run(other, "add", "source")
+        run(other, "commit", "-m", "remote edit")
+        run(other, "push")
+
+        (self.p / "source").write_text("local-side", encoding="utf-8")
+        (self.p / "untracked.txt").write_text("keep-me", encoding="utf-8")
+        self.w.rescan()
+        self.wait()
+        self.w.select(True)
+        self.w.download()
+        self.wait()
+
+        dlg = self.gui.activeModalWidget()
+        self.assertIsInstance(dlg, QDialog)
+        buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
+        self.assertIn("在 VS Code 中打开", buttons)
+        self.assertIn("放弃合并（保留改动）", buttons)
+
+        with patch("app.open_in_vscode") as mock_code:
+            buttons["在 VS Code 中打开"].click()
+            mock_code.assert_called_once_with(self.p)
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            buttons["放弃合并（保留改动）"].click()
+
+        self.assertFalse((self.p / ".git/MERGE_HEAD").exists())
+        self.assertEqual((self.p / "source").read_text(encoding="utf-8"), "local-side")
+        self.assertEqual((self.p / "untracked.txt").read_text(encoding="utf-8"), "keep-me")
+        self.assertFalse(buttons["放弃合并（保留改动）"].isEnabled())
+        self.assertIn("已放弃合并", self.w.table.item(self.w.rows[self.p], 4).text())
+        dlg.accept()
