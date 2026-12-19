@@ -30,8 +30,8 @@ from accounts import Accounts
 from key_wizard import KeyWizard
 from relay import (LOCAL_WORKERS, LocalFolder, MergeConflict, MergePending, NET_WORKERS, NoRemote,
                    Stop, batch, code_tracked_dirs, finish_merge, inspect, inside_worktree, linked,
-                   local_folders, open_in_vscode, preview, preview_snapshot, publish, pull,
-                   safe_abort_merge, save_snapshot, scan)
+                   local_folders, open_in_file_manager, open_in_vscode, preview, preview_snapshot,
+                   publish, pull, safe_abort_merge, save_snapshot, scan)
 from version import APP_VERSION, RELEASES_PAGE_URL
 
 CSS = """
@@ -236,6 +236,8 @@ class Window(QMainWindow):
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Interactive)
             self.table.setColumnWidth(col, width)
         self.table.itemChanged.connect(self.count)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.show_row_context_menu)
         layout.addWidget(self.table, 3)
         self.details = QTextEdit()
         self.details.setReadOnly(True)
@@ -473,27 +475,131 @@ class Window(QMainWindow):
 
         def populate():
             menu.clear()
-            menu.addAction("重新扫描此仓库", lambda p=path: self.rescan_single(p))
-            menu.addAction("在 VS Code 中打开", lambda p=path: self.open_vscode_for(p))
-            state = self.row_states.get(path)
-            if isinstance(state, MergePending):
-                menu.addAction("完成合并（提交）", lambda p=path: self.finish_merge_for(p))
-                menu.addAction("放弃合并（保留改动）", lambda p=path: self.abort_merge_for(p))
-            elif isinstance(state, MergeConflict):
-                menu.addAction("放弃合并（保留改动）", lambda p=path: self.abort_merge_for(p))
-            if self._eligible_for_rules(path):
-                menu.addAction("编辑此仓规则…", lambda p=path: self.edit_rules(initial_path=p))
-            menu.addSeparator()
-            if ext_owner:
-                menu.addAction("从列表移除", lambda p=ext_owner: self.remove_extra(p))
-            else:
-                menu.addAction("忽略（本机隐藏）", lambda p=path: self.ignore_project(p))
+            self._populate_row_menu(menu, "repo", path, ext_owner=ext_owner)
 
         menu.aboutToShow.connect(populate)
         more_btn.setMenu(menu)
         layout.addWidget(rescan_btn)
         layout.addWidget(more_btn)
         self.table.setCellWidget(row, 5, box)
+
+    def _file_manager_label(self):
+        if os.name == "nt":
+            return "在资源管理器中显示"
+        if sys.platform == "darwin":
+            return "在 Finder 中显示"
+        return "在文件管理器中打开"
+
+    def _row_target(self, row):
+        for path, r in self.rows.items():
+            if r == row:
+                return "repo", path, self.extra_owners.get(path)
+        for path, r in self.folders.items():
+            if r == row:
+                return "folder", path, self.extra_owners.get(path)
+        for key, r in self.catalog_rows.items():
+            if r == row:
+                return "catalog", key, None
+        return None, None, None
+
+    def _populate_row_menu(self, menu, kind, key, *, ext_owner=None):
+        local_path = key if isinstance(key, Path) else None
+        can_open = bool(local_path and local_path.is_dir() and not linked(local_path))
+
+        fm_action = menu.addAction(
+            self._file_manager_label(),
+            lambda _=False, p=local_path: self.open_file_manager_for(p),
+        )
+        fm_action.setEnabled(can_open)
+
+        code_action = menu.addAction(
+            "在 VS Code 中打开",
+            lambda _=False, p=local_path: self.open_vscode_for(p),
+        )
+        code_action.setEnabled(can_open)
+
+        copy_action = menu.addAction(
+            "复制路径",
+            lambda _=False, p=local_path: self.copy_path_for(p),
+        )
+        copy_action.setEnabled(local_path is not None)
+
+        if kind == "repo" and local_path is not None:
+            menu.addSeparator()
+            menu.addAction("重新扫描此仓库", lambda _=False, p=local_path: self.rescan_single(p))
+            state = self.row_states.get(local_path)
+            if isinstance(state, MergePending):
+                menu.addAction("完成合并（提交）", lambda _=False, p=local_path: self.finish_merge_for(p))
+                menu.addAction("放弃合并（保留改动）", lambda _=False, p=local_path: self.abort_merge_for(p))
+            elif isinstance(state, MergeConflict):
+                menu.addAction("放弃合并（保留改动）", lambda _=False, p=local_path: self.abort_merge_for(p))
+            if self._eligible_for_rules(local_path):
+                menu.addAction("编辑此仓规则…", lambda _=False, p=local_path: self.edit_rules(initial_path=p))
+            menu.addSeparator()
+            if ext_owner:
+                menu.addAction("从列表移除", lambda _=False, p=ext_owner: self.remove_extra(p))
+            else:
+                menu.addAction("忽略（本机隐藏）", lambda _=False, p=local_path: self.ignore_project(p))
+        elif kind == "folder" and local_path is not None:
+            menu.addSeparator()
+            menu.addAction(
+                "项目建仓…",
+                lambda _=False, p=local_path, ext=bool(ext_owner): self.setup_project(p, allow_external=ext),
+            )
+            menu.addSeparator()
+            if ext_owner:
+                menu.addAction("从列表移除", lambda _=False, p=ext_owner: self.remove_extra(p))
+            else:
+                menu.addAction("忽略（本机隐藏）", lambda _=False, p=local_path: self.ignore_project(p))
+        elif kind == "catalog":
+            entry = self.missing.get(key)
+            if entry is not None and self.book is not None:
+                menu.addSeparator()
+                menu.addAction(
+                    "克隆此仓库…",
+                    lambda _=False, b=self.book, e=entry: self.choose_restore(b, [e], single=True),
+                )
+            if local_path is not None:
+                menu.addSeparator()
+                menu.addAction("忽略（本机隐藏）", lambda _=False, p=local_path: self.ignore_project(p))
+
+    def _build_row_menu(self, row):
+        kind, key, ext_owner = self._row_target(row)
+        if kind is None:
+            return None
+        menu = QMenu(self.table)
+        self._populate_row_menu(menu, kind, key, ext_owner=ext_owner)
+        return menu
+
+    def show_row_context_menu(self, pos):
+        row = self.table.indexAt(pos).row()
+        if row < 0:
+            return
+        menu = self._build_row_menu(row)
+        if menu is None:
+            return
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def open_file_manager_for(self, path):
+        if path is None:
+            return
+        repo_name = self.name(path) if self.root else path.name
+        try:
+            open_in_file_manager(path)
+            self.log(f"【{repo_name}】已在文件管理器中打开 · {path}")
+        except Stop as exc:
+            self.log(f"【{repo_name}】打开文件管理器失败 · {exc}")
+            self.warn(exc)
+
+    def copy_path_for(self, path):
+        if path is None:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(str(path))
+        repo_name = self.name(path) if self.root else path.name
+        self.log(f"【{repo_name}】已复制路径 · {path}")
 
     def open_vscode_for(self, path):
         repo_name = self.name(path) if self.root else path.name

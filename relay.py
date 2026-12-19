@@ -119,6 +119,36 @@ def open_in_vscode(path):
         raise Stop(f"启动 VS Code 失败：{exc}") from exc
 
 
+def open_in_file_manager(path):
+    """在系统文件管理器（资源管理器 / Finder / 文件管理器）中打开目录（无 shell=True）。"""
+    if not path or not isinstance(path, (str, os.PathLike)):
+        raise Stop("目录路径无效")
+    target = Path(path)
+    if not target.is_dir() or linked(target):
+        raise Stop(f"目录不可用或为链接，无法打开：{target}")
+    target_str = os.path.abspath(target)
+    if os.name == "nt":
+        cmd = ["explorer.exe", target_str]
+    elif sys.platform == "darwin":
+        cmd = ["open", target_str]
+    else:
+        opener = shutil.which("xdg-open")
+        if not opener:
+            raise Stop("未检测到 xdg-open，请手动打开该目录")
+        cmd = [opener, target_str]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+    except (OSError, ValueError) as exc:
+        raise Stop(f"打开文件管理器失败：{exc}") from exc
+
+
 def _has_internal_link(root: Path, rel: str) -> bool:
     cur = root
     for part in Path(rel).parts:

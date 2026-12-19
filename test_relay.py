@@ -945,3 +945,23 @@ class Local(unittest.TestCase):
         self.assertEqual(run(self.b, "rev-parse", "HEAD"), head)
         self.assertEqual((self.b / "a.txt").read_text(encoding="utf-8"), "merged-ok\n")
         self.assertEqual(inspect(self.b).head, head)
+
+    def test_open_in_file_manager(self):
+        import sys
+        from relay import open_in_file_manager
+
+        spaced = self.base / "中文 目录"
+        spaced.mkdir()
+        with patch("relay.subprocess.Popen") as popen:
+            open_in_file_manager(spaced)
+            popen.assert_called_once()
+            args, kwargs = popen.call_args
+            expected_cmd = "explorer.exe" if os.name == "nt" else "open"
+            if os.name == "nt" or sys.platform == "darwin":
+                self.assertEqual(args[0], [expected_cmd, os.path.abspath(spaced)])
+            self.assertNotIn("shell", kwargs)
+
+        with self.assertRaisesRegex(Stop, "无效"):
+            open_in_file_manager("")
+        with self.assertRaisesRegex(Stop, "不可用"):
+            open_in_file_manager(self.base / "not-exist")

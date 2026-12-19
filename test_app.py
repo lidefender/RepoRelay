@@ -1082,3 +1082,69 @@ class Desktop(unittest.TestCase):
         self.assertIn(self.p, self.w.selected())
         # 项目二的勾选状态保持未勾选
         self.assertNotIn(p2, self.w.selected())
+
+    def test_row_context_menu_all_row_types(self):
+        from PySide6.QtCore import Qt
+        import catalog
+
+        self.assertEqual(self.w.table.contextMenuPolicy(), Qt.CustomContextMenu)
+
+        # 准备非仓库外部目录与清单缺失项（含跨盘未指定位置 Entry）
+        ext_plain = self.base / "外部普通目录"
+        ext_plain.mkdir()
+        file = self.root / catalog.FILENAME
+        file.write_text(
+            '{"alice":{"repositories":{"missing_child":"https://github.com/alice/missing_child",'
+            '"missing_ext":"https://github.com/alice/missing_ext"},'
+            '"locations":{"missing_ext":"external"}}}',
+            encoding="utf-8",
+        )
+        self.w.rescan()
+        self.wait()
+        self.w.add_external_path(ext_plain)
+        self.wait()
+
+        # 1) 仓库行右键菜单：打开文件管理器、VS Code、复制路径、重扫、忽略均可用
+        repo_menu = self.w._build_row_menu(self.w.rows[self.p])
+        actions = {a.text(): a for a in repo_menu.actions() if a.text()}
+        fm_label = self.w._file_manager_label()
+        self.assertIn(fm_label, actions)
+        self.assertTrue(actions[fm_label].isEnabled())
+        self.assertTrue(actions["在 VS Code 中打开"].isEnabled())
+        self.assertTrue(actions["复制路径"].isEnabled())
+        self.assertIn("重新扫描此仓库", actions)
+        with patch("app.open_in_file_manager") as mock_fm, patch("app.open_in_vscode") as mock_code:
+            actions[fm_label].trigger()
+            actions["在 VS Code 中打开"].trigger()
+            mock_fm.assert_called_once_with(self.p)
+            mock_code.assert_called_once_with(self.p)
+        actions["复制路径"].trigger()
+        self.assertEqual(self.gui.clipboard().text(), str(self.p))
+        repo_menu.deleteLater()
+
+        # 2) 非仓库目录行：含「项目建仓…」「从列表移除」
+        folder_menu = self.w._build_row_menu(self.w.folders[ext_plain])
+        f_actions = {a.text(): a for a in folder_menu.actions() if a.text()}
+        self.assertIn("项目建仓…", f_actions)
+        self.assertIn("从列表移除", f_actions)
+        folder_menu.deleteLater()
+
+        # 3) 清单缺失行（本地路径不存在）：打开/VS Code 禁用，克隆可用；跨盘无路径项复制与忽略均不报错
+        missing_child = self.root / "missing_child"
+        mc_menu = self.w._build_row_menu(self.w.catalog_rows[missing_child])
+        mc_actions = {a.text(): a for a in mc_menu.actions() if a.text()}
+        self.assertFalse(mc_actions[fm_label].isEnabled())
+        self.assertFalse(mc_actions["在 VS Code 中打开"].isEnabled())
+        self.assertTrue(mc_actions["复制路径"].isEnabled())
+        self.assertIn("克隆此仓库…", mc_actions)
+        mc_menu.deleteLater()
+
+        missing_entry = next(k for k in self.w.catalog_rows if not isinstance(k, Path))
+        me_menu = self.w._build_row_menu(self.w.catalog_rows[missing_entry])
+        me_actions = {a.text(): a for a in me_menu.actions() if a.text()}
+        self.assertFalse(me_actions[fm_label].isEnabled())
+        self.assertFalse(me_actions["在 VS Code 中打开"].isEnabled())
+        self.assertFalse(me_actions["复制路径"].isEnabled())
+        self.assertIn("克隆此仓库…", me_actions)
+        self.assertNotIn("忽略（本机隐藏）", me_actions)
+        me_menu.deleteLater()
