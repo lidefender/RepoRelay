@@ -196,7 +196,7 @@ def check_path(root, entry, target_override=None):
     return path
 
 
-def state(root, entry, target_override=None):
+def state(root, entry, target_override=None, *, known_url=None):
     raw_target = target_override if target_override is not None else entry.target(root)
     if raw_target is None:
         return MISSING
@@ -205,14 +205,15 @@ def state(root, entry, target_override=None):
         return MISSING
     meta = path / ".git"
     if meta.is_dir() and not linked(meta):
-        url = run(path, "config", "--get-all", "remote.origin.url", optional=True)
+        url = (known_url if known_url is not None
+               else run(path, "config", "--get-all", "remote.origin.url", optional=True))
         if manifest.same_remote(url, entry.url):
             return MATCH
         raise Stop("已有仓库地址不匹配")
     raise Stop("目录非空，未覆盖")
 
 
-def assess(root, book, ignored=(), overrides=None):
+def assess(root, book, ignored=(), overrides=None, *, known_urls=None):
     """离线分类，单个路径异常不会妨碍其他仓库。"""
     def target_for(entry):
         return entry.target(root, overrides)
@@ -220,8 +221,10 @@ def assess(root, book, ignored=(), overrides=None):
     entries = [e for e in book.entries if target_for(e) not in ignored]
     def classify(entry):
         try:
+            target = target_for(entry)
             override = overrides.get(entry) if overrides else None
-            return state(root, entry, target_override=override)
+            url = known_urls.get(target) if known_urls and target is not None else None
+            return state(root, entry, target_override=override, known_url=url)
         except (Stop, OSError) as exc:
             return f"需要核对 · {exc}"
     with ThreadPoolExecutor(max_workers=LOCAL_WORKERS) as pool:

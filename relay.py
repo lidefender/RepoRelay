@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -217,23 +218,235 @@ class Repo:
     head: str
 
 
+_REWRITE_RE = re.compile(r"(?i)(?:insteadof|^\s*\[(?:include|remote\b|branch\b|url\b))", re.M)
+_HEX_OID_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+_HEADER_RE = re.compile(r'^\[\s*([A-Za-z][A-Za-z0-9-]*)(?:\s+"([^"\\]*)")?\s*\]$')
+_KV_RE = re.compile(r'^([A-Za-z][A-Za-z0-9-]*)(?:\s*=\s*(.*))?$')
+_SYSTEM_CONFIG_HINT = None
+
+
+def _system_config_paths():
+    global _SYSTEM_CONFIG_HINT
+    if _SYSTEM_CONFIG_HINT is None:
+        paths = []
+        if os.name == "nt":
+            program_data = os.environ.get("ProgramData") or os.environ.get("PROGRAMDATA")
+            if program_data:
+                paths.append(Path(program_data) / "Git" / "config")
+            git_exe = shutil.which("git")
+            if git_exe:
+                exe = Path(git_exe).resolve()
+                for up in (exe.parent.parent, exe.parent.parent.parent):
+                    candidate = up / "etc" / "gitconfig"
+                    if candidate not in paths:
+                        paths.append(candidate)
+        else:
+            paths.append(Path("/etc/gitconfig"))
+        _SYSTEM_CONFIG_HINT = tuple(paths)
+    return _SYSTEM_CONFIG_HINT
+
+
+def _global_config_has_rewrites():
+    raw_count = os.environ.get("GIT_CONFIG_COUNT", "")
+    if raw_count and raw_count != "0":
+        return True
+    if os.environ.get("GIT_CONFIG_PARAMETERS") or os.environ.get("GIT_CONFIG"):
+        return True
+    candidates = []
+    if "GIT_CONFIG_GLOBAL" in os.environ:
+        val = os.environ["GIT_CONFIG_GLOBAL"]
+        if val and val != os.devnull:
+            candidates.append(Path(val))
+    else:
+        candidates.append(Path.home() / ".gitconfig")
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        candidates.append((Path(xdg) if xdg else Path.home() / ".config") / "git" / "config")
+    no_system = os.environ.get("GIT_CONFIG_NOSYSTEM", "").lower()
+    if no_system not in ("1", "true", "yes"):
+        if "GIT_CONFIG_SYSTEM" in os.environ:
+            val = os.environ["GIT_CONFIG_SYSTEM"]
+            if val and val != os.devnull:
+                candidates.append(Path(val))
+        else:
+            candidates.extend(_system_config_paths())
+    for cfg in candidates:
+        if not cfg.exists():
+            continue
+        if linked(cfg) or not cfg.is_file():
+            return True
+        try:
+            text = cfg.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return True
+        if _REWRITE_RE.search(text):
+            return True
+    return False
+
+
+def _parse_git_config(text):
+    """解析常规 .git/config；遇到 include/insteadOf/转义/异常语法时返回 None 交由原生 git。"""
+    parsed = {}
+    current = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.endswith("\\"):
+            return None
+        if line.startswith("["):
+            match = _HEADER_RE.match(line)
+            if not match:
+                return None
+            sec = match.group(1).lower()
+            sub = match.group(2) or ""
+            if sec in ("include", "includeif", "url", "extensions"):
+                return None
+            current = (sec, sub)
+            parsed.setdefault(current, {})
+            continue
+        if current is None:
+            return None
+        match = _KV_RE.match(line)
+        if not match:
+            return None
+        key = match.group(1).lower()
+        if key in ("insteadof", "pushinsteadof"):
+            return None
+        raw_val = match.group(2)
+        if raw_val is None:
+            val = "true"
+        else:
+            val = raw_val.strip()
+            if "#" in val or ";" in val or "\\" in val:
+                return None
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                val = val[1:-1]
+                if '"' in val:
+                    return None
+            elif '"' in val:
+                return None
+        parsed[current].setdefault(key, []).append(val)
+    return parsed
+
+
+def _read_ref_hash(meta, ref):
+    parts = ref.split("/")
+    if any(not part or part in (".", "..") for part in parts):
+        return None
+    cur = meta
+    for part in parts:
+        cur = cur / part
+        if linked(cur):
+            return None
+    if cur.is_file():
+        try:
+            text = cur.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if _HEX_OID_RE.fullmatch(text):
+            return text.lower()
+        return None
+    if cur.exists():
+        return None
+    packed = meta / "packed-refs"
+    if linked(packed):
+        return None
+    if packed.is_file():
+        try:
+            content = packed.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        for line in content.splitlines():
+            if not line or line.startswith(("#", "^")):
+                continue
+            fields = line.split(" ", 1)
+            if len(fields) == 2 and fields[1] == ref:
+                return fields[0].lower() if _HEX_OID_RE.fullmatch(fields[0]) else None
+    return ""
+
+
+def _inspect_fast(path, meta, *, pending_url=""):
+    if (meta / "commondir").exists() or _global_config_has_rewrites():
+        return None
+    head_file = meta / "HEAD"
+    cfg_file = meta / "config"
+    if linked(head_file) or not head_file.is_file() or linked(cfg_file) or not cfg_file.is_file():
+        return None
+    try:
+        head_text = head_file.read_text(encoding="utf-8").strip()
+        cfg_text = cfg_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if head_text.startswith("ref: "):
+        ref = head_text[5:].strip()
+        if not ref.startswith("refs/heads/"):
+            raise Stop("游离 HEAD，请先切换到本地分支")
+        branch = ref[11:]
+    elif _HEX_OID_RE.fullmatch(head_text):
+        raise Stop("游离 HEAD，请先切换到本地分支")
+    else:
+        return None
+    cfg = _parse_git_config(cfg_text)
+    if cfg is None:
+        return None
+    core = cfg.get(("core", ""), {})
+    if "worktree" in core:
+        return None
+    bare_vals = core.get("bare", [])
+    if bare_vals and bare_vals[-1].lower() != "false":
+        return None
+    fmt_vals = core.get("repositoryformatversion", [])
+    if fmt_vals and fmt_vals[-1] not in ("0", "1"):
+        return None
+    head = _read_ref_hash(meta, ref)
+    if head is None:
+        return None
+    branch_cfg = cfg.get(("branch", branch), {})
+    remote_vals = branch_cfg.get("remote", [])
+    merge_vals = branch_cfg.get("merge", [])
+    remote = remote_vals[-1] if remote_vals else ""
+    merge = "\n".join(merge_vals)
+    if not remote and not merge:
+        remote, merge = "origin", ref
+    has_remotes = any(sec == "remote" and sub for sec, sub in cfg)
+    if pending_url and not has_remotes and remote == "origin" and merge == ref:
+        return Repo(path, branch, remote, branch, pending_url, head)
+    if (not remote or remote.startswith(("-", ".")) or not merge.startswith("refs/heads/")
+            or "\n" in merge or "\n" in remote):
+        raise Stop("请配置上游分支或 origin")
+    remote_cfg = cfg.get(("remote", remote))
+    if remote_cfg is None:
+        if not has_remotes and remote == "origin" and merge == ref:
+            raise NoRemote("请配置上游分支或 origin")
+        return None
+    if "mirror" in remote_cfg or "pushurl" in remote_cfg:
+        return None
+    urls = remote_cfg.get("url", [])
+    if len(urls) != 1 or not urls[0]:
+        return None
+    return Repo(path, branch, remote, merge[11:], urls[0], head)
+
+
 def inspect(path, *, pending_url=""):
     meta = path / ".git"
     if linked(path) or path.resolve() != path or linked(meta) or not meta.is_dir():
         raise Stop("子模块、关联工作树、链接或仓库已移动")
     if inside_worktree(path.parent):
         raise Stop("仓库位于关联工作树内，已忽略")
-    # 同一次查询中读取根目录前缀和 HEAD。尚无提交时 -q 返回 1，单独核对前缀。
-    info = run(path, "rev-parse", "--show-prefix", "--verify", "-q", "HEAD", optional=True)
-    prefix, _, head = info.rpartition("\n")
-    if prefix or (not info and run(path, "rev-parse", "--show-prefix")):
-        raise Stop("仓库根目录变更")
     for name in ("MERGE_HEAD", "rebase-apply", "rebase-merge", "CHERRY_PICK_HEAD",
                  "BISECT_START", "REVERT_HEAD", "sequencer", "index.lock"):
         if (meta / name).exists():
             if name == "MERGE_HEAD":
                 raise merge_issue(path)
             raise Stop(f"Git 操作未结束 · {name}")
+    fast = _inspect_fast(path, meta, pending_url=pending_url)
+    if fast is not None:
+        return fast
+    # 同一次查询中读取根目录前缀和 HEAD。尚无提交时 -q 返回 1，单独核对前缀。
+    info = run(path, "rev-parse", "--show-prefix", "--verify", "-q", "HEAD", optional=True)
+    prefix, _, head = info.rpartition("\n")
+    if prefix or (not info and run(path, "rev-parse", "--show-prefix")):
+        raise Stop("仓库根目录变更")
     ref = run(path, "symbolic-ref", "-q", "HEAD", optional=True)
     if not ref.startswith("refs/heads/"):
         raise Stop("游离 HEAD，请先切换到本地分支")

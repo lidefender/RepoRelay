@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import manifest
-from relay import Stop, batch, inspect, preview, preview_snapshot, publish, pull, run, save_snapshot, scan
+from relay import NoRemote, Stop, batch, inspect, preview, preview_snapshot, publish, pull, run, save_snapshot, scan
 
 
 class Local(unittest.TestCase):
@@ -62,6 +62,94 @@ class Local(unittest.TestCase):
         run(p, "remote", "set-url", "--add", "origin", "alias:other")
         with self.assertRaisesRegex(Stop, "多地址"):
             inspect(p)
+
+    def test_inspect_fast_path_skips_git_and_falls_back_on_complex_config(self):
+        p = self.a
+        # 使用不含反斜杠的远端地址，确保 Windows 与 macOS 均走快路径。
+        run(p, "remote", "set-url", "origin", "git@github.com:alice/fast.git")
+        with patch("relay.run", wraps=run) as calls:
+            unborn = inspect(p)
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual((unborn.branch, unborn.remote, unborn.target, unborn.url, unborn.head),
+                         ("main", "origin", "main", "git@github.com:alice/fast.git", ""))
+
+        # loose ref 提交
+        (p / "hello.txt").write_text("hi")
+        run(p, "add", "hello.txt")
+        run(p, "commit", "-m", "init")
+        expected_head = run(p, "rev-parse", "HEAD")
+        with patch("relay.run", wraps=run) as calls:
+            repo = inspect(p)
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(repo.head, expected_head)
+
+        # packed-refs 提交
+        run(p, "pack-refs", "--all")
+        loose = p / ".git" / "refs" / "heads" / "main"
+        if loose.exists():
+            loose.unlink()
+        with patch("relay.run", wraps=run) as calls:
+            packed = inspect(p)
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(packed, repo)
+
+        # 游离 HEAD 直接在快路径抛出
+        run(p, "checkout", "--detach", expected_head)
+        with patch("relay.run", wraps=run) as calls:
+            with self.assertRaisesRegex(Stop, "游离 HEAD"):
+                inspect(p)
+        self.assertEqual(calls.call_count, 0)
+        run(p, "checkout", "main")
+
+        # 无远端仓库零子进程抛 NoRemote / 返回 pending_url
+        bare_local = self.base / "no-remote"
+        bare_local.mkdir()
+        run(bare_local, "init", "-b", "main")
+        with patch("relay.run", wraps=run) as calls:
+            with self.assertRaises(NoRemote):
+                inspect(bare_local)
+        self.assertEqual(calls.call_count, 0)
+        with patch("relay.run", wraps=run) as calls:
+            pending = inspect(bare_local, pending_url="git@github.com:alice/new.git")
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(pending.url, "git@github.com:alice/new.git")
+
+        # local insteadOf、pushurl、mirror、多 url、includeIf、GIT_CONFIG_COUNT 均回退原生 git
+        run(p, "remote", "set-url", "origin", "alias:proj")
+        run(p, "config", "url.https://example.invalid/.insteadOf", "alias:")
+        with patch("relay.run", wraps=run) as calls:
+            fallback = inspect(p)
+        self.assertGreater(calls.call_count, 0)
+        self.assertEqual(fallback.url, "https://example.invalid/proj")
+        run(p, "config", "--remove-section", "url.https://example.invalid/")
+        run(p, "remote", "set-url", "origin", repo.url)
+
+        extra_cfg = self.base / "extra.gitconfig"
+        extra_cfg.write_text("[user]\n name = x\n", encoding="utf-8")
+        global_cfg = Path(os.environ["GIT_CONFIG_GLOBAL"])
+        old_global = global_cfg.read_text(encoding="utf-8")
+        try:
+            global_cfg.write_text(
+                old_global + f'[includeIf "gitdir:{p.as_posix()}/"]\n path = {extra_cfg.as_posix()}\n',
+                encoding="utf-8",
+            )
+            with patch("relay.run", wraps=run) as calls:
+                self.assertEqual(inspect(p), repo)
+            self.assertGreater(calls.call_count, 0)
+        finally:
+            global_cfg.write_text(old_global, encoding="utf-8")
+
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="false"):
+            with patch("relay.run", wraps=run) as calls:
+                self.assertEqual(inspect(p), repo)
+            self.assertGreater(calls.call_count, 0)
+
+        run(p, "config", "remote.origin.pushurl", "https://push.invalid/proj")
+        with patch("relay.run", wraps=run) as calls:
+            with self.assertRaisesRegex(Stop, "推拉地址"):
+                inspect(p)
+        self.assertGreater(calls.call_count, 0)
+        run(p, "config", "--unset", "remote.origin.pushurl")
 
     def test_clean_preview_uses_live_remote_without_copying_index(self):
         self.pair()

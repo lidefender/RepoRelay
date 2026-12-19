@@ -90,6 +90,20 @@ class Catalog(unittest.TestCase):
         self.assertEqual(states[child], catalog.MISSING)
         self.assertEqual(states[sibling], catalog.MISSING)
 
+    def test_assess_reuses_known_urls_without_git_calls(self):
+        book = catalog.load(self.file)
+        child, root, sibling = book.entries
+        run(self.root, "init", "-b", "main")
+        run(self.root, "remote", "add", "origin", root.url)
+        with patch("catalog.run", wraps=run) as calls:
+            states = catalog.assess(self.root, book, known_urls={self.root: root.url})
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(states[root], catalog.MATCH)
+        with patch("catalog.run", wraps=run) as calls:
+            mismatch = catalog.assess(self.root, book, known_urls={self.root: child.url})
+        self.assertEqual(calls.call_count, 0)
+        self.assertIn("不匹配", mismatch[root])
+
     def test_validation(self):
         good = "https://github.com/alice/X"
         def item(name, url=good):

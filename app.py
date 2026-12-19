@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -635,6 +636,7 @@ class Window(QMainWindow):
         self.update_ignored()
         reports = []
         def task(emit):
+            t0 = time.perf_counter()
             def scan_tree(target):
                 wt = []
                 found_paths, found_errors = scan(target, worktrees=wt)
@@ -673,6 +675,7 @@ class Window(QMainWindow):
                         ext_folders.append(LocalFolder(ext, False))
 
             self.boundaries.extend(paths)
+            t_scan = time.perf_counter()
             folders, discovered = [], {}
 
             def inspect_and_folders(path):
@@ -697,6 +700,7 @@ class Window(QMainWindow):
 
             batch([p for p in paths if p not in self.ignored], inspect_and_folders, found,
                   workers=LOCAL_WORKERS)
+            t_inspect = time.perf_counter()
             mapped = set()
             try:
                 book = catalog.load(target_catalog)
@@ -734,12 +738,19 @@ class Window(QMainWindow):
                                         emit(rel_target, rel_repo)
                                 except (Stop, OSError):
                                     pass
-                    statuses = catalog.assess(self.root, book, self.ignored, overrides=overrides)
+                    known_urls = {p: r.url for p, r in discovered.items() if r.remote == "origin"}
+                    statuses = catalog.assess(self.root, book, self.ignored, overrides=overrides,
+                                              known_urls=known_urls)
                     mapped = {e.target(self.root, overrides) for e in statuses
                               if e.target(self.root, overrides) is not None}
                     reports.append((book, statuses, overrides))
             except (OSError, Stop) as exc:
                 reports.append((None, str(exc), {}))
+            t_catalog = time.perf_counter()
+            emit(None, f"扫描耗时 · 目录 {int((t_scan - t0) * 1000)} ms · "
+                       f"inspect {int((t_inspect - t_scan) * 1000)} ms · "
+                       f"清单核对 {int((t_catalog - t_inspect) * 1000)} ms · "
+                       f"总计 {int((t_catalog - t0) * 1000)} ms")
             for folder in folders:
                 if folder.path not in mapped and folder.path not in self.ignored:
                     emit(folder.path, folder)
@@ -905,8 +916,10 @@ class Window(QMainWindow):
             return result
 
         def task(emit):
+            t0 = time.perf_counter()
             batch(paths, action, emit, reverse=title in ("推送", "同步", "保存快照"),
                   workers=LOCAL_WORKERS if local_only else NET_WORKERS)
+            emit(None, f"{title}耗时 · {int((time.perf_counter() - t0) * 1000)} ms")
         def done():
             self.repos.update(repos)
             if is_preview:
