@@ -26,6 +26,7 @@ import projects
 import rules
 import rules_ui
 import updater
+import worktree_ui
 from accounts import Accounts
 from key_wizard import KeyWizard
 from relay import (LOCAL_WORKERS, LocalFolder, MergeConflict, MergePending, NET_WORKERS, NoRemote,
@@ -299,6 +300,7 @@ class Window(QMainWindow):
 
         tools_menu = add_menu("工具")
         self.dsh_pack_action = tools_menu.addAction("DSH 配置打包与同步…", self.open_dsh_pack)
+        self.clean_worktrees_action = tools_menu.addAction("清理过期工作树…", self.open_worktree_clean)
 
         help_menu = add_menu("帮助")
         self.check_update_action = help_menu.addAction("检查更新…", lambda: self.check_updates(silent=False))
@@ -823,6 +825,20 @@ class Window(QMainWindow):
             else:
                 self.log(f"DSH 配置导入完成 · 恢复 {res.restored_count} 项 · 保留已有密钥 {len(res.kept_secrets)} 项")
         dlg.deleteLater()
+
+    def open_worktree_clean(self):
+        if self.worker or self.download_worker:
+            return self.warn("任务仍在执行，请等待结束后再清理工作树")
+        if not self.root:
+            return self.warn("请先选择并扫描工作目录")
+        candidates = [*self.repos.keys(), *self.boundaries, self.root]
+        dlg = worktree_ui.WorktreeCleanDialog(self, Worker, candidates)
+        dlg.exec()
+        changed = dlg.changed
+        dlg.deleteLater()
+        if changed:
+            self.log("已完成工作树清理，正在重新扫描工作区…")
+            self.rescan(unchecked=set(self.rows).difference(self.selected()))
 
     def manage_keys(self):
         if project_ui.edit_accounts(self):

@@ -1148,3 +1148,65 @@ class Desktop(unittest.TestCase):
         self.assertIn("克隆此仓库…", me_actions)
         self.assertNotIn("忽略（本机隐藏）", me_actions)
         me_menu.deleteLater()
+
+    def test_worktree_clean_menu_and_dialog(self):
+        from PySide6.QtWidgets import QMessageBox
+        import worktree_ui
+        import worktrees
+
+        # 菜单栏「工具」下存在「清理过期工作树…」
+        menus = {a.text(): a.menu() for a in self.w.menuBar().actions()}
+        tool_actions = [a.text() for a in menus["工具"].actions() if a.text()]
+        self.assertIn("清理过期工作树…", tool_actions)
+
+        # 准备一个过期干净工作树 + 一个脏工作树
+        import subprocess
+        old_ts = time.time() - 10 * 86400.0
+        old_env = os.environ.copy()
+        old_env["GIT_AUTHOR_DATE"] = f"{int(old_ts)} +0800"
+        old_env["GIT_COMMITTER_DATE"] = f"{int(old_ts)} +0800"
+        (self.p / "source").write_text("base", encoding="utf-8")
+        run(self.p, "add", "source")
+        subprocess.run(["git", "-C", str(self.p), "commit", "-m", "base"],
+                       check=True, capture_output=True, env=old_env)
+        wt_old = self.base / "wt_old_clean"
+        wt_dirty = self.base / "wt_dirty"
+        run(self.p, "worktree", "add", "-b", "old-br", str(wt_old))
+        run(self.p, "worktree", "add", "-b", "dirty-br", str(wt_dirty))
+        (wt_dirty / "wip.txt").write_text("keep", encoding="utf-8")
+        for wt in (wt_old, wt_dirty):
+            gd = Path(run(wt, "rev-parse", "--path-format=absolute", "--git-dir"))
+            for root_p in (wt, gd):
+                for bp, dirs, files in os.walk(root_p):
+                    for n in files + dirs:
+                        try:
+                            os.utime(Path(bp) / n, (old_ts, old_ts))
+                        except OSError:
+                            pass
+                os.utime(root_p, (old_ts, old_ts))
+
+        dlg = worktree_ui.WorktreeCleanDialog(self.w, app.Worker, [self.p])
+
+        def wait_dlg():
+            deadline = time.monotonic() + 20
+            while dlg.worker is not None:
+                self.gui.processEvents()
+                time.sleep(0.01)
+                self.assertLess(time.monotonic(), deadline)
+            self.gui.processEvents()
+
+        wait_dlg()
+        selected_paths = {e.wt_path.resolve() for e in dlg.selected_entries()}
+        self.assertIn(wt_old.resolve(), selected_paths)
+        self.assertNotIn(wt_dirty.resolve(), selected_paths)
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            dlg._clean_btn.click()
+            wait_dlg()
+
+        self.assertTrue(dlg.changed)
+        self.assertFalse(wt_old.exists())
+        self.assertTrue((wt_dirty / "wip.txt").is_file())
+        self.assertIn("old-br", run(self.p, "branch", "--list", "old-br"))
+        dlg.deleteLater()
+        _ = worktrees
