@@ -90,6 +90,20 @@ class Catalog(unittest.TestCase):
         self.assertEqual(states[child], catalog.MISSING)
         self.assertEqual(states[sibling], catalog.MISSING)
 
+    def test_assess_reuses_known_urls_without_git_calls(self):
+        book = catalog.load(self.file)
+        child, root, sibling = book.entries
+        run(self.root, "init", "-b", "main")
+        run(self.root, "remote", "add", "origin", root.url)
+        with patch("catalog.run", wraps=run) as calls:
+            states = catalog.assess(self.root, book, known_urls={self.root: root.url})
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(states[root], catalog.MATCH)
+        with patch("catalog.run", wraps=run) as calls:
+            mismatch = catalog.assess(self.root, book, known_urls={self.root: child.url})
+        self.assertEqual(calls.call_count, 0)
+        self.assertIn("不匹配", mismatch[root])
+
     def test_validation(self):
         good = "https://github.com/alice/X"
         def item(name, url=good):
@@ -190,3 +204,65 @@ class Catalog(unittest.TestCase):
         self.file.unlink()
         catalog.register(self.root, repo, None)
         self.assertEqual(len(catalog.load(self.file).entries), 2)
+
+    def test_external_relative_and_cross_drive_catalog(self):
+        ext_rel = self.base / "myagent"
+        ext_repo = SimpleNamespace(path=ext_rel, url="git@github.com:alice/myagent.git")
+        root_repo = SimpleNamespace(path=self.root, url="https://github.com/lidefender/code")
+        book = catalog.load(self.file)
+        new_book, _ = catalog.discover(self.root, book, {self.root: root_repo, ext_rel: ext_repo})
+        raw_data = json.loads(new_book.raw.decode("utf-8"))
+        self.assertEqual(raw_data["alice"]["locations"]["myagent"], "external")
+        self.assertEqual(raw_data["alice"]["relative"]["myagent"], "../myagent")
+
+        ext_entry = next(e for e in new_book.entries if e.name == "myagent")
+        self.assertEqual(ext_entry.target(self.root), ext_rel)
+        self.assertEqual(catalog.assess(self.root, new_book)[ext_entry], catalog.MISSING)
+
+        manual_dir = self.base / "custom" / "myagent-copy"
+        results = {}
+        with patch("catalog.run", side_effect=self.local):
+            catalog.restore(self.root, new_book, {ext_entry: self.key}, results.__setitem__,
+                            target_overrides={ext_entry: manual_dir})
+        self.assertEqual(results[manual_dir], "克隆完成 · develop")
+        self.assertEqual(catalog.assess(self.root, new_book, overrides={ext_entry: manual_dir})[ext_entry], catalog.MATCH)
+
+        def fake_splitdrive(p):
+            return ("E:", p) if "otherdrive" in str(p) else ("D:", p)
+
+        with patch("catalog.os.path.splitdrive", side_effect=fake_splitdrive):
+            self.assertEqual(catalog.relative_external_path(Path("D:/code"), Path("E:/otherdrive/app")), "")
+            self.assertEqual(catalog.relative_external_path(Path("D:/a/code"), Path("D:/a/myagent")), "../myagent")
+
+        cross_data = {
+            "alice": {
+                "repositories": {"cross": "https://github.com/alice/cross"},
+                "locations": {"cross": "external"},
+            }
+        }
+        cross_book = catalog.Book(self.file, encoded(cross_data), catalog.parse(encoded(cross_data))[1])
+        cross_entry = cross_book.entries[0]
+        self.assertIsNone(cross_entry.target(self.root))
+        self.assertEqual(catalog.assess(self.root, cross_book)[cross_entry], catalog.MISSING)
+
+        for bad_rel in ("C:/foo", "/tmp/x", "inside", "../.git", "../a/../b"):
+            bad = {"alice": {"repositories": {"ext": "https://github.com/alice/ext"},
+                             "locations": {"ext": "external"}, "relative": {"ext": bad_rel}}}
+            with self.assertRaises(Stop, msg=bad_rel):
+                catalog.parse(encoded(bad))
+
+    def test_custom_catalog_file_discover_and_register(self):
+        custom_dir = self.base / "custom_meta"
+        custom_dir.mkdir()
+        custom_file = custom_dir / "my-catalog.json"
+        custom_file.write_bytes(encoded({"alice": {"repositories": {}}}))
+        book = catalog.load(custom_file)
+        repo1 = SimpleNamespace(path=self.root / "r1", url="git@github.com:alice/r1.git")
+        repo2 = SimpleNamespace(path=self.root / "r2", url="git@github.com:alice/r2.git")
+        updated, _ = catalog.discover(self.root, book, {repo1.path: repo1}, file=custom_file)
+        self.assertEqual(updated.file, custom_file)
+        msg = catalog.register(self.root, repo2, updated.raw, file=custom_file)
+        self.assertIn("my-catalog.json", msg)
+        data = json.loads(custom_file.read_text(encoding="utf-8"))
+        self.assertIn("r1", data["alice"]["repositories"])
+        self.assertIn("r2", data["alice"]["repositories"])

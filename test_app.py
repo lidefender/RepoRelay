@@ -607,7 +607,7 @@ class Desktop(unittest.TestCase):
     def test_menubar_actions_and_visibility(self):
         import catalog
         titles = [a.text() for a in self.w.menuBar().actions()]
-        self.assertEqual(titles, ["仓库", "账号", "同步", "帮助"])
+        self.assertEqual(titles, ["仓库", "账号", "同步", "工具", "帮助"])
         repo_actions = {a.text(): a for a in self.w.menuBar().actions()[0].menu().actions() if a.text()}
         for name in ("选择工作目录…", "重新扫描", "新增其他目录项目…", "项目建仓…", "匹配 code 子仓库…", "导出清单…", "从清单恢复…"):
             self.assertIn(name, repo_actions)
@@ -706,3 +706,339 @@ class Desktop(unittest.TestCase):
         snap_text = dlg.call_args.args[3]
         self.assertLess(snap_text.index("【f_change】"), snap_text.index("【c_error】"))
         self.assertLess(snap_text.index("【c_error】"), snap_text.index("【a_clean】"))
+
+    def test_external_catalog_discover_and_restore_choices(self):
+        import json
+        import catalog
+        import project_ui
+        from PySide6.QtWidgets import QComboBox
+        file = self.root / catalog.FILENAME
+        file.write_text(json.dumps({
+            "alice": {
+                "repositories": {
+                    "ext-rel": "https://github.com/alice/ext-rel",
+                    "ext-cross": "https://github.com/alice/ext-cross",
+                },
+                "locations": {
+                    "ext-rel": "external",
+                    "ext-cross": "external",
+                },
+                "relative": {
+                    "ext-rel": "../ext-rel",
+                },
+            }
+        }))
+        ext_live = self.base / "myagent"
+        run(self.base, "init", "-b", "main", str(ext_live))
+        run(ext_live, "remote", "add", "origin", "https://github.com/alice/myagent")
+        self.w.rescan()
+        self.wait()
+        self.w.add_external_path(ext_live)
+        self.wait()
+        data = json.loads(file.read_text(encoding="utf-8"))
+        self.assertEqual(data["alice"]["locations"]["myagent"], "external")
+        self.assertEqual(data["alice"]["relative"]["myagent"], "../myagent")
+
+        book = catalog.load(file)
+        entries = [e for e in book.entries if e.name in ("ext-rel", "ext-cross")]
+        manual_path = self.base / "manual-cross"
+        def pick_manual(dlg):
+            combos = dlg.findChildren(QComboBox)
+            # ext-rel default relative, ext-cross pick manual
+            rel_box = next(c for c in combos if c.count() >= 2 and "遵循相对位置" in c.itemText(0))
+            self.assertIn("../ext-rel", rel_box.itemText(0))
+            cross_box = next(c for c in combos if c.count() >= 1 and c.itemText(0) == "手动指定位置…")
+            cross_box.activated.emit(0)
+        with patch("project_ui.QFileDialog.getExistingDirectory", return_value=str(manual_path)):
+            self.dialog_click("开始克隆", pick_manual)
+            keys, targets = project_ui.catalog_choices(self.w, entries, return_targets=True)
+        rel_entry = next(e for e in entries if e.name == "ext-rel")
+        cross_entry = next(e for e in entries if e.name == "ext-cross")
+        self.assertEqual(targets[rel_entry], self.base / "ext-rel")
+        self.assertEqual(targets[cross_entry], manual_path)
+        self.assertIn(rel_entry, keys)
+        self.assertIn(cross_entry, keys)
+
+    def test_custom_catalog_file_selection_and_reset(self):
+        import json
+        import catalog
+        custom_dir = self.base / "shared"
+        custom_dir.mkdir()
+        custom_file = custom_dir / "custom-repos.json"
+        custom_file.write_text(json.dumps({
+            "alice": {"repositories": {"demo": "https://github.com/alice/demo"}}
+        }), encoding="utf-8")
+        run(self.p, "remote", "set-url", "origin", "https://github.com/alice/project-one")
+        self.w.rescan()
+        self.wait()
+
+        repo_actions = {a.text(): a for a in self.w.menuBar().actions()[0].menu().actions() if a.text()}
+        self.assertIn("选择地址清单 JSON…", repo_actions)
+        self.assertFalse(self.w.reset_catalog_action.isEnabled())
+
+        with patch("app.QFileDialog.getOpenFileName", return_value=(str(custom_file), "")):
+            repo_actions["选择地址清单 JSON…"].trigger()
+            self.wait()
+
+        self.assertTrue(self.w.reset_catalog_action.isEnabled())
+        self.assertIn("custom-repos.json（自定义）", self.w.catalog_label.text())
+        saved = json.loads(custom_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["alice"]["repositories"]["项目一"], "https://github.com/alice/project-one")
+        self.assertFalse((self.root / catalog.FILENAME).exists())
+
+        with patch("app.QFileDialog.getSaveFileName", return_value=(str(custom_file), "")), \
+                patch.object(self.w, "warn") as warn:
+            self.w.write_manifest("[]")
+            warn.assert_called_once()
+
+        self.w.reset_catalog_action.trigger()
+        self.wait()
+        self.assertFalse(self.w.reset_catalog_action.isEnabled())
+        self.assertEqual(self.w.catalog_file(), self.root / catalog.FILENAME)
+
+    def test_rules_sync_ui_and_exclusions(self):
+        from PySide6.QtCore import Qt
+        import rules
+        import test_rules
+
+        # 工具栏与「同步」菜单均有入口
+        self.assertEqual(self.w.rules_button.text(), "同步规则")
+        sync_menu_actions = [a.text() for a in self.w.menuBar().actions()[2].menu().actions() if a.text()]
+        self.assertIn("同步规则…", sync_menu_actions)
+
+        # 准备第二个子仓和外部仓库
+        p2 = self.root / "项目二"
+        run(self.base, "init", "--bare", "-b", "main", "remote2")
+        run(self.base, "clone", "remote2", str(p2))
+        run(p2, "config", "user.name", "测试")
+        run(p2, "config", "user.email", "gui@example.invalid")
+        (p2 / "init.txt").write_text("ok\n", encoding="utf-8")
+        run(p2, "add", "init.txt")
+        run(p2, "commit", "-m", "init")
+
+        ext = self.base / "外部项目"
+        run(self.base, "init", "--bare", "-b", "main", "remote_ext")
+        run(self.base, "clone", "remote_ext", str(ext))
+
+        self.w.rescan()
+        self.wait()
+        self.w.add_external_path(ext)
+        self.wait()
+
+        # 排除外部目录与根仓
+        self.assertIn(ext, self.w.selected())
+        self.assertNotIn(ext, self.w.rule_targets())
+        self.assertIn(self.p, self.w.rule_targets())
+        self.assertIn(p2, self.w.rule_targets())
+
+        # 主规则缺失时弹出带三段式结构示例的提示
+        shown_error = []
+        with patch("rules_ui.show_source_error", side_effect=lambda _p, msg: shown_error.append(msg)):
+            self.w.sync_rules()
+            self.wait()
+        self.assertEqual(len(shown_error), 1)
+        self.assertIn("CLAUDE.md", shown_error[0])
+
+        # 写入合法主规则文件
+        (self.root / "CLAUDE.md").write_bytes(test_rules.make_source(
+            common="通用规则内容\n", dev="开发规则内容\n", project="主仓专有不外发\n"
+        ))
+
+        col4_before = self.w.table.item(self.w.rows[self.p], 4).text()
+
+        # 取消预览不写入
+        with patch("rules_ui.preview_dialog", return_value=None):
+            self.w.sync_rules()
+            self.wait()
+        self.assertFalse((self.p / "CLAUDE.md").exists())
+        self.assertFalse((p2 / "CLAUDE.md").exists())
+
+        # 实际打开离屏预览对话框，取消勾选项目二，只确认项目一
+        def interact_preview(dlg):
+            self.assertIn("日常更新", dlg.windowTitle())
+            table = dlg._table
+            for row in range(table.rowCount()):
+                if table.item(row, 0).text() == "项目二":
+                    table.item(row, 0).setCheckState(Qt.Unchecked)
+            self.assertEqual(dlg._confirm_btn.text(), "确认同步规则 (1)")
+
+        results_seen = []
+        with patch("rules_ui.result_dialog", side_effect=lambda _p, r: (results_seen.append(r), False)[1]):
+            self.dialog_click("确认同步规则 (1)", interact_preview)
+            self.w.sync_rules()
+            self.wait()
+
+        # wait() 会等待 preview_dialog 关闭后触发 apply 的 worker
+        self.wait()
+        self.assertEqual(len(results_seen), 1)
+        self.assertEqual(results_seen[0].count("written"), 2)
+        self.assertTrue((self.p / "CLAUDE.md").exists())
+        self.assertTrue((self.p / "AGENTS.md").exists())
+        self.assertFalse((p2 / "CLAUDE.md").exists())
+        self.assertFalse((ext / "CLAUDE.md").exists())
+        self.assertNotIn("主仓专有不外发", (self.p / "CLAUDE.md").read_text(encoding="utf-8"))
+        # 不修改主表第 4 列仓库 Git 状态
+        self.assertEqual(self.w.table.item(self.w.rows[self.p], 4).text(), col4_before)
+        # 不修改 Git 索引
+        self.assertIn("?? CLAUDE.md", run(self.p, "status", "--porcelain=v1"))
+        self.assertIn("?? AGENTS.md", run(self.p, "status", "--porcelain=v1"))
+
+    def test_rule_editor_and_preview_jump(self):
+        from PySide6.QtWidgets import QMessageBox
+        import rules
+        import rules_ui
+        import test_rules
+
+        # 工具栏与「同步」菜单均有「编辑规则」入口
+        self.assertEqual(self.w.edit_rules_button.text(), "编辑规则")
+        sync_menu_actions = [a.text() for a in self.w.menuBar().actions()[2].menu().actions() if a.text()]
+        self.assertIn("编辑规则…", sync_menu_actions)
+
+        # 写入主规则并初始化子仓规则
+        (self.root / "CLAUDE.md").write_bytes(test_rules.make_source(
+            common="通用规则 A\n", dev="开发规则 A\n", project="主仓专有\n"
+        ))
+        plan = rules.preview(self.root, [self.p], mode="daily")
+        rules.apply(plan)
+        self.w.rescan()
+        self.wait()
+
+        # 编辑窗口：主规则编辑 COMMON，未保存切换弹出确认并可取消，保存并预览同步返回 sync
+        dlg = rules_ui.RuleEditorDialog(self.w, self.root, [self.p])
+        self.assertFalse(dlg._editors["COMMON"].isReadOnly())
+        dlg._editors["COMMON"].setPlainText("# 通用规则\n\n通用规则 B")
+        self.assertTrue(dlg.dirty)
+        self.assertTrue(dlg.valid)
+        self.assertIn("通用规则 B", dlg._diff_view.toPlainText())
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel):
+            dlg._target_box.setCurrentIndex(1)
+            self.assertEqual(dlg._target_box.currentIndex(), 0)
+            self.assertIn("通用规则 B", dlg._editors["COMMON"].toPlainText())
+
+        dlg._save_sync_btn.click()
+        self.assertEqual(dlg._action, "sync")
+        self.assertTrue(dlg.saved_any)
+        self.assertIn("通用规则 B", (self.root / "CLAUDE.md").read_text(encoding="utf-8"))
+        dlg.deleteLater()
+
+        # 切换子仓 CLAUDE.md：共享段只读，仅编辑 PROJECT 段后日常同步仍为 unchanged
+        dlg2 = rules_ui.RuleEditorDialog(self.w, self.root, [self.p])
+        dlg2._target_box.setCurrentIndex(1)
+        self.assertTrue(dlg2._editors["COMMON"].isReadOnly())
+        self.assertTrue(dlg2._editors["DEVELOPMENT"].isReadOnly())
+        self.assertFalse(dlg2._editors["PROJECT"].isReadOnly())
+        self.assertFalse(dlg2._save_sync_btn.isEnabled())
+        dlg2._editors["PROJECT"].setPlainText("# 项目专有规则\n\n子仓新增专有说明")
+        dlg2._save_btn.click()
+        self.assertIn("子仓新增专有说明", (self.p / "CLAUDE.md").read_text(encoding="utf-8"))
+        dlg2.deleteLater()
+
+        # preview_dialog 含「编辑主规则…」按钮，点击返回 ("edit_source", mode)
+        sync_plan = rules.preview(self.root, [self.p], mode="onboard")
+        def click_edit_src(d):
+            self.assertEqual(d._edit_src_btn.text(), "编辑主规则…")
+            d._edit_src_btn.click()
+        self.dialog_click("", click_edit_src)
+        action = rules_ui.preview_dialog(self.w, sync_plan)
+        self.assertEqual(action, ("edit_source", "onboard"))
+
+        # 从 app.py sync_rules 跳转到 edit_rules 再回到 onboard 预览仅触发一次
+        called_modes = []
+        seq = iter([("edit_source", "onboard"), None])
+        with patch("rules_ui.preview_dialog", side_effect=lambda _p, pl: (called_modes.append(pl.mode), next(seq))[1]), \
+                patch("rules_ui.editor_dialog", return_value=("saved", True)) as mock_ed:
+            self.w.sync_rules(mode="onboard")
+            self.wait()
+            self.wait()
+        self.assertEqual(mock_ed.call_count, 1)
+        self.assertEqual(called_modes, ["onboard", "onboard"])
+
+    def test_dsh_pack_menu_and_dialog(self):
+        import dsh_pack_ui
+        import test_dsh_pack
+
+        # 菜单栏包含「工具 → DSH 配置打包与同步…」
+        menus = {a.text(): a.menu() for a in self.w.menuBar().actions()}
+        self.assertIn("工具", menus)
+        tool_actions = [a.text() for a in menus["工具"].actions() if a.text()]
+        self.assertIn("DSH 配置打包与同步…", tool_actions)
+
+        src_dsh = self.base / "dsh_src"
+        dst_dsh = self.base / "dsh_dst"
+        plugin_src = self.base / "dsh_plugin"
+        sync_dir = self.base / "dsh_sync"
+        test_dsh_pack.make_fixture_dsh(src_dsh, plugin_src)
+
+        dlg = dsh_pack_ui.DshPackDialog(
+            self.w, app.Worker, default_dsh_home=src_dsh, default_sync_dir=sync_dir
+        )
+        self.assertFalse(dlg._imp_overwrite_secrets.isChecked())
+
+        def wait_dlg():
+            deadline = time.monotonic() + 20
+            while dlg.worker is not None:
+                self.gui.processEvents()
+                time.sleep(0.01)
+                self.assertLess(time.monotonic(), deadline)
+            self.gui.processEvents()
+
+        dlg._export_btn.click()
+        wait_dlg()
+        self.assertEqual(dlg.last_result[0], "export")
+        self.assertTrue((sync_dir / ".gitignore").is_file())
+        self.assertFalse((sync_dir / "dsh" / ".credentials.yaml").exists())
+
+        # 目标机已有密钥：导入默认不覆盖
+        dst_dsh.mkdir()
+        (dst_dsh / ".credentials.yaml").write_text("KEEP-EXISTING\n", encoding="utf-8")
+        dlg._dsh_edit.setText(str(dst_dsh))
+        dlg._import_btn.click()
+        wait_dlg()
+        self.assertEqual(dlg.last_result[0], "import")
+        self.assertEqual((dst_dsh / ".credentials.yaml").read_text(encoding="utf-8"), "KEEP-EXISTING\n")
+        dlg.deleteLater()
+
+    def test_conflict_dialog_vscode_and_safe_abort(self):
+        from PySide6.QtWidgets import QMessageBox
+        (self.p / "source").write_text("base", encoding="utf-8")
+        run(self.p, "add", "source")
+        run(self.p, "commit", "-m", "base")
+        run(self.p, "push", "-u", "origin", "main")
+
+        other = self.base / "other"
+        run(self.base, "clone", "remote", str(other))
+        run(other, "config", "user.name", "另一端")
+        run(other, "config", "user.email", "other@example.invalid")
+        (other / "source").write_text("remote-side", encoding="utf-8")
+        run(other, "add", "source")
+        run(other, "commit", "-m", "remote edit")
+        run(other, "push")
+
+        (self.p / "source").write_text("local-side", encoding="utf-8")
+        (self.p / "untracked.txt").write_text("keep-me", encoding="utf-8")
+        self.w.rescan()
+        self.wait()
+        self.w.select(True)
+        self.w.download()
+        self.wait()
+
+        dlg = self.gui.activeModalWidget()
+        self.assertIsInstance(dlg, QDialog)
+        buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
+        self.assertIn("在 VS Code 中打开", buttons)
+        self.assertIn("放弃合并（保留改动）", buttons)
+
+        with patch("app.open_in_vscode") as mock_code:
+            buttons["在 VS Code 中打开"].click()
+            mock_code.assert_called_once_with(self.p)
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            buttons["放弃合并（保留改动）"].click()
+
+        self.assertFalse((self.p / ".git/MERGE_HEAD").exists())
+        self.assertEqual((self.p / "source").read_text(encoding="utf-8"), "local-side")
+        self.assertEqual((self.p / "untracked.txt").read_text(encoding="utf-8"), "keep-me")
+        self.assertFalse(buttons["放弃合并（保留改动）"].isEnabled())
+        self.assertIn("已放弃合并", self.w.table.item(self.w.rows[self.p], 4).text())
+        dlg.accept()

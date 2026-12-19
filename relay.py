@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -35,6 +36,198 @@ class MergeConflict(Stop):
 
 class NoRemote(Stop):
     """本地仓库尚未配置任何远端。"""
+
+
+@dataclass(frozen=True)
+class AbortResult:
+    head: str
+    backup_dir: Path | None
+    backed_up: tuple[str, ...]
+    restored: tuple[str, ...]
+
+
+def _find_vscode_command():
+    """定位 VS Code 可执行命令，避免 Windows 直接以 shell=False 执行 .cmd。"""
+    if os.name == "nt":
+        candidates = []
+        which_code = shutil.which("code")
+        if which_code:
+            p = Path(which_code)
+            if p.suffix.lower() == ".exe":
+                return [str(p)]
+            exe_near = p.parent.parent / "Code.exe"
+            if exe_near.is_file():
+                return [str(exe_near)]
+            candidates.append(p)
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("PROGRAMFILES", "")
+        for base in (local_app, prog_files):
+            if not base:
+                continue
+            for rel in (
+                Path("Programs/Microsoft VS Code/Code.exe"),
+                Path("Microsoft VS Code/Code.exe"),
+            ):
+                exe = Path(base) / rel
+                if exe.is_file():
+                    return [str(exe)]
+        if candidates:
+            cmd_path = candidates[0]
+            if cmd_path.suffix.lower() in (".cmd", ".bat"):
+                return ["cmd.exe", "/d", "/c", str(cmd_path)]
+            return [str(cmd_path)]
+        return None
+
+    which_code = shutil.which("code")
+    if which_code:
+        return [which_code]
+    if sys.platform == "darwin":
+        for app_path in (
+            Path("/Applications/Visual Studio Code.app"),
+            Path.home() / "Applications" / "Visual Studio Code.app",
+        ):
+            cli = app_path / "Contents/Resources/app/bin/code"
+            if cli.is_file():
+                return [str(cli)]
+            if app_path.is_dir():
+                return ["open", "-a", str(app_path)]
+    return None
+
+
+def open_in_vscode(path):
+    """用 VS Code 打开指定目录（跨平台，无 shell=True）。"""
+    target = Path(path)
+    if not target.is_dir() or linked(target):
+        raise Stop(f"目录不可用或为链接，无法在 VS Code 中打开：{target}")
+    cmd = _find_vscode_command()
+    if not cmd:
+        raise Stop("未检测到 VS Code（code 命令），请先安装或手动打开该目录")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        subprocess.Popen(
+            [*cmd, str(target)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+    except (OSError, ValueError) as exc:
+        raise Stop(f"启动 VS Code 失败：{exc}") from exc
+
+
+def _has_internal_link(root: Path, rel: str) -> bool:
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.exists() and linked(cur):
+            return True
+    return False
+
+
+def _unique_backup_dir(git_dir: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = git_dir / f"reporelay-merge-backup-{stamp}"
+    idx = 2
+    while candidate.exists():
+        candidate = git_dir / f"reporelay-merge-backup-{stamp}-{idx}"
+        idx += 1
+    return candidate
+
+
+def safe_abort_merge(repo_path) -> AbortResult:
+    """安全放弃合并：备份冲突与已改文件，绝不执行 reset --hard / clean -fd，并恢复非冲突未提交改动。"""
+    path = Path(repo_path)
+    if not path.is_dir() or linked(path):
+        raise Stop(f"仓库目录不可用或为链接：{path}")
+
+    merge_head_raw = run(path, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").rstrip("\r\n")
+    merge_head_path = Path(merge_head_raw) if Path(merge_head_raw).is_absolute() else (path / merge_head_raw)
+    if not merge_head_path.exists():
+        raise Stop("当前仓库不在合并冲突状态（未找到 MERGE_HEAD）")
+
+    git_dir_raw = run(path, "rev-parse", "--path-format=absolute", "--git-dir").rstrip("\r\n")
+    git_dir = Path(git_dir_raw) if Path(git_dir_raw).is_absolute() else (path / git_dir_raw)
+    head_before = run(path, "rev-parse", "--verify", "HEAD")
+
+    raw_status = run(path, "status", "--porcelain=v1", "-z", "-uno",
+                     "--no-renames", "--ignore-submodules=none")
+    unmerged_codes = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+    conflicted: set[str] = set()
+    non_conflict_dirty: list[str] = []
+    to_backup: list[str] = []
+    for entry in raw_status.split("\0"):
+        if not entry or len(entry) < 4:
+            continue
+        xy = entry[:2]
+        rel = entry[3:]
+        if xy in unmerged_codes:
+            conflicted.add(rel)
+            to_backup.append(rel)
+        elif xy[0] != " " or xy[1] != " ":
+            non_conflict_dirty.append(rel)
+            to_backup.append(rel)
+
+    backup_dir: Path | None = None
+    backed_up: list[str] = []
+    backed_up_non_conflict: list[str] = []
+    backup_items: list[tuple[str, Path]] = []
+    for rel in dict.fromkeys(to_backup):
+        if _has_internal_link(path, rel):
+            continue
+        src = path / rel
+        if src.is_file() and not linked(src):
+            backup_items.append((rel, src))
+
+    if backup_items:
+        candidate = _unique_backup_dir(git_dir)
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(candidate, 0o700)
+            for rel, src in backup_items:
+                dst = candidate / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                if os.name != "nt":
+                    os.chmod(dst, 0o600)
+                backed_up.append(rel)
+                if rel in non_conflict_dirty:
+                    backed_up_non_conflict.append(rel)
+            backup_dir = candidate
+        except OSError as exc:
+            raise Stop(f"放弃合并前备份失败，已中止（未改动工作区）：{exc}") from exc
+
+    try:
+        run(path, "merge", "--abort")
+    except Stop as exc:
+        bak_note = f"；备份已保存在 {backup_dir}" if backup_dir else ""
+        raise Stop(f"放弃合并失败，已保留现场未强行重置{bak_note}：{exc}") from exc
+
+    if merge_head_path.exists():
+        raise Stop("执行放弃合并后仍存在 MERGE_HEAD，请手动检查仓库状态")
+    head_after = run(path, "rev-parse", "--verify", "HEAD")
+    if head_after != head_before:
+        raise Stop(f"放弃合并后 HEAD 发生变化（原 {head_before[:8]} → 现 {head_after[:8]}），请核对")
+
+    restored: list[str] = []
+    if backup_dir is not None:
+        for rel in backed_up_non_conflict:
+            bak_file = backup_dir / rel
+            dst_file = path / rel
+            if not bak_file.is_file() or _has_internal_link(path, rel):
+                continue
+            bak_bytes = bak_file.read_bytes()
+            if not dst_file.is_file() or dst_file.read_bytes() != bak_bytes:
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(bak_file, dst_file)
+                restored.append(rel)
+
+    return AbortResult(
+        head=head_after,
+        backup_dir=backup_dir,
+        backed_up=tuple(backed_up),
+        restored=tuple(restored),
+    )
 
 
 def merge_issue(path, cause=None):
@@ -217,23 +410,235 @@ class Repo:
     head: str
 
 
+_REWRITE_RE = re.compile(r"(?i)(?:insteadof|^\s*\[(?:include|remote\b|branch\b|url\b))", re.M)
+_HEX_OID_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+_HEADER_RE = re.compile(r'^\[\s*([A-Za-z][A-Za-z0-9-]*)(?:\s+"([^"\\]*)")?\s*\]$')
+_KV_RE = re.compile(r'^([A-Za-z][A-Za-z0-9-]*)(?:\s*=\s*(.*))?$')
+_SYSTEM_CONFIG_HINT = None
+
+
+def _system_config_paths():
+    global _SYSTEM_CONFIG_HINT
+    if _SYSTEM_CONFIG_HINT is None:
+        paths = []
+        if os.name == "nt":
+            program_data = os.environ.get("ProgramData") or os.environ.get("PROGRAMDATA")
+            if program_data:
+                paths.append(Path(program_data) / "Git" / "config")
+            git_exe = shutil.which("git")
+            if git_exe:
+                exe = Path(git_exe).resolve()
+                for up in (exe.parent.parent, exe.parent.parent.parent):
+                    candidate = up / "etc" / "gitconfig"
+                    if candidate not in paths:
+                        paths.append(candidate)
+        else:
+            paths.append(Path("/etc/gitconfig"))
+        _SYSTEM_CONFIG_HINT = tuple(paths)
+    return _SYSTEM_CONFIG_HINT
+
+
+def _global_config_has_rewrites():
+    raw_count = os.environ.get("GIT_CONFIG_COUNT", "")
+    if raw_count and raw_count != "0":
+        return True
+    if os.environ.get("GIT_CONFIG_PARAMETERS") or os.environ.get("GIT_CONFIG"):
+        return True
+    candidates = []
+    if "GIT_CONFIG_GLOBAL" in os.environ:
+        val = os.environ["GIT_CONFIG_GLOBAL"]
+        if val and val != os.devnull:
+            candidates.append(Path(val))
+    else:
+        candidates.append(Path.home() / ".gitconfig")
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        candidates.append((Path(xdg) if xdg else Path.home() / ".config") / "git" / "config")
+    no_system = os.environ.get("GIT_CONFIG_NOSYSTEM", "").lower()
+    if no_system not in ("1", "true", "yes"):
+        if "GIT_CONFIG_SYSTEM" in os.environ:
+            val = os.environ["GIT_CONFIG_SYSTEM"]
+            if val and val != os.devnull:
+                candidates.append(Path(val))
+        else:
+            candidates.extend(_system_config_paths())
+    for cfg in candidates:
+        if not cfg.exists():
+            continue
+        if linked(cfg) or not cfg.is_file():
+            return True
+        try:
+            text = cfg.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return True
+        if _REWRITE_RE.search(text):
+            return True
+    return False
+
+
+def _parse_git_config(text):
+    """解析常规 .git/config；遇到 include/insteadOf/转义/异常语法时返回 None 交由原生 git。"""
+    parsed = {}
+    current = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.endswith("\\"):
+            return None
+        if line.startswith("["):
+            match = _HEADER_RE.match(line)
+            if not match:
+                return None
+            sec = match.group(1).lower()
+            sub = match.group(2) or ""
+            if sec in ("include", "includeif", "url", "extensions"):
+                return None
+            current = (sec, sub)
+            parsed.setdefault(current, {})
+            continue
+        if current is None:
+            return None
+        match = _KV_RE.match(line)
+        if not match:
+            return None
+        key = match.group(1).lower()
+        if key in ("insteadof", "pushinsteadof"):
+            return None
+        raw_val = match.group(2)
+        if raw_val is None:
+            val = "true"
+        else:
+            val = raw_val.strip()
+            if "#" in val or ";" in val or "\\" in val:
+                return None
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                val = val[1:-1]
+                if '"' in val:
+                    return None
+            elif '"' in val:
+                return None
+        parsed[current].setdefault(key, []).append(val)
+    return parsed
+
+
+def _read_ref_hash(meta, ref):
+    parts = ref.split("/")
+    if any(not part or part in (".", "..") for part in parts):
+        return None
+    cur = meta
+    for part in parts:
+        cur = cur / part
+        if linked(cur):
+            return None
+    if cur.is_file():
+        try:
+            text = cur.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if _HEX_OID_RE.fullmatch(text):
+            return text.lower()
+        return None
+    if cur.exists():
+        return None
+    packed = meta / "packed-refs"
+    if linked(packed):
+        return None
+    if packed.is_file():
+        try:
+            content = packed.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        for line in content.splitlines():
+            if not line or line.startswith(("#", "^")):
+                continue
+            fields = line.split(" ", 1)
+            if len(fields) == 2 and fields[1] == ref:
+                return fields[0].lower() if _HEX_OID_RE.fullmatch(fields[0]) else None
+    return ""
+
+
+def _inspect_fast(path, meta, *, pending_url=""):
+    if (meta / "commondir").exists() or _global_config_has_rewrites():
+        return None
+    head_file = meta / "HEAD"
+    cfg_file = meta / "config"
+    if linked(head_file) or not head_file.is_file() or linked(cfg_file) or not cfg_file.is_file():
+        return None
+    try:
+        head_text = head_file.read_text(encoding="utf-8").strip()
+        cfg_text = cfg_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if head_text.startswith("ref: "):
+        ref = head_text[5:].strip()
+        if not ref.startswith("refs/heads/"):
+            raise Stop("游离 HEAD，请先切换到本地分支")
+        branch = ref[11:]
+    elif _HEX_OID_RE.fullmatch(head_text):
+        raise Stop("游离 HEAD，请先切换到本地分支")
+    else:
+        return None
+    cfg = _parse_git_config(cfg_text)
+    if cfg is None:
+        return None
+    core = cfg.get(("core", ""), {})
+    if "worktree" in core:
+        return None
+    bare_vals = core.get("bare", [])
+    if bare_vals and bare_vals[-1].lower() != "false":
+        return None
+    fmt_vals = core.get("repositoryformatversion", [])
+    if fmt_vals and fmt_vals[-1] not in ("0", "1"):
+        return None
+    head = _read_ref_hash(meta, ref)
+    if head is None:
+        return None
+    branch_cfg = cfg.get(("branch", branch), {})
+    remote_vals = branch_cfg.get("remote", [])
+    merge_vals = branch_cfg.get("merge", [])
+    remote = remote_vals[-1] if remote_vals else ""
+    merge = "\n".join(merge_vals)
+    if not remote and not merge:
+        remote, merge = "origin", ref
+    has_remotes = any(sec == "remote" and sub for sec, sub in cfg)
+    if pending_url and not has_remotes and remote == "origin" and merge == ref:
+        return Repo(path, branch, remote, branch, pending_url, head)
+    if (not remote or remote.startswith(("-", ".")) or not merge.startswith("refs/heads/")
+            or "\n" in merge or "\n" in remote):
+        raise Stop("请配置上游分支或 origin")
+    remote_cfg = cfg.get(("remote", remote))
+    if remote_cfg is None:
+        if not has_remotes and remote == "origin" and merge == ref:
+            raise NoRemote("请配置上游分支或 origin")
+        return None
+    if "mirror" in remote_cfg or "pushurl" in remote_cfg:
+        return None
+    urls = remote_cfg.get("url", [])
+    if len(urls) != 1 or not urls[0]:
+        return None
+    return Repo(path, branch, remote, merge[11:], urls[0], head)
+
+
 def inspect(path, *, pending_url=""):
     meta = path / ".git"
     if linked(path) or path.resolve() != path or linked(meta) or not meta.is_dir():
         raise Stop("子模块、关联工作树、链接或仓库已移动")
     if inside_worktree(path.parent):
         raise Stop("仓库位于关联工作树内，已忽略")
-    # 同一次查询中读取根目录前缀和 HEAD。尚无提交时 -q 返回 1，单独核对前缀。
-    info = run(path, "rev-parse", "--show-prefix", "--verify", "-q", "HEAD", optional=True)
-    prefix, _, head = info.rpartition("\n")
-    if prefix or (not info and run(path, "rev-parse", "--show-prefix")):
-        raise Stop("仓库根目录变更")
     for name in ("MERGE_HEAD", "rebase-apply", "rebase-merge", "CHERRY_PICK_HEAD",
                  "BISECT_START", "REVERT_HEAD", "sequencer", "index.lock"):
         if (meta / name).exists():
             if name == "MERGE_HEAD":
                 raise merge_issue(path)
             raise Stop(f"Git 操作未结束 · {name}")
+    fast = _inspect_fast(path, meta, pending_url=pending_url)
+    if fast is not None:
+        return fast
+    # 同一次查询中读取根目录前缀和 HEAD。尚无提交时 -q 返回 1，单独核对前缀。
+    info = run(path, "rev-parse", "--show-prefix", "--verify", "-q", "HEAD", optional=True)
+    prefix, _, head = info.rpartition("\n")
+    if prefix or (not info and run(path, "rev-parse", "--show-prefix")):
+        raise Stop("仓库根目录变更")
     ref = run(path, "symbolic-ref", "-q", "HEAD", optional=True)
     if not ref.startswith("refs/heads/"):
         raise Stop("游离 HEAD，请先切换到本地分支")

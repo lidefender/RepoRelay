@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import manifest
-from relay import Stop, batch, inspect, preview, preview_snapshot, publish, pull, run, save_snapshot, scan
+from relay import NoRemote, Stop, batch, inspect, preview, preview_snapshot, publish, pull, run, save_snapshot, scan
 
 
 class Local(unittest.TestCase):
@@ -62,6 +62,94 @@ class Local(unittest.TestCase):
         run(p, "remote", "set-url", "--add", "origin", "alias:other")
         with self.assertRaisesRegex(Stop, "多地址"):
             inspect(p)
+
+    def test_inspect_fast_path_skips_git_and_falls_back_on_complex_config(self):
+        p = self.a
+        # 使用不含反斜杠的远端地址，确保 Windows 与 macOS 均走快路径。
+        run(p, "remote", "set-url", "origin", "git@github.com:alice/fast.git")
+        with patch("relay.run", wraps=run) as calls:
+            unborn = inspect(p)
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual((unborn.branch, unborn.remote, unborn.target, unborn.url, unborn.head),
+                         ("main", "origin", "main", "git@github.com:alice/fast.git", ""))
+
+        # loose ref 提交
+        (p / "hello.txt").write_text("hi")
+        run(p, "add", "hello.txt")
+        run(p, "commit", "-m", "init")
+        expected_head = run(p, "rev-parse", "HEAD")
+        with patch("relay.run", wraps=run) as calls:
+            repo = inspect(p)
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(repo.head, expected_head)
+
+        # packed-refs 提交
+        run(p, "pack-refs", "--all")
+        loose = p / ".git" / "refs" / "heads" / "main"
+        if loose.exists():
+            loose.unlink()
+        with patch("relay.run", wraps=run) as calls:
+            packed = inspect(p)
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(packed, repo)
+
+        # 游离 HEAD 直接在快路径抛出
+        run(p, "checkout", "--detach", expected_head)
+        with patch("relay.run", wraps=run) as calls:
+            with self.assertRaisesRegex(Stop, "游离 HEAD"):
+                inspect(p)
+        self.assertEqual(calls.call_count, 0)
+        run(p, "checkout", "main")
+
+        # 无远端仓库零子进程抛 NoRemote / 返回 pending_url
+        bare_local = self.base / "no-remote"
+        bare_local.mkdir()
+        run(bare_local, "init", "-b", "main")
+        with patch("relay.run", wraps=run) as calls:
+            with self.assertRaises(NoRemote):
+                inspect(bare_local)
+        self.assertEqual(calls.call_count, 0)
+        with patch("relay.run", wraps=run) as calls:
+            pending = inspect(bare_local, pending_url="git@github.com:alice/new.git")
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(pending.url, "git@github.com:alice/new.git")
+
+        # local insteadOf、pushurl、mirror、多 url、includeIf、GIT_CONFIG_COUNT 均回退原生 git
+        run(p, "remote", "set-url", "origin", "alias:proj")
+        run(p, "config", "url.https://example.invalid/.insteadOf", "alias:")
+        with patch("relay.run", wraps=run) as calls:
+            fallback = inspect(p)
+        self.assertGreater(calls.call_count, 0)
+        self.assertEqual(fallback.url, "https://example.invalid/proj")
+        run(p, "config", "--remove-section", "url.https://example.invalid/")
+        run(p, "remote", "set-url", "origin", repo.url)
+
+        extra_cfg = self.base / "extra.gitconfig"
+        extra_cfg.write_text("[user]\n name = x\n", encoding="utf-8")
+        global_cfg = Path(os.environ["GIT_CONFIG_GLOBAL"])
+        old_global = global_cfg.read_text(encoding="utf-8")
+        try:
+            global_cfg.write_text(
+                old_global + f'[includeIf "gitdir:{p.as_posix()}/"]\n path = {extra_cfg.as_posix()}\n',
+                encoding="utf-8",
+            )
+            with patch("relay.run", wraps=run) as calls:
+                self.assertEqual(inspect(p), repo)
+            self.assertGreater(calls.call_count, 0)
+        finally:
+            global_cfg.write_text(old_global, encoding="utf-8")
+
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="false"):
+            with patch("relay.run", wraps=run) as calls:
+                self.assertEqual(inspect(p), repo)
+            self.assertGreater(calls.call_count, 0)
+
+        run(p, "config", "remote.origin.pushurl", "https://push.invalid/proj")
+        with patch("relay.run", wraps=run) as calls:
+            with self.assertRaisesRegex(Stop, "推拉地址"):
+                inspect(p)
+        self.assertGreater(calls.call_count, 0)
+        run(p, "config", "--unset", "remote.origin.pushurl")
 
     def test_clean_preview_uses_live_remote_without_copying_index(self):
         self.pair()
@@ -759,3 +847,66 @@ class Local(unittest.TestCase):
         run(self.b, "add", "extra.txt")
         with self.assertRaisesRegex(Stop, "暂存区变化"):
             publish(plan, [], "", "sync", sync=True, take_snapshot=False)
+
+    def test_open_in_vscode_and_safe_abort_merge(self):
+        from relay import MergeConflict, open_in_vscode, safe_abort_merge
+
+        self.pair()
+        # open_in_vscode：含空格中文目录，无 shell=True；缺失时抛中文 Stop
+        spaced = self.base / "中文 目录"
+        spaced.mkdir()
+        with patch("relay._find_vscode_command", return_value=["/usr/local/bin/code"]), \
+                patch("relay.subprocess.Popen") as popen:
+            open_in_vscode(spaced)
+            popen.assert_called_once()
+            args, kwargs = popen.call_args
+            self.assertEqual(args[0], ["/usr/local/bin/code", str(spaced)])
+            self.assertNotIn("shell", kwargs)
+
+        with patch("relay._find_vscode_command", return_value=None):
+            with self.assertRaisesRegex(Stop, "未检测到 VS Code"):
+                open_in_vscode(spaced)
+
+        # 无 MERGE_HEAD 时拒绝放弃合并
+        with self.assertRaisesRegex(Stop, "不在合并冲突状态"):
+            safe_abort_merge(self.b)
+
+        # 构造分叉冲突 + 未跟踪文件 + 已忽略文件 + 非冲突跟踪文件 + 新暂存文件 + 冲突手工编辑
+        (self.b / ".gitignore").write_text("ignored.log\n", encoding="utf-8")
+        (self.b / "keep.txt").write_text("base-keep\n", encoding="utf-8")
+        run(self.b, "add", ".gitignore", "keep.txt")
+        run(self.b, "commit", "-m", "add base files")
+        self.send(self.b)
+        run(self.a, "pull", "--ff-only")
+
+        (self.a / "a.txt").write_text("remote-change\n", encoding="utf-8")
+        self.send(self.a)
+
+        (self.b / "a.txt").write_text("local-change\n", encoding="utf-8")
+        (self.b / "untracked.txt").write_text("keep-untracked\n", encoding="utf-8")
+        (self.b / "ignored.log").write_text("keep-ignored\n", encoding="utf-8")
+        with self.assertRaises(MergeConflict):
+            pull(inspect(self.b), [])
+        snap_head = run(self.b, "rev-parse", "HEAD")
+
+        # 冲突后手工修改冲突文件、修改非冲突跟踪文件、并新暂存一个文件
+        (self.b / "a.txt").write_text("manual-conflict-edit\n", encoding="utf-8")
+        (self.b / "keep.txt").write_text("keep-dirty-uncommitted\n", encoding="utf-8")
+        (self.b / "new_staged.txt").write_text("staged-during-conflict\n", encoding="utf-8")
+        run(self.b, "add", "new_staged.txt")
+
+        res = safe_abort_merge(self.b)
+        self.assertEqual(res.head, snap_head)
+        self.assertFalse((self.b / ".git/MERGE_HEAD").exists())
+        # 本地快照、未跟踪、已忽略、非冲突修改及新暂存文件全部保留
+        self.assertEqual((self.b / "untracked.txt").read_text(encoding="utf-8"), "keep-untracked\n")
+        self.assertEqual((self.b / "ignored.log").read_text(encoding="utf-8"), "keep-ignored\n")
+        self.assertEqual((self.b / "keep.txt").read_text(encoding="utf-8"), "keep-dirty-uncommitted\n")
+        self.assertEqual((self.b / "new_staged.txt").read_text(encoding="utf-8"), "staged-during-conflict\n")
+        # keep.txt 本身已被 git merge --abort 保留，new_staged.txt 由安全备份自动恢复
+        self.assertIn("new_staged.txt", res.restored)
+        self.assertIn("keep.txt", res.backed_up)
+        # 冲突文件回到本地快照内容，手工编辑已安全备份在 .git/reporelay-merge-backup-*
+        self.assertEqual((self.b / "a.txt").read_text(encoding="utf-8"), "local-change\n")
+        self.assertIsNotNone(res.backup_dir)
+        self.assertEqual((res.backup_dir / "a.txt").read_text(encoding="utf-8"), "manual-conflict-edit\n")

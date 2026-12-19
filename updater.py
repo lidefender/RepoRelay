@@ -22,6 +22,7 @@ from pathlib import Path
 from relay import Stop
 from version import APP_VERSION, RELEASE_MANIFEST_URL, REPO_SLUG
 
+EXE_NAME = "syntecRepoRelay.exe"
 ALLOWED_ASSET_PREFIX = f"https://github.com/{REPO_SLUG}/releases/"
 ALLOWED_REDIRECT_HOSTS = {"github.com"}
 
@@ -178,12 +179,12 @@ def download_update(release, *, progress=None, timeout=60):
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    if (extract_dir / "RepoRelay" / "RepoRelay.exe").is_file():
+    if (extract_dir / "RepoRelay" / EXE_NAME).is_file():
         return extract_dir / "RepoRelay", staging
-    if (extract_dir / "RepoRelay.exe").is_file():
+    if (extract_dir / EXE_NAME).is_file():
         return extract_dir, staging
     shutil.rmtree(staging, ignore_errors=True)
-    raise Stop("更新包中未找到 RepoRelay.exe")
+    raise Stop(f"更新包中未找到 {EXE_NAME}")
 
 
 def _dir_writable(path):
@@ -201,14 +202,14 @@ def self_update_target():
     if os.name != "nt":
         return None, "仅 Windows 客户端支持原地自动更新"
     if not getattr(sys, "frozen", False):
-        return None, "当前以源码方式运行，请通过 git pull 更新源码，或使用打包版 RepoRelay.exe"
+        return None, f"当前以源码方式运行，请通过 git pull 更新源码，或使用打包版 {EXE_NAME}"
     app_dir = Path(sys.executable).resolve().parent
     if not _dir_writable(app_dir):
         return None, f"程序目录没有写入权限（{app_dir}），请移到可写目录或手动下载覆盖"
     return app_dir, ""
 
 
-def build_windows_updater_script(parent_pid, source_dir, target_dir, staging_dir, exe_name="RepoRelay.exe", *, relaunch=True):
+def build_windows_updater_script(parent_pid, source_dir, target_dir, staging_dir, exe_name=EXE_NAME, *, relaunch=True):
     exe_path = Path(target_dir) / exe_name
     log_path = Path(staging_dir).parent / "reporelay-update.log"
     relaunch_line = 'start "" /D "%REPORELAY_DST%" "%REPORELAY_EXE%"\r\n' if relaunch else ""

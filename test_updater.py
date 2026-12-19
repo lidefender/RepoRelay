@@ -75,7 +75,7 @@ class UpdaterTests(unittest.TestCase):
     def test_download_verifies_sha256_and_blocks_zip_slip(self):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as zf:
-            zf.writestr("RepoRelay/RepoRelay.exe", b"exe-bytes")
+            zf.writestr(f"RepoRelay/{updater.EXE_NAME}", b"exe-bytes")
             zf.writestr("RepoRelay/_internal/github_known_hosts", b"hosts")
         valid_bytes = buf.getvalue()
         digest = hashlib.sha256(valid_bytes).hexdigest()
@@ -98,7 +98,7 @@ class UpdaterTests(unittest.TestCase):
                 good_release, progress=lambda got, total: seen.append((got, total))
             )
         self.addCleanup(lambda: __import__("shutil").rmtree(staging, ignore_errors=True))
-        self.assertTrue((pkg_dir / "RepoRelay.exe").is_file())
+        self.assertTrue((pkg_dir / updater.EXE_NAME).is_file())
         self.assertTrue(seen and seen[-1][0] == len(valid_bytes))
 
         slip = io.BytesIO()
@@ -124,6 +124,7 @@ class UpdaterTests(unittest.TestCase):
             self.assertTrue(script.is_file())
             self.assertEqual(cmd[:3], ["cmd.exe", "/d", "/c"])
             self.assertEqual(env["REPORELAY_PID"], "42")
+            self.assertTrue(env["REPORELAY_EXE"].endswith(updater.EXE_NAME))
             self.assertIn("robocopy", script.read_text(encoding="ascii"))
 
             meipass = staging / "bundle"
@@ -140,9 +141,9 @@ class UpdaterTests(unittest.TestCase):
             target = root / "软件目录"
             (source / "_internal").mkdir(parents=True)
             (target / "_internal").mkdir(parents=True)
-            (source / "RepoRelay.exe").write_bytes(b"new-exe")
+            (source / updater.EXE_NAME).write_bytes(b"new-exe")
             (source / "_internal" / "new.dll").write_bytes(b"new-dll")
-            (target / "RepoRelay.exe").write_bytes(b"old-exe")
+            (target / updater.EXE_NAME).write_bytes(b"old-exe")
             (target / "_internal" / "stale.dll").write_bytes(b"old-dll")
             (target / "user-notes.txt").write_text("keep", encoding="utf-8")
 
@@ -160,7 +161,7 @@ class UpdaterTests(unittest.TestCase):
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
-            self.assertEqual((target / "RepoRelay.exe").read_bytes(), b"new-exe")
+            self.assertEqual((target / updater.EXE_NAME).read_bytes(), b"new-exe")
             self.assertTrue((target / "_internal" / "new.dll").is_file())
             self.assertFalse((target / "_internal" / "stale.dll").exists())
             self.assertEqual((target / "user-notes.txt").read_text(encoding="utf-8"), "keep")

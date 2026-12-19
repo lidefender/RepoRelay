@@ -13,6 +13,10 @@ from pathlib import Path
 from version import APP_VERSION, REPO_SLUG
 
 
+EXE_BASENAME = "syntecRepoRelay"
+PACKAGE_DIR = "RepoRelay"
+
+
 def build(tag=None, notes=""):
     root = Path(__file__).resolve().parent
     dist_dir = root / "dist"
@@ -26,15 +30,18 @@ def build(tag=None, notes=""):
         "--clean",
         "--windowed",
         "--onedir",
-        "--name", "RepoRelay",
+        "--name", EXE_BASENAME,
         "--add-data", f"github_known_hosts{os.pathsep}.",
         "--add-data", f"lidefender-code.json{os.pathsep}.",
         "app.py",
     ]
     subprocess.run(cmd, cwd=root, check=True)
 
-    app_dir = dist_dir / "RepoRelay"
-    exe_name = "RepoRelay.exe" if os.name == "nt" else "RepoRelay"
+    built_dir = dist_dir / EXE_BASENAME
+    app_dir = dist_dir / PACKAGE_DIR
+    if built_dir != app_dir:
+        built_dir.rename(app_dir)
+    exe_name = f"{EXE_BASENAME}.exe" if os.name == "nt" else EXE_BASENAME
     if not (app_dir / exe_name).is_file():
         raise FileNotFoundError(f"打包结果缺少 {app_dir / exe_name}")
 
