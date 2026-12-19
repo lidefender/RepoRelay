@@ -255,6 +255,9 @@ class Window(QMainWindow):
         repo_menu.addAction("项目建仓…", self.make_project)
         self.match_action = repo_menu.addAction("匹配 code 子仓库…", self.match_code)
         repo_menu.addSeparator()
+        repo_menu.addAction("选择地址清单 JSON…", self.choose_catalog_file)
+        self.reset_catalog_action = repo_menu.addAction("恢复默认清单位置", self.reset_catalog_file)
+        self.reset_catalog_action.setEnabled(False)
         repo_menu.addAction("导出清单…", self.save_manifest)
         repo_menu.addAction("从清单恢复…", self.load_manifest)
         self.restore_action = repo_menu.addAction("恢复缺失仓库…", self.restore_missing)
@@ -302,6 +305,7 @@ class Window(QMainWindow):
         self.catalog_bar.hide()
         self.match_action.setVisible(True)
         self.restore_action.setEnabled(False)
+        self.reset_catalog_action.setEnabled(False)
         self.book = None
         self.missing.clear()
         self.catalog_rows.clear()
@@ -321,6 +325,48 @@ class Window(QMainWindow):
     def extra_key(self):
         return "extra_v1/" + hashlib.sha256(str(self.root).encode()).hexdigest()
 
+    def catalog_key(self):
+        return "catalog_file_v1/" + hashlib.sha256(str(self.root).encode()).hexdigest()
+
+    def catalog_file(self):
+        if not self.root:
+            return None
+        custom = self.settings.value(self.catalog_key(), "")
+        return Path(custom) if custom else self.root / catalog.FILENAME
+
+    def has_custom_catalog(self):
+        return bool(self.root and self.settings.value(self.catalog_key(), ""))
+
+    def choose_catalog_file(self):
+        if not self.root:
+            return self.warn("请先选择并扫描工作目录")
+        current = self.catalog_file()
+        raw = QFileDialog.getOpenFileName(
+            self, "选择地址清单 JSON", str(current.parent if current else self.root), "JSON (*.json)")[0]
+        if not raw:
+            return
+        chosen = Path(raw).resolve()
+        try:
+            book = catalog.load(chosen)
+            if book is None:
+                raise Stop("所选清单文件不存在")
+        except (Stop, OSError, ValueError) as exc:
+            return self.warn(f"地址清单无效 · {exc}")
+        self.settings.setValue(self.catalog_key(), str(chosen))
+        self.settings.sync()
+        self.reset_catalog_action.setEnabled(True)
+        self.log(f"已切换地址清单位置 · {chosen}")
+        self.rescan(unchecked=set(self.rows).difference(self.selected()))
+
+    def reset_catalog_file(self):
+        if not self.root:
+            return
+        self.settings.remove(self.catalog_key())
+        self.settings.sync()
+        self.reset_catalog_action.setEnabled(False)
+        self.log(f"已恢复默认地址清单位置 · {self.root / catalog.FILENAME}")
+        self.rescan(unchecked=set(self.rows).difference(self.selected()))
+
     def save_extras(self):
         self.settings.setValue(self.extra_key(), json.dumps(sorted(map(str, self.extras))))
         self.settings.sync()
@@ -331,6 +377,9 @@ class Window(QMainWindow):
             return
         self.log(f"【{self.name(path)}】已从当前列表移除，磁盘文件保留")
         self.extras.discard(path)
+        if self.book and any(e.location == "external" and e.target(self.root) == path for e in self.book.entries):
+            self.ignored.add(path)
+            self.settings.setValue(self.ignored_key(), json.dumps(sorted(map(str, self.ignored))))
         self.save_extras()
 
     def install_remove(self, row, path):
@@ -405,7 +454,7 @@ class Window(QMainWindow):
         for repo in self.repos.values():
             self.install_menu(repo)
         for path, entry in self.missing.items():
-            self.install_account(self.catalog_rows[path], path, entry.url)
+            self.install_account(self.catalog_rows[path], path if isinstance(path, Path) else self.root, entry.url)
 
     def install_menu(self, repo):
         self.install_account(self.rows[repo.path], repo.path, repo.url)
@@ -577,10 +626,12 @@ class Window(QMainWindow):
             return
         self.root = Path(raw).resolve()
         self.settings.setValue("root", str(self.root))
-        self.ignored = {Path(p) for p in json.loads(self.settings.value(self.ignored_key(), "[]"))
-                        if Path(p).is_relative_to(self.root) or Path(p) == self.root.parent / catalog.SIBLING}
+        self.ignored = {Path(p) for p in json.loads(self.settings.value(self.ignored_key(), "[]"))}
         self.extras = {Path(p) for p in json.loads(self.settings.value(self.extra_key(), "[]"))
                        if not Path(p).is_relative_to(self.root) and not self.root.is_relative_to(Path(p))}
+        custom_catalog = self.has_custom_catalog()
+        target_catalog = self.catalog_file()
+        self.reset_catalog_action.setEnabled(custom_catalog)
         self.update_ignored()
         reports = []
         def task(emit):
@@ -648,21 +699,47 @@ class Window(QMainWindow):
                   workers=LOCAL_WORKERS)
             mapped = set()
             try:
-                book = catalog.load(self.root / catalog.FILENAME)
-                if self.root not in self.ignored:
+                book = catalog.load(target_catalog)
+                if custom_catalog and book is None:
+                    reports.append((None, f"自定义清单不存在 · {target_catalog}", {}))
+                if self.root not in self.ignored and (book is not None or not custom_catalog):
                     try:
-                        book, messages = catalog.discover(self.root, book, discovered)
+                        book, messages = catalog.discover(self.root, book, discovered, file=target_catalog)
                         for message in messages:
                             emit(None, message)
                     except (OSError, Stop) as exc:
                         emit(None, f"自动登记失败 · {exc}")
-                        book = catalog.load(self.root / catalog.FILENAME)
+                        book = catalog.load(target_catalog)
                 if book:
-                    statuses = catalog.assess(self.root, book, self.ignored)
-                    mapped = {e.target(self.root) for e in statuses}
-                    reports.append((book, statuses))
+                    overrides = {}
+                    for entry in book.entries:
+                        if entry.location != "external":
+                            continue
+                        for p, repo in discovered.items():
+                            if not p.is_relative_to(self.root) and manifest.same_remote(repo.url, entry.url):
+                                overrides[entry] = p
+                                break
+                        else:
+                            rel_target = entry.target(self.root)
+                            if (rel_target is not None and rel_target not in self.ignored
+                                    and rel_target.is_dir() and not linked(rel_target)
+                                    and (rel_target / ".git").is_dir() and not linked(rel_target / ".git")):
+                                try:
+                                    rel_repo = inspect(rel_target)
+                                    if manifest.same_remote(rel_repo.url, entry.url):
+                                        self.extra_owners[rel_target] = rel_target
+                                        discovered[rel_target] = rel_repo
+                                        self.boundaries.append(rel_target)
+                                        overrides[entry] = rel_target
+                                        emit(rel_target, rel_repo)
+                                except (Stop, OSError):
+                                    pass
+                    statuses = catalog.assess(self.root, book, self.ignored, overrides=overrides)
+                    mapped = {e.target(self.root, overrides) for e in statuses
+                              if e.target(self.root, overrides) is not None}
+                    reports.append((book, statuses, overrides))
             except (OSError, Stop) as exc:
-                reports.append((None, str(exc)))
+                reports.append((None, str(exc), {}))
             for folder in folders:
                 if folder.path not in mapped and folder.path not in self.ignored:
                     emit(folder.path, folder)
@@ -676,21 +753,27 @@ class Window(QMainWindow):
                     self.table.item(self.rows[path], 0).setCheckState(Qt.Unchecked)
         self.start("扫描", task, after=done)
 
-    def display_catalog(self, book, statuses):
+    def display_catalog(self, book, statuses, overrides=None):
         self.book = book
         self.catalog_bar.show()
         self.restore_button.setVisible(False)
+        active_file = self.catalog_file()
+        display_file = active_file.name if active_file else catalog.FILENAME
+        if self.has_custom_catalog():
+            display_file += "（自定义）"
         if book is None:
-            self.catalog_label.setText(f"{catalog.FILENAME}  ·  格式异常，请查看操作记录")
-            self.log(f"未加载 {catalog.FILENAME} · {statuses}")
+            reason = "文件不存在" if (isinstance(statuses, str) and "不存在" in statuses) else "格式异常"
+            self.catalog_label.setText(f"{display_file}  ·  {reason}，请查看操作记录")
+            self.catalog_label.setToolTip(str(active_file) if active_file else "")
+            self.log(f"未加载 {active_file} · {statuses}")
             return
         self.match_action.setVisible(False)
         matched, conflicts = 0, 0
         for entry, state in statuses.items():
-            path = entry.target(self.root)
-            if any(path == wt or wt in path.parents for wt in self.worktrees):
+            path = entry.target(self.root, overrides)
+            if path is not None and any(path == wt or wt in path.parents for wt in self.worktrees):
                 continue
-            if path in self.rows:
+            if path is not None and path in self.rows:
                 row = self.rows[path]
                 if path not in self.repos:
                     conflicts += 1
@@ -708,17 +791,23 @@ class Window(QMainWindow):
             else:
                 row = self.table.rowCount()
                 self.table.insertRow(row)
-                self.catalog_rows[path] = row
-                self.install_ignore(row, path)
-                for col, text in enumerate([self.name(path), "—", entry.slug.split("/", 1)[1],
+                row_key = path if path is not None else entry
+                self.catalog_rows[row_key] = row
+                if path is not None:
+                    self.install_ignore(row, path)
+                label_name = (self.name(path) if path is not None
+                              else f"外部 / {entry.name}（未指定位置）")
+                tip_path = (f"{entry.relative} → {path}" if entry.location == "external" and entry.relative and path is not None
+                            else str(path) if path is not None else "点击克隆时可手动选择本地目录")
+                for col, text in enumerate([label_name, "—", entry.slug.split("/", 1)[1],
                                             entry.slug.split("/", 1)[0], state]):
                     item = QTableWidgetItem(text)
                     item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                    item.setToolTip(str(path) if col == 0 else entry.url)
+                    item.setToolTip(tip_path if col == 0 else entry.url)
                     self.table.setItem(row, col, item)
                 if state == catalog.MISSING:
-                    self.missing[path] = entry
-                    self.install_account(row, path, entry.url)
+                    self.missing[row_key] = entry
+                    self.install_account(row, path if path is not None else self.root, entry.url)
                     self.table.setCellWidget(row, 1, button("克隆", lambda _=False, e=entry:
                         self.choose_restore(book, [e], single=True)))
                     state += f" · {entry.slug.split('/', 1)[0]}"
@@ -732,8 +821,10 @@ class Window(QMainWindow):
             if state.startswith("需要核对"):
                 conflicts += 1
                 cell.setForeground(Qt.darkRed)
-                self.log(f"【{self.name(path)}】{state} · 清单目标 {entry.url}")
-        self.catalog_label.setText(f"{catalog.FILENAME}   ·   已关联 {matched}   ·   本地缺失 {len(self.missing)}   ·   需核对 {conflicts}")
+                label_err = self.name(path) if path is not None else f"外部 / {entry.name}"
+                self.log(f"【{label_err}】{state} · 清单目标 {entry.url}")
+        self.catalog_label.setText(f"{display_file}   ·   已关联 {matched}   ·   本地缺失 {len(self.missing)}   ·   需核对 {conflicts}")
+        self.catalog_label.setToolTip(str(book.file))
         self.restore_button.setVisible(bool(self.missing))
         self.restore_button.setText(f"恢复缺失仓库 ({len(self.missing)})")
         self.restore_action.setEnabled(bool(self.missing))
@@ -747,21 +838,29 @@ class Window(QMainWindow):
         self.choose_restore(self.book, list(self.missing.values()))
 
     def choose_restore(self, book, entries, *, single=False):
-        entries = [e for e in entries if e.target(self.root) not in self.ignored]
+        entries = [e for e in entries if e.target(self.root) is None or e.target(self.root) not in self.ignored]
         if not entries:
             return self.warn("没有可恢复的仓库，请核对目录和清单")
-        selected = project_ui.catalog_choices(self, entries, single=single)
-        if not selected:
+        picked = project_ui.catalog_choices(self, entries, single=single, return_targets=True)
+        if not picked:
             return
-        keys = {e: self.accounts.identity(e.target(self.root), e.url, choice)
+        selected, target_overrides = picked
+        keys = {e: self.accounts.identity(target_overrides[e], e.url, choice)
                 for e, choice in selected.items()}
         def restored():
+            extras_changed = False
             for e, choice in selected.items():
-                path = e.target(self.root)
+                path = target_overrides[e]
                 if isinstance(self.events.get(path), str):
                     self.accounts.bind(path, e.url, choice)
+                    if e.location == "external" and not path.is_relative_to(self.root) and path not in self.extras:
+                        self.extras.add(path)
+                        extras_changed = True
+            if extras_changed:
+                self.settings.setValue(self.extra_key(), json.dumps(sorted(map(str, self.extras))))
+                self.settings.sync()
             self.rescan()
-        self.start("恢复", lambda emit: catalog.restore(self.root, book, keys, emit),
+        self.start("恢复", lambda emit: catalog.restore(self.root, book, keys, emit, target_overrides=target_overrides),
                    len(keys), restored)
 
     def operate(self, title, fn, paths=None, identities=None):
@@ -1063,16 +1162,16 @@ class Window(QMainWindow):
         if project.create:
             lines.insert(2, "可见性 · " + ("公开仓库（所有人可见）" if project.visibility == "public" else "私有仓库"))
         root_repo = self.repos.get(self.root)
-        record = (repo.path.is_relative_to(self.root)
-                  and (self.book is not None or (root_repo and manifest.same_remote(
-                      root_repo.url, "git@github.com:lidefender/code.git"))))
+        record = (self.book is not None or (root_repo and manifest.same_remote(
+            root_repo.url, "git@github.com:lidefender/code.git")))
         try:
             catalog.slug_for(repo.url)
         except Stop:
             record = False
         expected = self.book.raw if self.book else None
+        catalog_target = self.catalog_file()
         if record:
-            lines.append(f"发布核验后登记到 {catalog.FILENAME}，不自动提交或推送清单。")
+            lines.append(f"发布核验后登记到 {catalog_target.name}，不自动提交或推送清单。")
         if parent and (parent.tracked or not parent.ignored):
             lines.append(f"推送成功后将单独询问是否移交父仓，涉及 {len(parent.tracked)} 个跟踪文件。")
         lines.extend(f"{op}  {n!r}" for n, op in plan.changes)
@@ -1093,7 +1192,7 @@ class Window(QMainWindow):
             note = ""
             if record:
                 try:
-                    note = catalog.register(self.root, published, expected)
+                    note = catalog.register(self.root, published, expected, file=catalog_target)
                 except (OSError, Stop, ValueError) as exc:
                     note = f"子仓已发布，清单登记失败 · {exc}"
             return published, note
@@ -1129,8 +1228,10 @@ class Window(QMainWindow):
         file = QFileDialog.getSaveFileName(self, "保存到工作目录外", "repos.json", "JSON (*.json)")[0]
         if file:
             destination = Path(file)
-            if destination.resolve().name.casefold() == catalog.FILENAME.casefold():
-                return self.warn("此文件名保留给工作区地址清单，请将分支清单另存为 repos.json。")
+            active = self.catalog_file()
+            if (destination.resolve().name.casefold() == catalog.FILENAME.casefold()
+                    or (active is not None and destination.resolve() == active.resolve())):
+                return self.warn("此文件保留给工作区地址清单，请将分支清单另存为 repos.json。")
             destination.write_text(text, encoding="utf-8")
             self.log("已导出仓库清单 · " + file)
 

@@ -24,10 +24,17 @@
       "locations": {
         "type": "object",
         "properties": {
-          "code": {"enum": ["root", "child"]},
-          "新代基础知识": {"enum": ["sibling", "child"]}
+          "code": {"enum": ["root", "child", "external"]},
+          "新代基础知识": {"enum": ["sibling", "child", "external"]}
         },
-        "additionalProperties": {"const": "child"}
+        "additionalProperties": {"enum": ["child", "external"]}
+      },
+      "relative": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^[.][.](?:/(?!$)(?:[.][.]|[^/\\\\:]+))*$"
+        }
       }
     }
   }

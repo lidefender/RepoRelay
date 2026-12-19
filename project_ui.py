@@ -212,36 +212,108 @@ def restore_choices(parent, entries):
         return {rel: menu.currentData() for rel, menu in menus.items()}
 
 
-def catalog_choices(parent, entries, *, single=False):
+def catalog_choices(parent, entries, *, single=False, return_targets=False):
+    has_external = any(e.location == "external" for e in entries)
+    extra_hint = "标有「外部」的项目可选遵循相对位置或手动指定本地目录。" if has_external else ""
     dlg, layout = dialog(parent, "恢复缺失仓库",
-        f"工作目录  {parent.root}\n勾选要克隆的仓库，使用远端默认分支。标有「同级」的目录会放在工作目录外。")
-    dlg.resize(1010, 600)
+        f"工作目录  {parent.root}\n勾选要克隆的仓库，使用远端默认分支。标有「同级」的目录会放在工作目录外。{extra_hint}")
+    dlg.resize(1120 if has_external else 1010, 600)
     if any(e.location == "sibling" for e in entries):
         outside = QLabel(f"同级目录  {next(e.target(parent.root) for e in entries if e.location == 'sibling')}")
         outside.setTextFormat(Qt.PlainText)
         outside.setWordWrap(True)
         layout.addWidget(outside)
-    table = QTableWidget(len(entries), 3)
+    cols = ["目标目录", "本地位置", "GitHub 仓库", "本机凭证"] if has_external else ["目标目录", "GitHub 仓库", "本机凭证"]
+    table = QTableWidget(len(entries), len(cols))
     table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-    table.setHorizontalHeaderLabels(["目标目录", "GitHub 仓库", "本机凭证"])
+    table.setHorizontalHeaderLabels(cols)
     table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-    table.setColumnWidth(1, 345)
-    table.setColumnWidth(2, 210)
+    if has_external:
+        table.setColumnWidth(1, 240)
+        table.setColumnWidth(2, 300)
+        table.setColumnWidth(3, 190)
+    else:
+        table.setColumnWidth(1, 345)
+        table.setColumnWidth(2, 210)
     table.verticalHeader().setDefaultSectionSize(38)
     menus = {}
+    target_map = {}
+    repo_col = 2 if has_external else 1
+    cred_col = 3 if has_external else 2
+
+    def display_name(entry, path):
+        if path is not None:
+            return parent.name(path)
+        return f"外部 / {entry.name}（未指定位置）"
+
     for i, entry in enumerate(entries):
         path = entry.target(parent.root)
-        name = parent.name(path)
+        target_map[entry] = path
+        name = display_name(entry, path)
         cell = QTableWidgetItem(name)
-        cell.setToolTip(str(path))
-        cell.setCheckState(Qt.Checked if single or entry.location != "sibling" else Qt.Unchecked)
+        cell.setToolTip(str(path) if path is not None else "请点击「本地位置」选择存放目录")
+        default_checked = single or (entry.location != "sibling" and path is not None)
+        cell.setCheckState(Qt.Checked if default_checked else Qt.Unchecked)
         table.setItem(i, 0, cell)
+        if has_external:
+            if entry.location == "external":
+                loc_menu = QComboBox()
+                if entry.relative:
+                    loc_menu.addItem(f"遵循相对位置 ({entry.relative})", "relative")
+                    loc_menu.addItem("手动指定位置…", "manual")
+                else:
+                    loc_menu.addItem("手动指定位置…", "manual")
+
+                def bind_location(box=loc_menu, e=entry, item_cell=cell):
+                    def on_activated(idx):
+                        if box.itemData(idx) == "relative":
+                            rel_target = e.target(parent.root)
+                            target_map[e] = rel_target
+                            item_cell.setText(display_name(e, rel_target))
+                            item_cell.setToolTip(str(rel_target))
+                            return
+                        raw = QFileDialog.getExistingDirectory(
+                            dlg, f"选择 {e.slug} 的本地存放目录", str(parent.root.parent),
+                            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
+                        if not raw:
+                            if e.relative:
+                                box.blockSignals(True)
+                                box.setCurrentIndex(0)
+                                box.blockSignals(False)
+                                rel_target = e.target(parent.root)
+                                target_map[e] = rel_target
+                                item_cell.setText(display_name(e, rel_target))
+                                item_cell.setToolTip(str(rel_target))
+                            return
+                        picked = Path(raw).resolve()
+                        if picked == parent.root or parent.root.is_relative_to(picked):
+                            parent.warn("不能选择工作目录或其上级目录")
+                            if e.relative and target_map[e] == e.target(parent.root):
+                                box.blockSignals(True)
+                                box.setCurrentIndex(0)
+                                box.blockSignals(False)
+                            return
+                        target_map[e] = picked
+                        box.setItemText(idx, f"手动：{picked}")
+                        box.setToolTip(str(picked))
+                        item_cell.setText(display_name(e, picked))
+                        item_cell.setToolTip(str(picked))
+                        item_cell.setCheckState(Qt.Checked)
+                        update()
+                    box.activated.connect(on_activated)
+
+                bind_location()
+                table.setCellWidget(i, 1, loc_menu)
+            else:
+                loc_item = QTableWidgetItem("工作目录同级" if entry.location == "sibling" else "工作目录内")
+                loc_item.setToolTip(str(path) if path else "")
+                table.setItem(i, 1, loc_item)
         remote = QTableWidgetItem(entry.slug)
         remote.setToolTip(entry.url)
-        table.setItem(i, 1, remote)
-        menu = account_menu(parent.accounts, path, entry.url)
+        table.setItem(i, repo_col, remote)
+        menu = account_menu(parent.accounts, path or parent.root, entry.url)
         menus[entry] = menu
-        table.setCellWidget(i, 2, menu)
+        table.setCellWidget(i, cred_col, menu)
     layout.addWidget(table)
     controls = QHBoxLayout()
     selected = QLabel()
@@ -267,8 +339,16 @@ def catalog_choices(parent, entries, *, single=False):
         selected.setText(f"已选 {n} / {len(entries)}")
     table.itemChanged.connect(update)
     update()
-    if dlg.exec():
-        return choices()
+    while dlg.exec():
+        picked_keys = choices()
+        missing_loc = [e for e in picked_keys if target_map.get(e) is None]
+        if missing_loc:
+            parent.warn(f"请先为 {missing_loc[0].slug} 手动指定本地存放目录")
+            continue
+        if return_targets:
+            picked_targets = {e: target_map[e] for e in picked_keys}
+            return picked_keys, picked_targets
+        return picked_keys
 
 
 def ignored_projects(parent, paths):

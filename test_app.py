@@ -671,3 +671,92 @@ class Desktop(unittest.TestCase):
         snap_text = dlg.call_args.args[3]
         self.assertLess(snap_text.index("【f_change】"), snap_text.index("【c_error】"))
         self.assertLess(snap_text.index("【c_error】"), snap_text.index("【a_clean】"))
+
+    def test_external_catalog_discover_and_restore_choices(self):
+        import json
+        import catalog
+        import project_ui
+        from PySide6.QtWidgets import QComboBox
+        file = self.root / catalog.FILENAME
+        file.write_text(json.dumps({
+            "alice": {
+                "repositories": {
+                    "ext-rel": "https://github.com/alice/ext-rel",
+                    "ext-cross": "https://github.com/alice/ext-cross",
+                },
+                "locations": {
+                    "ext-rel": "external",
+                    "ext-cross": "external",
+                },
+                "relative": {
+                    "ext-rel": "../ext-rel",
+                },
+            }
+        }))
+        ext_live = self.base / "myagent"
+        run(self.base, "init", "-b", "main", str(ext_live))
+        run(ext_live, "remote", "add", "origin", "https://github.com/alice/myagent")
+        self.w.rescan()
+        self.wait()
+        self.w.add_external_path(ext_live)
+        self.wait()
+        data = json.loads(file.read_text(encoding="utf-8"))
+        self.assertEqual(data["alice"]["locations"]["myagent"], "external")
+        self.assertEqual(data["alice"]["relative"]["myagent"], "../myagent")
+
+        book = catalog.load(file)
+        entries = [e for e in book.entries if e.name in ("ext-rel", "ext-cross")]
+        manual_path = self.base / "manual-cross"
+        def pick_manual(dlg):
+            combos = dlg.findChildren(QComboBox)
+            # ext-rel default relative, ext-cross pick manual
+            rel_box = next(c for c in combos if c.count() >= 2 and "遵循相对位置" in c.itemText(0))
+            self.assertIn("../ext-rel", rel_box.itemText(0))
+            cross_box = next(c for c in combos if c.count() >= 1 and c.itemText(0) == "手动指定位置…")
+            cross_box.activated.emit(0)
+        with patch("project_ui.QFileDialog.getExistingDirectory", return_value=str(manual_path)):
+            self.dialog_click("开始克隆", pick_manual)
+            keys, targets = project_ui.catalog_choices(self.w, entries, return_targets=True)
+        rel_entry = next(e for e in entries if e.name == "ext-rel")
+        cross_entry = next(e for e in entries if e.name == "ext-cross")
+        self.assertEqual(targets[rel_entry], self.base / "ext-rel")
+        self.assertEqual(targets[cross_entry], manual_path)
+        self.assertIn(rel_entry, keys)
+        self.assertIn(cross_entry, keys)
+
+    def test_custom_catalog_file_selection_and_reset(self):
+        import json
+        import catalog
+        custom_dir = self.base / "shared"
+        custom_dir.mkdir()
+        custom_file = custom_dir / "custom-repos.json"
+        custom_file.write_text(json.dumps({
+            "alice": {"repositories": {"demo": "https://github.com/alice/demo"}}
+        }), encoding="utf-8")
+        run(self.p, "remote", "set-url", "origin", "https://github.com/alice/project-one")
+        self.w.rescan()
+        self.wait()
+
+        repo_actions = {a.text(): a for a in self.w.menuBar().actions()[0].menu().actions() if a.text()}
+        self.assertIn("选择地址清单 JSON…", repo_actions)
+        self.assertFalse(self.w.reset_catalog_action.isEnabled())
+
+        with patch("app.QFileDialog.getOpenFileName", return_value=(str(custom_file), "")):
+            repo_actions["选择地址清单 JSON…"].trigger()
+            self.wait()
+
+        self.assertTrue(self.w.reset_catalog_action.isEnabled())
+        self.assertIn("custom-repos.json（自定义）", self.w.catalog_label.text())
+        saved = json.loads(custom_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["alice"]["repositories"]["项目一"], "https://github.com/alice/project-one")
+        self.assertFalse((self.root / catalog.FILENAME).exists())
+
+        with patch("app.QFileDialog.getSaveFileName", return_value=(str(custom_file), "")), \
+                patch.object(self.w, "warn") as warn:
+            self.w.write_manifest("[]")
+            warn.assert_called_once()
+
+        self.w.reset_catalog_action.trigger()
+        self.wait()
+        self.assertFalse(self.w.reset_catalog_action.isEnabled())
+        self.assertEqual(self.w.catalog_file(), self.root / catalog.FILENAME)
