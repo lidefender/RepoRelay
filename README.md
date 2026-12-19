@@ -4,7 +4,7 @@
 
 ## 启动与更新
 
-- **Windows 免安装绿色包**：在 GitHub Releases 下载 `RepoRelay-win64.zip`，解压到可写目录后双击 `RepoRelay.exe`（仍需本机已安装 Git 与 OpenSSH）。软件启动时自动后台检查更新，也可通过菜单栏 **帮助 → 检查更新…** 一键下载校验并自动替换重启；检测到新版本时顶部也会出现更新入口。
+- **Windows 免安装绿色包**：在 GitHub Releases 下载 `RepoRelay-win64.zip`，解压到可写目录后双击 `syntecRepoRelay.exe`（仍需本机已安装 Git 与 OpenSSH；`0.13.1` 及更早版本因主程序改名需手动下载解压一次）。软件启动时自动后台检查更新，也可通过菜单栏 **帮助 → 检查更新…** 一键下载校验并自动替换重启；检测到新版本时顶部也会出现更新入口。
 - **源码运行**：需要 Git、OpenSSH 和 64 位 Python 3.10～3.14。Windows 安装 Python 时保留 `py` 启动器。macOS 使用自行安装的 Python 3。首次启动联网安装 PySide6 Essentials，虚拟环境位于用户目录的 `.venvs/reporelay`，不写入工作区。
 
 - Windows 解压后双击 [启动.cmd](启动.cmd)，或在命令提示符运行 `启动.cmd "D:\code"`。
@@ -102,7 +102,8 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 ## 重要边界
 
 - 通过 `git worktree add` 创建的关联工作树自动整棵忽略，无需配置 .gitignore。工作树及其内部仓库不进入列表和清单，树内已暂存、未暂存、未跟踪的改动都保留在本机，不影响父仓库同步。若父仓库已跟踪同一路径或远端更新将写入工作树，则暂停该父仓库以保护文件。
-- 常规同步不会创建托管仓库、强推或解决冲突。父仓库的 .gitignore 应忽略普通独立子仓库路径。父仓库跟踪了子仓库内容时暂停父仓操作。子模块和链接目录不批量同步。
+- **三段式规则同步（`0.14.0`）**：工具栏与菜单栏 **同步 → 同步规则…** 支持从工作区根目录 `CLAUDE.md` 单向离线同步 `COMMON`（通用规则）和 `DEVELOPMENT`（代码开发规则）到已勾选独立子仓库根目录的 `CLAUDE.md` 与 `AGENTS.md`，各自保留 `PROJECT`（项目专有规则）及区间外原始字节、BOM、换行与文件权限。主仓专有段永不下发；根仓、同级知识库、外部目录项目、已忽略项、关联工作树及冲突项自动排除。日常更新要求两个共享段均带 `SHA256` 校验值且未被手改；无校验的三段式草稿仅在切换「首次接入」模式后放行预览。旧版 `migrated-root-rules` 标记、大小写错误（固定 `REPORelay:`）、未分区旧文、已暂存/冲突/忽略/删除/符号链接文件均会暂停该仓（同仓两文件任一不通过则整仓不写）。规则同步不调用 AI、不联网、不修改 Git 索引、不提交或推送。
+- **独立建仓与常规同步边界**：常规同步不会创建托管仓库、强推或解决冲突。父仓库的 .gitignore 应忽略普通独立子仓库路径。父仓库跟踪了子仓库内容时暂停父仓操作。子模块和链接目录不批量同步。
 - 扫描和新增文件发现跳过 bin、obj、build、dist、node_modules 等常见产物目录，完整清单见 [relay.py](relay.py) 的 OUTPUT。真实项目若放在这些目录里，请直接选择其仓库根目录。
 - **图片按单张计算，最大 10 MiB（10,485,760 字节，含上限）**。项目建仓、预览并推送和拉取前快照都接受 PNG、JPEG、WebP、GIF、ICO、SVG 等常见图片。按扩展名识别，不区分大小写，完整列表见 [relay.py](relay.py) 的 IMAGE_EXTENSIONS。图片仍遵守 Git 忽略、构建目录、链接和密钥排除规则。
 - 自动提交跳过 Git 忽略项、常见密钥文件（含 `.credentials.yaml` 和 `.credentials.yml`）、单个超过 10 MiB 的文件、其他疑似二进制、常见编译包和链接。已暂存的排除项或部分暂存会阻止该仓自动提交。规则不能识别所有密码或二进制，仍需核对预览。跳过的内容留在原机。若合并前仍有已跟踪文件改动，或远端新增路径与本地忽略文件重叠，软件会暂停该仓库。
@@ -110,4 +111,4 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md) 和 [性能规格](.scratch/reporelay-sync/performance.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md) 和 [规则同步计划](.scratch/reporelay-sync/rules-plan.md)。

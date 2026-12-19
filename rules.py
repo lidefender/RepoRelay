@@ -1,0 +1,836 @@
+"""RepoRelay 规则同步：三段式标记解析、离线校验、差异规划与原子写入。"""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import os
+import re
+import stat
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from relay import Stop, inside_worktree, linked, run
+
+SOURCE_NAME = "CLAUDE.md"
+TARGET_NAMES = ("CLAUDE.md", "AGENTS.md")
+SECTIONS = ("COMMON", "DEVELOPMENT", "PROJECT")
+SHARED_SECTIONS = ("COMMON", "DEVELOPMENT")
+HEADINGS = {
+    "COMMON": "# 通用规则",
+    "DEVELOPMENT": "# 代码开发规则",
+    "PROJECT": "# 项目专有规则",
+}
+SECTION_LABELS = {
+    "COMMON": "通用规则",
+    "DEVELOPMENT": "代码开发规则",
+    "PROJECT": "项目专有规则",
+}
+
+EXAMPLE_TEMPLATE = """<!-- REPORelay:COMMON:BEGIN -->
+# 通用规则
+
+开始任务先读取项目记忆，检查仓库边界和已有改动。
+<!-- REPORelay:COMMON:END -->
+
+<!-- REPORelay:DEVELOPMENT:BEGIN -->
+# 代码开发规则
+
+修改源码前核对规格，完成后记录验证结果。
+<!-- REPORelay:DEVELOPMENT:END -->
+
+<!-- REPORelay:PROJECT:BEGIN -->
+# 项目专有规则
+
+此处仅记录当前项目的规则。
+<!-- REPORelay:PROJECT:END -->
+"""
+
+_EXACT_BEGIN = re.compile(r"^<!-- REPORelay:(COMMON|DEVELOPMENT|PROJECT):BEGIN -->$")
+_EXACT_END = re.compile(r"^<!-- REPORelay:(COMMON|DEVELOPMENT|PROJECT):END -->$")
+_EXACT_SHA = re.compile(r"^<!-- REPORelay:(COMMON|DEVELOPMENT):SHA256=([0-9a-f]{64}) -->$")
+_ANY_REPORELAY = re.compile(r"reporelay\s*:", re.IGNORECASE)
+_LEGACY_MIGRATED = re.compile(r"<!--\s*migrated-root-rules\s*:", re.IGNORECASE)
+_FOREIGN_RULE_MARKER = re.compile(
+    r"<!--\s*[^>]*\b(?:COMMON|DEVELOPMENT|PROJECT|RULES?)\b[^>]*\b(?:BEGIN|END)\b[^>]*-->",
+    re.IGNORECASE,
+)
+_LINE_RE = re.compile(r"([^\r\n]*)(\r\n|\n|\r|$)")
+
+
+class RuleError(Stop):
+    """规则文件格式、边界或保护检查未通过。"""
+
+
+class UnpartitionedError(RuleError):
+    """规则文件尚未使用三段式标记。"""
+
+
+@dataclass(frozen=True)
+class Line:
+    text: str
+    eol: str
+    start: int
+    end: int  # 含行尾换行
+
+    @property
+    def text_end(self):
+        return self.end - len(self.eol)
+
+
+@dataclass(frozen=True)
+class SectionSpan:
+    name: str
+    sha256: str | None
+    begin_start: int
+    replace_start: int  # 紧跟 BEGIN 行换行之后
+    body_start: int     # 标题行起始
+    end_start: int      # END 标记行起始
+    end_finish: int     # END 标记行结束（含行尾换行）
+    body: str           # 原文内容（从标题行起始到 END 行起始之前）
+    heading: str
+    body_after_heading: str
+
+    @property
+    def normalized_hash(self):
+        return sha256_lf(self.body)
+
+
+@dataclass(frozen=True)
+class ParsedDoc:
+    text: str
+    has_bom: bool
+    eol: str
+    sections: dict[str, SectionSpan]
+    has_hashes: bool
+
+
+@dataclass(frozen=True)
+class SourceDoc:
+    path: Path
+    raw: bytes
+    doc: ParsedDoc
+    common_hash: str
+    dev_hash: str
+
+
+@dataclass(frozen=True)
+class FilePlan:
+    name: str
+    path: Path
+    status: str  # create | onboard | update | unchanged | blocked | skipped
+    reason: str
+    before_raw: bytes | None
+    after_raw: bytes | None
+    diff: str
+    changed_sections: tuple[str, ...] = ()
+    mode_bits: int | None = None
+    project_preview: str = ""
+
+    @property
+    def actionable(self):
+        return self.status in ("create", "onboard", "update")
+
+
+@dataclass(frozen=True)
+class RepoPlan:
+    repo_path: Path
+    rel_name: str
+    toplevel: Path | None
+    branch: str
+    head: str
+    files: tuple[FilePlan, ...]
+    status: str  # ready | unchanged | blocked | excluded
+    reason: str = ""
+
+    @property
+    def actionable(self):
+        return self.status == "ready" and any(f.actionable for f in self.files)
+
+    @property
+    def kind_label(self):
+        statuses = {f.status for f in self.files if f.actionable}
+        if not statuses:
+            return {"unchanged": "无需变更", "blocked": "暂停", "excluded": "已排除"}.get(
+                self.status, self.status)
+        if statuses == {"update"}:
+            return "日常更新"
+        if "update" not in statuses:
+            return "首次接入"
+        return "首次接入 + 日常更新"
+
+
+@dataclass(frozen=True)
+class RulePlan:
+    root: Path
+    mode: str  # daily | onboard
+    source: SourceDoc
+    repos: tuple[RepoPlan, ...]
+
+
+@dataclass(frozen=True)
+class FileResult:
+    repo_path: Path
+    rel_name: str
+    file_name: str
+    status: str  # written | unchanged | skipped | failed
+    detail: str
+
+
+@dataclass(frozen=True)
+class RuleReport:
+    mode: str
+    aborted: bool
+    abort_reason: str
+    results: tuple[FileResult, ...]
+
+    def count(self, status):
+        return sum(1 for r in self.results if r.status == status)
+
+
+def normalize_lf(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def sha256_lf(text):
+    return hashlib.sha256(normalize_lf(text).encode("utf-8")).hexdigest()
+
+
+def detect_eol(text):
+    counts = {"\r\n": 0, "\n": 0, "\r": 0}
+    for m in _LINE_RE.finditer(text):
+        eol = m.group(2)
+        if eol:
+            counts[eol] += 1
+    if counts["\r\n"] >= counts["\n"] and counts["\r\n"] >= counts["\r"] and counts["\r\n"] > 0:
+        return "\r\n"
+    if counts["\r"] > counts["\n"] and counts["\r"] > 0:
+        return "\r"
+    return "\n"
+
+
+def convert_eol(text, eol):
+    normalized = normalize_lf(text)
+    return normalized if eol == "\n" else normalized.replace("\n", eol)
+
+
+def decode_utf8(raw):
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        raise RuleError("文件编码为 UTF-32，仅支持 UTF-8（可选 BOM）")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raise RuleError("文件编码为 UTF-16，仅支持 UTF-8（可选 BOM）")
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    payload = raw[3:] if has_bom else raw
+    try:
+        return payload.decode("utf-8"), has_bom
+    except UnicodeDecodeError as exc:
+        raise RuleError(f"文件编码不是有效 UTF-8：{exc}") from exc
+
+
+def _split_lines(text):
+    lines = []
+    for m in _LINE_RE.finditer(text):
+        if m.start() == m.end() == len(text):
+            break
+        lines.append(Line(m.group(1), m.group(2), m.start(), m.end()))
+    return lines
+
+
+def _format_section_body(body_lf, eol):
+    converted = convert_eol(body_lf, eol)
+    if not converted.endswith(eol):
+        converted += eol
+    return converted
+
+
+def _make_marker_block(name, body_lf, eol, *, include_sha):
+    begin = f"<!-- REPORelay:{name}:BEGIN -->{eol}"
+    body = _format_section_body(body_lf, eol)
+    sha_line = ""
+    if include_sha:
+        sha_line = f"<!-- REPORelay:{name}:SHA256={sha256_lf(body_lf)} -->{eol}"
+    end = f"<!-- REPORelay:{name}:END -->{eol}"
+    return begin + sha_line + body + end
+
+
+def build_new_file_bytes(source: SourceDoc):
+    eol = source.doc.eol
+    common = _make_marker_block("COMMON", source.doc.sections["COMMON"].body, eol, include_sha=True)
+    dev = _make_marker_block("DEVELOPMENT", source.doc.sections["DEVELOPMENT"].body, eol, include_sha=True)
+    project = _make_marker_block("PROJECT", HEADINGS["PROJECT"] + "\n", eol, include_sha=False)
+    return (common + eol + dev + eol + project).encode("utf-8")
+
+
+def parse_document(raw: bytes, *, is_source: bool = False) -> ParsedDoc:
+    text, has_bom = decode_utf8(raw)
+    eol = detect_eol(text)
+    lines = _split_lines(text)
+
+    if not lines:
+        raise UnpartitionedError("文件为空，尚未写入三段式规则标记")
+
+    # 全文先扫描旧标记、大小写错误和其他规则标记
+    events = []  # (idx, kind, name, sha_or_none)
+    has_any_marker = False
+    for idx, line in enumerate(lines):
+        s = line.text
+        if _LEGACY_MIGRATED.search(s):
+            raise RuleError(f"第 {idx + 1} 行检测到旧版共享标记（migrated-root-rules），请先完成整理与审核")
+        m_begin = _EXACT_BEGIN.match(s)
+        if m_begin:
+            has_any_marker = True
+            events.append((idx, "begin", m_begin.group(1), None))
+            continue
+        m_end = _EXACT_END.match(s)
+        if m_end:
+            has_any_marker = True
+            events.append((idx, "end", m_end.group(1), None))
+            continue
+        m_sha = _EXACT_SHA.match(s)
+        if m_sha:
+            has_any_marker = True
+            events.append((idx, "sha", m_sha.group(1), m_sha.group(2)))
+            continue
+        if _ANY_REPORELAY.search(s):
+            raise RuleError(
+                f"第 {idx + 1} 行存在异常或大小写不匹配的 REPORelay 标记：{s.strip()[:80]}"
+            )
+        if _FOREIGN_RULE_MARKER.search(s):
+            raise RuleError(
+                f"第 {idx + 1} 行检测到其他规则同步标记，已暂停：{s.strip()[:80]}"
+            )
+
+    if not has_any_marker:
+        raise UnpartitionedError("文件尚未使用三段式标记，请先由 AI 整理并经人工确认")
+
+    # 严格解析三对标记：按 COMMON、DEVELOPMENT、PROJECT 顺序各出现一次，不嵌套
+    expected_idx = 0
+    current = None
+    begin_line_idx = {}
+    end_line_idx = {}
+    sha_map: dict[str, tuple[int, str]] = {}
+    for idx, kind, name, digest in events:
+        if kind == "begin":
+            if current is not None:
+                raise RuleError(f"第 {idx + 1} 行标记嵌套：{current} 尚未结束又遇到 {name}:BEGIN")
+            if name in begin_line_idx:
+                raise RuleError(f"第 {idx + 1} 行标记重复：{name}:BEGIN 出现多次")
+            if expected_idx >= len(SECTIONS) or name != SECTIONS[expected_idx]:
+                raise RuleError(f"第 {idx + 1} 行标记乱序或缺失：预期 {SECTIONS[expected_idx] if expected_idx < len(SECTIONS) else '结束'}，实际 {name}:BEGIN")
+            current = name
+            begin_line_idx[name] = idx
+        elif kind == "sha":
+            if current != name:
+                raise RuleError(f"第 {idx + 1} 行校验注释位置异常：{name}:SHA256 必须紧跟 {name}:BEGIN")
+            if idx != begin_line_idx[name] + 1:
+                raise RuleError(f"第 {idx + 1} 行校验注释位置异常：{name}:SHA256 必须位于 {name}:BEGIN 下一行")
+            if name in sha_map:
+                raise RuleError(f"第 {idx + 1} 行校验注释重复：{name}:SHA256")
+            sha_map[name] = (idx, digest)
+        elif kind == "end":
+            if current is None:
+                raise RuleError(f"第 {idx + 1} 行存在多余结束标记：{name}:END")
+            if current != name:
+                raise RuleError(f"第 {idx + 1} 行标记错配：预期 {current}:END，实际 {name}:END")
+            end_line_idx[name] = idx
+            current = None
+            expected_idx += 1
+
+    if current is not None:
+        raise RuleError(f"标记未闭合：{current}:BEGIN 缺少对应的 {current}:END")
+    if expected_idx != len(SECTIONS):
+        missing = "、".join(SECTIONS[expected_idx:])
+        raise RuleError(f"缺少必要分区标记：{missing}")
+
+    if is_source and sha_map:
+        raise RuleError("主规则文件不应包含 SHA256 校验注释")
+
+    has_hashes = False
+    if not is_source:
+        present = set(sha_map)
+        if present == set(SHARED_SECTIONS):
+            has_hashes = True
+        elif present:
+            missing_sha = "、".join(s for s in SHARED_SECTIONS if s not in present)
+            raise RuleError(f"校验注释不完整，缺少 {missing_sha} 的 SHA256 注释")
+
+    inside_line_indices = set()
+    sections: dict[str, SectionSpan] = {}
+    for name in SECTIONS:
+        b_idx = begin_line_idx[name]
+        e_idx = end_line_idx[name]
+        for i in range(b_idx, e_idx + 1):
+            inside_line_indices.add(i)
+        content_idx = b_idx + 2 if name in sha_map else b_idx + 1
+        if content_idx >= e_idx:
+            raise RuleError(f"{SECTION_LABELS[name]}（{name}）分区为空，缺少标题 {HEADINGS[name]}")
+        heading_line = lines[content_idx]
+        if heading_line.text != HEADINGS[name]:
+            raise RuleError(
+                f"{SECTION_LABELS[name]}（{name}）标题不匹配：预期 {HEADINGS[name]!r}，实际 {heading_line.text!r}"
+            )
+        begin_line = lines[b_idx]
+        end_line = lines[e_idx]
+        body = text[heading_line.start:end_line.start]
+        body_after_heading = text[heading_line.end:end_line.start]
+        if name in SHARED_SECTIONS and not body_after_heading.strip():
+            raise RuleError(f"{SECTION_LABELS[name]}（{name}）共享段正文不能为空")
+        sections[name] = SectionSpan(
+            name=name,
+            sha256=sha_map[name][1] if name in sha_map else None,
+            begin_start=begin_line.start,
+            replace_start=begin_line.end,
+            body_start=heading_line.start,
+            end_start=end_line.start,
+            end_finish=end_line.end,
+            body=body,
+            heading=heading_line.text,
+            body_after_heading=body_after_heading,
+        )
+
+    # 区间外若出现同名一级标题，视为分区歧义
+    heading_set = set(HEADINGS.values())
+    for idx, line in enumerate(lines):
+        if idx not in inside_line_indices and line.text.strip() in heading_set:
+            raise RuleError(f"第 {idx + 1} 行在分区外重复出现规则标题 {line.text.strip()!r}，存在分区歧义")
+
+    return ParsedDoc(text=text, has_bom=has_bom, eol=eol, sections=sections, has_hashes=has_hashes)
+
+
+def _exact_entry_state(parent: Path, name: str):
+    """检查目标文件名在磁盘上的精确大小写和非常规文件属性。"""
+    if not parent.is_dir() or linked(parent):
+        raise RuleError(f"目录不可用或为链接：{parent}")
+    try:
+        entries = os.listdir(parent)
+    except OSError as exc:
+        raise RuleError(f"无法读取目录：{exc}") from exc
+    folded = name.casefold()
+    matches = [entry for entry in entries if entry.casefold() == folded]
+    if not matches:
+        return "missing", parent / name
+    if len(matches) > 1:
+        raise RuleError(f"目录同时存在多个大小写变体：{'、'.join(sorted(matches))}")
+    actual = matches[0]
+    if actual != name:
+        raise RuleError(f"文件名大小写不匹配：磁盘为 {actual}，预期为 {name}")
+    path = parent / actual
+    if linked(path):
+        raise RuleError(f"{name} 是符号链接或重解析点，已跳过")
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise RuleError(f"无法读取 {name} 状态：{exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise RuleError(f"{name} 不是常规文件，已跳过")
+    return "exists", path
+
+
+def _check_no_link_between(root: Path, target: Path):
+    root_r = root.resolve()
+    try:
+        rel = target.relative_to(root_r)
+    except ValueError:
+        try:
+            rel = target.relative_to(root)
+        except ValueError as exc:
+            raise RuleError("目标仓库不在当前工作目录内") from exc
+    current = root
+    if linked(current):
+        raise RuleError("工作目录为链接，已拒绝")
+    for part in rel.parts:
+        current = current / part
+        if linked(current):
+            raise RuleError(f"路径包含符号链接或重解析点：{part}")
+
+
+def _repo_snapshot(repo_path: Path, root: Path):
+    if repo_path == root:
+        raise RuleError("根仓库仅作规则来源，不作为目标")
+    if not repo_path.is_relative_to(root):
+        raise RuleError("外部目录项目暂不参与规则同步")
+    _check_no_link_between(root, repo_path)
+    if inside_worktree(repo_path):
+        raise RuleError("关联工作树不参与规则同步")
+    if not (repo_path / ".git").exists() or linked(repo_path / ".git"):
+        raise RuleError("目录不是有效的独立仓库")
+    toplevel_raw = run(repo_path, "rev-parse", "--show-toplevel")
+    toplevel = Path(toplevel_raw).resolve()
+    if toplevel != repo_path.resolve():
+        raise RuleError("仓库根目录核验不一致")
+    branch = run(repo_path, "symbolic-ref", "--short", "-q", "HEAD", optional=True) or "HEAD"
+    try:
+        head = run(repo_path, "rev-parse", "--verify", "-q", "HEAD", optional=True)
+    except Stop:
+        head = ""
+    return toplevel, branch, head
+
+
+def _git_file_guard(repo_path: Path, name: str):
+    """检查目标文件在 Git 中的状态：拦截已暂存、冲突、已跟踪但删除、已忽略。"""
+    status_raw = run(repo_path, "status", "--porcelain=v1", "-z", "--", name, optional=True)
+    if status_raw:
+        for entry in status_raw.split("\0"):
+            if not entry:
+                continue
+            xy = entry[:2]
+            if xy in ("DD", "AU", "UD", "UA", "DU", "AA", "UU"):
+                raise RuleError(f"{name} 存在未解决的合并冲突")
+            if xy[0] not in (" ", "?"):
+                raise RuleError(f"{name} 存在已暂存改动，请先处理暂存区")
+            if xy[1] == "D":
+                raise RuleError(f"{name} 已被 Git 跟踪但在本地删除，已暂停")
+    # 单独检查 gitignore，防止忽略文件被误写
+    import subprocess
+    env = os.environ.copy()
+    env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "check-ignore", "-q", "--", name],
+        capture_output=True, text=True, env=env, creationflags=flags,
+    )
+    if proc.returncode == 0:
+        raise RuleError(f"{name} 已被 Git 忽略，已暂停")
+    if proc.returncode not in (0, 1):
+        err = (proc.stderr or "").strip()
+        raise RuleError(f"无法检查 {name} 的忽略状态：{err or proc.returncode}")
+
+
+def load_source(root: Path) -> SourceDoc:
+    root = Path(root)
+    if not root.is_dir() or linked(root):
+        raise RuleError("工作目录不可用或为链接")
+    state, path = _exact_entry_state(root, SOURCE_NAME)
+    if state == "missing":
+        raise UnpartitionedError(f"未找到主规则文件 {root / SOURCE_NAME}")
+    raw = path.read_bytes()
+    doc = parse_document(raw, is_source=True)
+    return SourceDoc(
+        path=path,
+        raw=raw,
+        doc=doc,
+        common_hash=doc.sections["COMMON"].normalized_hash,
+        dev_hash=doc.sections["DEVELOPMENT"].normalized_hash,
+    )
+
+
+def _unified_diff(name: str, before_text: str, after_text: str) -> str:
+    if before_text == after_text:
+        return ""
+    lines = difflib.unified_diff(
+        normalize_lf(before_text).splitlines(keepends=True),
+        normalize_lf(after_text).splitlines(keepends=True),
+        fromfile=f"{name} (当前)",
+        tofile=f"{name} (更新后)",
+        n=2,
+    )
+    return "".join(lines)
+
+
+def _splice_sections(doc: ParsedDoc, source: SourceDoc, sections_to_update: tuple[str, ...]) -> bytes:
+    """仅替换有差异的共享段内容和校验值，逐字节保留未变更段、PROJECT 段和区间外内容。"""
+    text = doc.text
+    # 按从后往前的顺序替换，避免前段偏移影响后段
+    ordered = sorted(sections_to_update, key=lambda s: doc.sections[s].replace_start, reverse=True)
+    for name in ordered:
+        sec = doc.sections[name]
+        src_body = source.doc.sections[name].body
+        digest = source.doc.sections[name].normalized_hash
+        replacement = (
+            f"<!-- REPORelay:{name}:SHA256={digest} -->{doc.eol}"
+            + _format_section_body(src_body, doc.eol)
+        )
+        text = text[:sec.replace_start] + replacement + text[sec.end_start:]
+    encoded = text.encode("utf-8")
+    return (b"\xef\xbb\xbf" + encoded) if doc.has_bom else encoded
+
+
+def _plan_file(repo_path: Path, name: str, source: SourceDoc, mode: str) -> FilePlan:
+    try:
+        state, path = _exact_entry_state(repo_path, name)
+        _git_file_guard(repo_path, name)
+    except (RuleError, Stop, OSError) as exc:
+        return FilePlan(name, repo_path / name, "blocked", str(exc), None, None, "")
+
+    if state == "missing":
+        after_raw = build_new_file_bytes(source)
+        after_text = after_raw.decode("utf-8")
+        return FilePlan(
+            name=name,
+            path=path,
+            status="create",
+            reason="首次接入 · 新建三段式文件（项目专有段留空）",
+            before_raw=None,
+            after_raw=after_raw,
+            diff=_unified_diff(name, "", after_text),
+            changed_sections=SHARED_SECTIONS,
+            mode_bits=None,
+        )
+
+    try:
+        before_raw = path.read_bytes()
+        mode_bits = stat.S_IMODE(path.lstat().st_mode)
+    except OSError as exc:
+        return FilePlan(name, path, "blocked", f"读取失败：{exc}", None, None, "")
+
+    try:
+        doc = parse_document(before_raw, is_source=False)
+    except UnpartitionedError as exc:
+        return FilePlan(name, path, "blocked", str(exc), before_raw, None, "", mode_bits=mode_bits)
+    except RuleError as exc:
+        return FilePlan(name, path, "blocked", str(exc), before_raw, None, "", mode_bits=mode_bits)
+
+    project_preview = doc.sections["PROJECT"].body.strip()
+
+    if not doc.has_hashes:
+        if mode != "onboard":
+            return FilePlan(
+                name=name,
+                path=path,
+                status="blocked",
+                reason="校验缺失（日常更新已暂停）；如为首次接入的三段式草稿，请切换「首次接入」模式",
+                before_raw=before_raw,
+                after_raw=None,
+                diff="",
+                mode_bits=mode_bits,
+                project_preview=project_preview,
+            )
+        after_raw = _splice_sections(doc, source, SHARED_SECTIONS)
+        after_text, _ = decode_utf8(after_raw)
+        changed = tuple(
+            s for s in SHARED_SECTIONS
+            if doc.sections[s].normalized_hash != source.doc.sections[s].normalized_hash
+        )
+        return FilePlan(
+            name=name,
+            path=path,
+            status="onboard",
+            reason=("首次接入 · 草稿写入共享段与校验值" if changed
+                    else "首次接入 · 正文已一致，补齐校验值"),
+            before_raw=before_raw,
+            after_raw=after_raw,
+            diff=_unified_diff(name, doc.text, after_text),
+            changed_sections=changed,
+            mode_bits=mode_bits,
+            project_preview=project_preview,
+        )
+
+    # 日常更新：先校验本地共享段是否被手改
+    edited = []
+    for sec_name in SHARED_SECTIONS:
+        sec = doc.sections[sec_name]
+        if sec.normalized_hash != sec.sha256:
+            edited.append(f"{SECTION_LABELS[sec_name]}（{sec_name}）")
+    if edited:
+        return FilePlan(
+            name=name,
+            path=path,
+            status="blocked",
+            reason=f"共享段检测到本地修改：{'、'.join(edited)}；请将本地例外移入项目专有段或回到主文件维护",
+            before_raw=before_raw,
+            after_raw=None,
+            diff="",
+            mode_bits=mode_bits,
+            project_preview=project_preview,
+        )
+
+    changed = tuple(
+        s for s in SHARED_SECTIONS
+        if doc.sections[s].normalized_hash != source.doc.sections[s].normalized_hash
+    )
+    if not changed:
+        return FilePlan(
+            name=name,
+            path=path,
+            status="unchanged",
+            reason="已是最新，无需变更",
+            before_raw=before_raw,
+            after_raw=before_raw,
+            diff="",
+            changed_sections=(),
+            mode_bits=mode_bits,
+            project_preview=project_preview,
+        )
+
+    after_raw = _splice_sections(doc, source, changed)
+    after_text, _ = decode_utf8(after_raw)
+    labels = "、".join(SECTION_LABELS[s] for s in changed)
+    return FilePlan(
+        name=name,
+        path=path,
+        status="update",
+        reason=f"更新共享段：{labels}",
+        before_raw=before_raw,
+        after_raw=after_raw,
+        diff=_unified_diff(name, doc.text, after_text),
+        changed_sections=changed,
+        mode_bits=mode_bits,
+        project_preview=project_preview,
+    )
+
+
+def preview(root: Path, repo_paths, *, mode: str = "daily") -> RulePlan:
+    if mode not in ("daily", "onboard"):
+        raise RuleError(f"未知同步模式：{mode}")
+    root = Path(root).resolve()
+    source = load_source(root)
+    plans = []
+    seen = set()
+    for raw_path in repo_paths:
+        repo_path = Path(raw_path).resolve() if not linked(Path(raw_path)) else Path(raw_path)
+        if repo_path in seen:
+            continue
+        seen.add(repo_path)
+        try:
+            rel_name = repo_path.relative_to(root).as_posix()
+        except ValueError:
+            plans.append(RepoPlan(
+                repo_path=repo_path,
+                rel_name=f"外部 / {repo_path.name}",
+                toplevel=None,
+                branch="",
+                head="",
+                files=(),
+                status="excluded",
+                reason="外部目录项目暂不参与规则同步",
+            ))
+            continue
+
+        try:
+            toplevel, branch, head = _repo_snapshot(repo_path, root)
+        except (RuleError, Stop, OSError) as exc:
+            plans.append(RepoPlan(
+                repo_path=repo_path,
+                rel_name="根仓库 /" if rel_name == "." else rel_name,
+                toplevel=None,
+                branch="",
+                head="",
+                files=(),
+                status="excluded",
+                reason=str(exc),
+            ))
+            continue
+
+        file_plans = [_plan_file(repo_path, name, source, mode) for name in TARGET_NAMES]
+        blocked = [fp for fp in file_plans if fp.status == "blocked"]
+        if blocked:
+            # 同仓两份文件先全部检查，任一不通过则两份都不写
+            normalized = []
+            for fp in file_plans:
+                if fp.actionable:
+                    normalized.append(FilePlan(
+                        name=fp.name, path=fp.path, status="skipped",
+                        reason="同仓另一文件未通过检查，整仓暂缓",
+                        before_raw=fp.before_raw, after_raw=None, diff="",
+                        changed_sections=(), mode_bits=fp.mode_bits,
+                        project_preview=fp.project_preview,
+                    ))
+                else:
+                    normalized.append(fp)
+            reason = "；".join(f"{fp.name}: {fp.reason}" for fp in blocked)
+            plans.append(RepoPlan(repo_path, rel_name, toplevel, branch, head, tuple(normalized), "blocked", reason))
+        elif any(fp.actionable for fp in file_plans):
+            plans.append(RepoPlan(repo_path, rel_name, toplevel, branch, head, tuple(file_plans), "ready"))
+        else:
+            plans.append(RepoPlan(repo_path, rel_name, toplevel, branch, head, tuple(file_plans), "unchanged", "已是最新"))
+
+    return RulePlan(root=root, mode=mode, source=source, repos=tuple(plans))
+
+
+def _atomic_write(path: Path, data: bytes, mode_bits: int | None):
+    parent = path.parent
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode_bits if mode_bits is not None else 0o644)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def apply(plan: RulePlan, selected_paths=None) -> RuleReport:
+    selected = (
+        {Path(p) for p in selected_paths}
+        if selected_paths is not None
+        else {rp.repo_path for rp in plan.repos if rp.actionable}
+    )
+
+    # 确认时复核主规则来源
+    try:
+        current_source = load_source(plan.root)
+    except (RuleError, Stop, OSError) as exc:
+        return RuleReport(plan.mode, True, f"主规则文件已失效，已中止：{exc}", ())
+    if (current_source.common_hash != plan.source.common_hash
+            or current_source.dev_hash != plan.source.dev_hash):
+        return RuleReport(plan.mode, True, "预览后主规则共享段已发生变化，请重新预览", ())
+
+    results: list[FileResult] = []
+    for rp in plan.repos:
+        if rp.repo_path not in selected or not rp.actionable:
+            continue
+
+        # 每次写仓前复核来源未变
+        try:
+            now_source = load_source(plan.root)
+            if (now_source.common_hash != plan.source.common_hash
+                    or now_source.dev_hash != plan.source.dev_hash):
+                return RuleReport(plan.mode, True, "同步期间主规则共享段发生变化，已中止剩余仓库", tuple(results))
+        except (RuleError, Stop, OSError) as exc:
+            return RuleReport(plan.mode, True, f"同步期间主规则文件失效，已中止剩余仓库：{exc}", tuple(results))
+
+        # 复核目标仓库身份、分支、HEAD
+        try:
+            toplevel, branch, head = _repo_snapshot(rp.repo_path, plan.root)
+            if (toplevel, branch, head) != (rp.toplevel, rp.branch, rp.head):
+                raise RuleError("预览后仓库分支、HEAD 或目录状态已变化，请重新预览")
+        except (RuleError, Stop, OSError) as exc:
+            for fp in rp.files:
+                results.append(FileResult(rp.repo_path, rp.rel_name, fp.name, "skipped", str(exc)))
+            continue
+
+        # 写前完整复核同仓两份文件
+        verified: list[tuple[FilePlan, Path]] = []
+        guard_error = None
+        for fp in rp.files:
+            try:
+                state, path = _exact_entry_state(rp.repo_path, fp.name)
+                _git_file_guard(rp.repo_path, fp.name)
+                if fp.before_raw is None:
+                    if state != "missing":
+                        raise RuleError(f"预览后 {fp.name} 已被创建，请重新预览")
+                else:
+                    if state != "exists":
+                        raise RuleError(f"预览后 {fp.name} 已不存在，请重新预览")
+                    if path.read_bytes() != fp.before_raw:
+                        raise RuleError(f"预览后 {fp.name} 内容已变化，请重新预览")
+                verified.append((fp, path))
+            except (RuleError, Stop, OSError) as exc:
+                guard_error = str(exc)
+                break
+
+        if guard_error is not None:
+            for fp in rp.files:
+                results.append(FileResult(rp.repo_path, rp.rel_name, fp.name, "skipped", guard_error))
+            continue
+
+        # 逐文件原子写入；若第二份失败，明确记录已成功和失败项
+        for fp, path in verified:
+            if not fp.actionable:
+                results.append(FileResult(rp.repo_path, rp.rel_name, fp.name, "unchanged", fp.reason))
+                continue
+            try:
+                _atomic_write(path, fp.after_raw, fp.mode_bits)
+                results.append(FileResult(rp.repo_path, rp.rel_name, fp.name, "written", fp.reason))
+            except OSError as exc:
+                results.append(FileResult(rp.repo_path, rp.rel_name, fp.name, "failed", f"写入失败：{exc}"))
+
+    return RuleReport(plan.mode, False, "", tuple(results))

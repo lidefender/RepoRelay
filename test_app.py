@@ -760,3 +760,90 @@ class Desktop(unittest.TestCase):
         self.wait()
         self.assertFalse(self.w.reset_catalog_action.isEnabled())
         self.assertEqual(self.w.catalog_file(), self.root / catalog.FILENAME)
+
+    def test_rules_sync_ui_and_exclusions(self):
+        from PySide6.QtCore import Qt
+        import rules
+        import test_rules
+
+        # 工具栏与「同步」菜单均有入口
+        self.assertEqual(self.w.rules_button.text(), "同步规则")
+        sync_menu_actions = [a.text() for a in self.w.menuBar().actions()[2].menu().actions() if a.text()]
+        self.assertIn("同步规则…", sync_menu_actions)
+
+        # 准备第二个子仓和外部仓库
+        p2 = self.root / "项目二"
+        run(self.base, "init", "--bare", "-b", "main", "remote2")
+        run(self.base, "clone", "remote2", str(p2))
+        run(p2, "config", "user.name", "测试")
+        run(p2, "config", "user.email", "gui@example.invalid")
+        (p2 / "init.txt").write_text("ok\n", encoding="utf-8")
+        run(p2, "add", "init.txt")
+        run(p2, "commit", "-m", "init")
+
+        ext = self.base / "外部项目"
+        run(self.base, "init", "--bare", "-b", "main", "remote_ext")
+        run(self.base, "clone", "remote_ext", str(ext))
+
+        self.w.rescan()
+        self.wait()
+        self.w.add_external_path(ext)
+        self.wait()
+
+        # 排除外部目录与根仓
+        self.assertIn(ext, self.w.selected())
+        self.assertNotIn(ext, self.w.rule_targets())
+        self.assertIn(self.p, self.w.rule_targets())
+        self.assertIn(p2, self.w.rule_targets())
+
+        # 主规则缺失时弹出带三段式结构示例的提示
+        shown_error = []
+        with patch("rules_ui.show_source_error", side_effect=lambda _p, msg: shown_error.append(msg)):
+            self.w.sync_rules()
+            self.wait()
+        self.assertEqual(len(shown_error), 1)
+        self.assertIn("CLAUDE.md", shown_error[0])
+
+        # 写入合法主规则文件
+        (self.root / "CLAUDE.md").write_bytes(test_rules.make_source(
+            common="通用规则内容\n", dev="开发规则内容\n", project="主仓专有不外发\n"
+        ))
+
+        col4_before = self.w.table.item(self.w.rows[self.p], 4).text()
+
+        # 取消预览不写入
+        with patch("rules_ui.preview_dialog", return_value=None):
+            self.w.sync_rules()
+            self.wait()
+        self.assertFalse((self.p / "CLAUDE.md").exists())
+        self.assertFalse((p2 / "CLAUDE.md").exists())
+
+        # 实际打开离屏预览对话框，取消勾选项目二，只确认项目一
+        def interact_preview(dlg):
+            self.assertIn("日常更新", dlg.windowTitle())
+            table = dlg._table
+            for row in range(table.rowCount()):
+                if table.item(row, 0).text() == "项目二":
+                    table.item(row, 0).setCheckState(Qt.Unchecked)
+            self.assertEqual(dlg._confirm_btn.text(), "确认同步规则 (1)")
+
+        results_seen = []
+        with patch("rules_ui.result_dialog", side_effect=lambda _p, r: (results_seen.append(r), False)[1]):
+            self.dialog_click("确认同步规则 (1)", interact_preview)
+            self.w.sync_rules()
+            self.wait()
+
+        # wait() 会等待 preview_dialog 关闭后触发 apply 的 worker
+        self.wait()
+        self.assertEqual(len(results_seen), 1)
+        self.assertEqual(results_seen[0].count("written"), 2)
+        self.assertTrue((self.p / "CLAUDE.md").exists())
+        self.assertTrue((self.p / "AGENTS.md").exists())
+        self.assertFalse((p2 / "CLAUDE.md").exists())
+        self.assertFalse((ext / "CLAUDE.md").exists())
+        self.assertNotIn("主仓专有不外发", (self.p / "CLAUDE.md").read_text(encoding="utf-8"))
+        # 不修改主表第 4 列仓库 Git 状态
+        self.assertEqual(self.w.table.item(self.w.rows[self.p], 4).text(), col4_before)
+        # 不修改 Git 索引
+        self.assertIn("?? CLAUDE.md", run(self.p, "status", "--porcelain=v1"))
+        self.assertIn("?? AGENTS.md", run(self.p, "status", "--porcelain=v1"))

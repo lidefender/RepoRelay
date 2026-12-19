@@ -22,6 +22,8 @@ import github_projects
 import manifest
 import project_ui
 import projects
+import rules
+import rules_ui
 import updater
 from accounts import Accounts
 from key_wizard import KeyWizard
@@ -172,6 +174,8 @@ class Window(QMainWindow):
         self.ignored_button.setEnabled(False)
         self.snapshot_button = button("保存当前快照", self.snapshot_only)
         self.snapshot_button.setToolTip("仅在本地当前分支提交合规改动，不拉取也不推送")
+        self.rules_button = button("同步规则", self.sync_rules)
+        self.rules_button.setToolTip("从工作区根目录 CLAUDE.md 离线同步通用与代码开发规则到勾选的子仓库，不改 Git 索引")
         sync_box = QWidget()
         sync_row = QHBoxLayout(sync_box)
         sync_row.setContentsMargins(0, 0, 0, 0)
@@ -191,7 +195,7 @@ class Window(QMainWindow):
         sync_row.addWidget(self.sync_button)
         sync_row.addWidget(self.sync_menu_button)
         line(layout, self.summary, None, self.ignored_button, button("全选", lambda: self.select(True)),
-             button("清空", lambda: self.select(False)), self.snapshot_button,
+             button("清空", lambda: self.select(False)), self.rules_button, self.snapshot_button,
              button("一键拉取", self.download), button("预览并推送", self.prepare), sync_box)
         self.catalog_bar = QWidget()
         catalog_line = QHBoxLayout(self.catalog_bar)
@@ -278,6 +282,8 @@ class Window(QMainWindow):
         sync_menu.addSeparator()
         sync_menu.addAction("一键同步", self.synchronize)
         sync_menu.addAction("一键提交本地快照并同步", self.synchronize_with_snapshot)
+        sync_menu.addSeparator()
+        sync_menu.addAction("同步规则…", self.sync_rules)
 
         help_menu = add_menu("帮助")
         self.check_update_action = help_menu.addAction("检查更新…", lambda: self.check_updates(silent=False))
@@ -983,6 +989,81 @@ class Window(QMainWindow):
 
     def synchronize_with_snapshot(self):
         self.operate("同步快照预览", lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=True))
+
+    def rule_targets(self):
+        if not self.root:
+            return []
+        sibling = self.root.parent / catalog.SIBLING
+        return [
+            p for p in self.selected()
+            if p != self.root
+            and p.is_relative_to(self.root)
+            and p != sibling
+            and p not in self.ignored
+            and p not in self.extra_owners
+            and p not in self.worktrees
+            and not linked(p)
+            and not inside_worktree(p)
+        ]
+
+    def sync_rules(self, *, mode="daily"):
+        if self.worker:
+            return
+        if not self.root:
+            return self.warn("请先选择并扫描工作目录")
+        targets = self.rule_targets()
+        if not targets:
+            return self.warn(
+                "请先勾选工作目录内的独立子仓库"
+                "（根仓库、同级知识库与外部目录项目不参与规则同步）"
+            )
+        root = self.root
+
+        def prepare_plan():
+            try:
+                return rules.preview(root, targets, mode=mode), None
+            except (rules.RuleError, Stop, OSError) as exc:
+                return None, exc
+
+        def on_preview(outcome):
+            plan, exc = outcome
+            if exc is not None:
+                self.log(f"规则同步预览失败 · {exc}")
+                rules_ui.show_source_error(self, str(exc))
+                return
+            action = rules_ui.preview_dialog(self, plan)
+            if action is None:
+                self.log("已取消同步规则，未修改子仓库文件")
+                return
+            kind, payload = action
+            if kind == "switch_mode":
+                self.sync_rules(mode=payload)
+                return
+            selected_paths = payload
+            if not selected_paths:
+                self.log("未勾选任何可写入的子仓库，未执行规则同步")
+                return
+
+            def on_applied(report):
+                summary = (
+                    f"规则同步{'已中止' if report.aborted else '完成'} · "
+                    f"已写入 {report.count('written')} · "
+                    f"无需变更 {report.count('unchanged')} · "
+                    f"已跳过 {report.count('skipped')} · "
+                    f"失败 {report.count('failed')}"
+                )
+                if report.aborted:
+                    summary += f" · {report.abort_reason}"
+                self.log(summary)
+                for item in report.results:
+                    if item.status in ("written", "skipped", "failed"):
+                        self.log(f"【{item.rel_name}】{item.file_name} · {item.status} · {item.detail}")
+                if rules_ui.result_dialog(self, report):
+                    self.sync_rules(mode=mode)
+
+            self.single("同步规则", lambda: rules.apply(plan, selected_paths), on_applied)
+
+        self.single("规则同步预览", prepare_plan, on_preview)
 
     def approve(self, identities, *, mode="push"):
         def preview_order(item):

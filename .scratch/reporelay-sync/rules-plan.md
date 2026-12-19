@@ -1,21 +1,23 @@
 # RepoRelay 规则同步实施计划
 
-2026-12-13 · 当前版本 0.10.0 · 拟定目标 0.11.0
+2026-12-19 · 当前版本 0.13.0（`b44998c`） · 目标版本 0.14.0
 
-本轮仅提交本计划与 [功能规格](rules.md)。分类、软件开发、测试和真实项目迁移均未执行。后续按用户指示启动。
+按现状修订本计划与 [功能规格](rules.md) 后启动 RepoRelay 功能开发。先用临时仓库和离屏 Qt 验证；真实 `code/` 规则文件的首次 AI 分类、审核和迁移另行按用户指示执行。
 
 ## 目标与现状
 
 以后只改 `code/CLAUDE.md`，通过 RepoRelay 将通用规则和代码开发规则同步给选中的子仓库。每个子仓同时支持 `CLAUDE.md` 与 `AGENTS.md`，两份文件各自保留项目专有部分。
 
-本次只读盘点工作目录 `/Volumes/LAOMAOTAO/document/code`。主仓库仅有 `CLAUDE.md`，清单中另有 29 个子仓库。下表不包含根仓库和同级知识库。
+本次只读盘点工作目录 `/Volumes/LAOMAOTAO/document/code`（2026-12-19 复核）。主仓库仅有 `CLAUDE.md`（21,636 B，未分区，含 `../myagent`、`../新代基础知识`、`docs/DSH/规则.md`、`docs/agents/*`、`Windows开发经验.md`、`资料/MCQ16144_20261012_SBL_FD1E9680.zip` 等主仓/工作区专有路径），清单中另有 29 个本地已存在子仓库。下表不包含根仓库、同级知识库及未克隆项。
 
-| 现有文件 | 子仓数 | 首次接入重点 |
+| 现有文件 | 子仓数 | 现状归组（SHA-256 前 8 位）与首次接入重点 |
 | --- | ---: | --- |
-| 仅 CLAUDE.md | 17 | 保留原有内容，预览补建 AGENTS.md |
-| 仅 AGENTS.md | 3 | 保留原有内容，预览补建 CLAUDE.md |
-| 两份都有 | 4 | 分别保留专有条款、项目指南和引用关系 |
-| 两份都没有 | 5 | 预览创建两份文件，专有区留空 |
+| 仅 CLAUDE.md | 17 | 10 个完全相同（21,041 B，`e82c63a4`）；6 个 DSH 完全相同（21,351 B，`85a24e6c`，仅末尾多 4 行 `## DSH 专项规则` 指向 `../docs/DSH/`）；1 个独立（`VoiceSnap`，16,220 B）。保留原有内容，预览补建 AGENTS.md |
+| 仅 AGENTS.md | 3 | `SyntecLadViewer`（20,798 B）、`r_lookup`（20,734 B）、`vscode-extension`（913 B），各自不同。保留原有内容，预览补建 CLAUDE.md |
+| 两份都有 | 4 | `SnapCanvas` 与 `SyntecFileManager` 的 `CLAUDE.md` 相同（2,357 B，`694a2d72`）；`PhoneWebcam/CLAUDE.md`（86 B）仅引用 `AGENTS.md`；`dsh-next-prompt` 两份独立。分别保留专有条款、项目指南和引用关系 |
+| 两份都没有 | 5 | `SyntecTraceProbe`、`EnipWelderSimulator`、`dsh-dev-preset`、`dsh-research-preset`、`RepoRelay`。预览创建两份文件，专有区留空 |
+
+注意：4 个现存文件带旧迁移标记 `<!-- migrated-root-rules: ... sha256=... -->`（`SyntecLadViewer/AGENTS.md`、`r_lookup/AGENTS.md`、`dsh-next-prompt/CLAUDE.md`、`dsh-next-prompt/AGENTS.md`），首次整理前须由 RepoRelay 暂停识别并提示人工处理。
 
 现有文件包含旧版公共条款、迁移说明和单项目指南。例如 VoiceSnap 有自己的打包命令，PhoneWebcam 的一份文件引用另一份，部分 DSH 项目保留了专项规则。首次接入不能整份覆盖。多份旧文档完全相同，按精确内容分组可减少重复审阅。以上数量仅为设计依据，运行时重新扫描。
 
@@ -56,7 +58,7 @@
 | 4. 界面与写入 | 增加「同步规则」入口，复用勾选和忽略设置。按仓库与文件展示分段差异。确认后复核来源、Git 边界和两份目标文件，逐文件原子替换。 | 取消不写入，异常可定位到仓库、文件和分区。单仓暂停不阻断其他项目，部分写入可重新预览补齐。 |
 | 5. 回归与交付 | 用临时 Git 仓库和 Qt 离屏界面逐项执行规格验收，回归同步、凭证、工作树、清单及忽略功能。 | 记录测试结果和未实测平台，另行更新使用说明与版本记录。 |
 
-开发阶段拟将规则解析和写入、界面与主窗口接线分开。新测试放在项目 `test/` 下，确保现有 `python -m unittest -v` 可以发现。验收需包含旧模板副本、混合条款、项目例外、冲突、引用关系、双文件差异、编码和预览后并发修改等样例。
+开发阶段将规则解析与写入（`rules.py`）、对话框界面（`rules_ui.py`）与主窗口接线（`app.py`）分开。遵循 RepoRelay 现有测试文件约定，新测试平铺在仓库根目录 `test_rules.py`，确保 `python -m unittest -v` 直接发现。`0.12.0`/`0.13.0` 新增的外部目录项目（`not path.is_relative_to(root)`）首版显式排除，不参与规则下发。当前工作区另有未提交的扫描/核对耗时与性能优化改动（`app.py`、`catalog.py`、`relay.py`、`test_catalog.py`、`test_relay.py`），本轮实现避免改写或回退这些改动。验收需包含旧模板副本、旧迁移标记（`migrated-root-rules`）、混合条款、项目例外、冲突、引用关系、双文件差异、BOM/CRLF/LF 编码、外部目录排除和预览后并发修改等样例。
 
 ## 实际启用安排
 
