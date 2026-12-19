@@ -572,7 +572,7 @@ class Desktop(unittest.TestCase):
     def test_menubar_actions_and_visibility(self):
         import catalog
         titles = [a.text() for a in self.w.menuBar().actions()]
-        self.assertEqual(titles, ["仓库", "账号", "同步", "帮助"])
+        self.assertEqual(titles, ["仓库", "账号", "同步", "工具", "帮助"])
         repo_actions = {a.text(): a for a in self.w.menuBar().actions()[0].menu().actions() if a.text()}
         for name in ("选择工作目录…", "重新扫描", "新增其他目录项目…", "项目建仓…", "匹配 code 子仓库…", "导出清单…", "从清单恢复…"):
             self.assertIn(name, repo_actions)
@@ -918,3 +918,48 @@ class Desktop(unittest.TestCase):
             self.wait()
         self.assertEqual(mock_ed.call_count, 1)
         self.assertEqual(called_modes, ["onboard", "onboard"])
+
+    def test_dsh_pack_menu_and_dialog(self):
+        import dsh_pack_ui
+        import test_dsh_pack
+
+        # 菜单栏包含「工具 → DSH 配置打包与同步…」
+        menus = {a.text(): a.menu() for a in self.w.menuBar().actions()}
+        self.assertIn("工具", menus)
+        tool_actions = [a.text() for a in menus["工具"].actions() if a.text()]
+        self.assertIn("DSH 配置打包与同步…", tool_actions)
+
+        src_dsh = self.base / "dsh_src"
+        dst_dsh = self.base / "dsh_dst"
+        plugin_src = self.base / "dsh_plugin"
+        sync_dir = self.base / "dsh_sync"
+        test_dsh_pack.make_fixture_dsh(src_dsh, plugin_src)
+
+        dlg = dsh_pack_ui.DshPackDialog(
+            self.w, app.Worker, default_dsh_home=src_dsh, default_sync_dir=sync_dir
+        )
+        self.assertFalse(dlg._imp_overwrite_secrets.isChecked())
+
+        def wait_dlg():
+            deadline = time.monotonic() + 20
+            while dlg.worker is not None:
+                self.gui.processEvents()
+                time.sleep(0.01)
+                self.assertLess(time.monotonic(), deadline)
+            self.gui.processEvents()
+
+        dlg._export_btn.click()
+        wait_dlg()
+        self.assertEqual(dlg.last_result[0], "export")
+        self.assertTrue((sync_dir / ".gitignore").is_file())
+        self.assertFalse((sync_dir / "dsh" / ".credentials.yaml").exists())
+
+        # 目标机已有密钥：导入默认不覆盖
+        dst_dsh.mkdir()
+        (dst_dsh / ".credentials.yaml").write_text("KEEP-EXISTING\n", encoding="utf-8")
+        dlg._dsh_edit.setText(str(dst_dsh))
+        dlg._import_btn.click()
+        wait_dlg()
+        self.assertEqual(dlg.last_result[0], "import")
+        self.assertEqual((dst_dsh / ".credentials.yaml").read_text(encoding="utf-8"), "KEEP-EXISTING\n")
+        dlg.deleteLater()

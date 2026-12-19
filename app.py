@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 import catalog
+import dsh_pack_ui
 import github_projects
 import manifest
 import project_ui
@@ -288,6 +289,9 @@ class Window(QMainWindow):
         sync_menu.addAction("编辑规则…", self.edit_rules)
         sync_menu.addAction("同步规则…", self.sync_rules)
 
+        tools_menu = add_menu("工具")
+        self.dsh_pack_action = tools_menu.addAction("DSH 配置打包与同步…", self.open_dsh_pack)
+
         help_menu = add_menu("帮助")
         self.check_update_action = help_menu.addAction("检查更新…", lambda: self.check_updates(silent=False))
         help_menu.addAction("打开发布页面", lambda: QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL)))
@@ -454,6 +458,20 @@ class Window(QMainWindow):
         if dlg.saved:
             self.manage.setText(f"管理账号 ({len(self.accounts.keys)})")
             self.refresh_keys()
+
+    def open_dsh_pack(self):
+        if self.worker or self.download_worker:
+            return self.warn("任务仍在执行，请等待结束后再打开 DSH 配置工具")
+        default_sync = (self.root / "dsh-config") if self.root else None
+        dlg = dsh_pack_ui.DshPackDialog(self, Worker, default_sync_dir=default_sync)
+        dlg.exec()
+        if dlg.last_result is not None:
+            kind, res = dlg.last_result
+            if kind == "export":
+                self.log(f"DSH 配置导出完成 · 非密钥 {res.file_count} 项 · 密钥包 {'已生成' if res.secrets_zip else '未生成'}")
+            else:
+                self.log(f"DSH 配置导入完成 · 恢复 {res.restored_count} 项 · 保留已有密钥 {len(res.kept_secrets)} 项")
+        dlg.deleteLater()
 
     def manage_keys(self):
         if project_ui.edit_accounts(self):
