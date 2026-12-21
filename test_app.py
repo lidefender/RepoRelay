@@ -1210,3 +1210,182 @@ class Desktop(unittest.TestCase):
         self.assertIn("old-br", run(self.p, "branch", "--list", "old-br"))
         dlg.deleteLater()
         _ = worktrees
+
+    def test_row_single_snapshot_and_sync_with_snapshot(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QLineEdit, QMessageBox
+        import catalog
+
+        # 准备第二个独立仓库（保持勾选）+ 非仓库外部目录 + 清单缺失项
+        run(self.base, "init", "--bare", "-b", "main", "remote2")
+        p2 = self.root / "项目二"
+        run(self.base, "clone", "remote2", str(p2))
+        run(p2, "config", "user.name", "测试")
+        run(p2, "config", "user.email", "gui@example.invalid")
+        (p2 / "other.txt").write_text("p2-local", encoding="utf-8")
+
+        ext_plain = self.base / "普通目录"
+        ext_plain.mkdir()
+        (self.root / catalog.FILENAME).write_text(
+            '{"alice":{"repositories":{"missing_repo":"https://github.com/alice/missing_repo"}}}',
+            encoding="utf-8",
+        )
+        self.w.rescan()
+        self.wait()
+        self.w.add_external_path(ext_plain)
+        self.wait()
+
+        def menu_actions(row):
+            menu = self.w._build_row_menu(row)
+            acts = {a.text(): a for a in menu.actions() if a.text()}
+            return menu, acts
+
+        # 1) 菜单可见性与启禁用校验
+        m_ok, a_ok = menu_actions(self.w.rows[self.p])
+        self.assertIn("保存此仓快照", a_ok)
+        self.assertIn("保存此仓快照并同步", a_ok)
+        self.assertTrue(a_ok["保存此仓快照"].isEnabled())
+        self.assertTrue(a_ok["保存此仓快照并同步"].isEnabled())
+        m_ok.deleteLater()
+
+        no_remote = self.root / "无远端项目"
+        m_nr, a_nr = menu_actions(self.w.rows[no_remote])
+        self.assertIn("保存此仓快照", a_nr)
+        self.assertIn("保存此仓快照并同步", a_nr)
+        self.assertFalse(a_nr["保存此仓快照"].isEnabled())
+        self.assertFalse(a_nr["保存此仓快照并同步"].isEnabled())
+        m_nr.deleteLater()
+
+        m_dir, a_dir = menu_actions(self.w.folders[ext_plain])
+        self.assertNotIn("保存此仓快照", a_dir)
+        self.assertNotIn("保存此仓快照并同步", a_dir)
+        m_dir.deleteLater()
+
+        missing_path = self.root / "missing_repo"
+        m_cat, a_cat = menu_actions(self.w.catalog_rows[missing_path])
+        self.assertNotIn("保存此仓快照", a_cat)
+        self.assertNotIn("保存此仓快照并同步", a_cat)
+        m_cat.deleteLater()
+
+        # 取消勾选项目一，保持项目二已勾选
+        self.w.table.item(self.w.rows[self.p], 0).setCheckState(Qt.Unchecked)
+        self.assertNotIn(self.p, self.w.selected())
+        self.assertIn(p2, self.w.selected())
+
+        def trigger_exact(row, label_text):
+            box = self.w.table.cellWidget(row, 5)
+            more = next(b for b in box.findChildren(QPushButton) if b.text() == "⋯")
+            menu = more.menu()
+            menu.aboutToShow.emit()
+            action = next(a for a in menu.actions() if a.text() == label_text)
+            action.trigger()
+
+        # 2) 取消单仓保存快照：两仓均不提交
+        with patch("app.confirm", return_value=None) as dlg:
+            trigger_exact(self.w.rows[self.p], "保存此仓快照")
+            self.wait()
+            dlg.assert_called_once()
+            self.assertIn("source", dlg.call_args.args[3])
+            self.assertNotIn("other.txt", dlg.call_args.args[3])
+        self.assertFalse(run(self.p, "ls-files"))
+        self.assertFalse(run(p2, "ls-files"))
+
+        # 3) 确认单仓保存快照：仅项目一本地提交，不推远端，项目二与勾选状态不变
+        self.dialog_click("确认保存快照")
+        trigger_exact(self.w.rows[self.p], "保存此仓快照")
+        self.wait()
+        self.assertEqual(run(self.p, "ls-files"), "source")
+        self.assertFalse(run(self.base / "remote", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(p2, "ls-files"))
+        self.assertNotIn(self.p, self.w.selected())
+        self.assertIn(p2, self.w.selected())
+
+        # 4) 无本地改动时单仓保存快照：不弹确认框
+        with patch("app.confirm") as dlg:
+            trigger_exact(self.w.rows[self.p], "保存此仓快照")
+            self.wait()
+            dlg.assert_not_called()
+        self.assertIn("没有可保存的本地改动", self.w.details.toPlainText())
+
+        # 5) 单仓保存快照并同步：仅项目一提交并推送，项目二与勾选状态不变
+        (self.p / "second.txt").write_text("second", encoding="utf-8")
+        self.dialog_click("确认同步")
+        trigger_exact(self.w.rows[self.p], "保存此仓快照并同步")
+        self.wait()
+        self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
+        self.assertEqual(run(self.base / "remote", "show", "main:second.txt"), "second")
+        self.assertFalse(run(p2, "ls-files"))
+        self.assertFalse(run(self.base / "remote2", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertNotIn(self.p, self.w.selected())
+        self.assertIn(p2, self.w.selected())
+
+        # 6) 已最新且无改动时单仓保存快照并同步：不弹确认框
+        with patch("app.confirm") as dlg:
+            trigger_exact(self.w.rows[self.p], "保存此仓快照并同步")
+            self.wait()
+            dlg.assert_not_called()
+        self.assertIn("没有可同步的内容", self.w.details.toPlainText())
+
+        # 7) 仅远端领先（本地无改动）单仓保存快照并同步：无提交说明输入框，快进成功且不影响项目二
+        other = self.base / "other_clone"
+        run(self.base, "clone", "remote", str(other))
+        run(other, "config", "user.name", "远端")
+        run(other, "config", "user.email", "other@example.invalid")
+        (other / "remote_only.txt").write_text("from-remote", encoding="utf-8")
+        run(other, "add", "remote_only.txt")
+        run(other, "commit", "-m", "remote commit")
+        run(other, "push")
+
+        def check_no_commit_input(dlg):
+            self.assertFalse(dlg.findChildren(QLineEdit))
+
+        self.dialog_click("确认同步", check_no_commit_input)
+        trigger_exact(self.w.rows[self.p], "保存此仓快照并同步")
+        self.wait()
+        self.assertEqual((self.p / "remote_only.txt").read_text(encoding="utf-8"), "from-remote")
+        self.assertFalse(run(p2, "ls-files"))
+
+        # 8) 单仓同步遇冲突：仅暂停项目一并禁用两项，放弃合并后自动恢复启用
+        (other / "source").write_text("remote-conflict", encoding="utf-8")
+        run(other, "add", "source")
+        run(other, "commit", "-m", "remote edit")
+        run(other, "push")
+        (self.p / "source").write_text("local-conflict", encoding="utf-8")
+
+        self.dialog_click("确认同步")
+        trigger_exact(self.w.rows[self.p], "保存此仓快照并同步")
+        self.wait()
+        dlg = self.gui.activeModalWidget()
+        if isinstance(dlg, QDialog):
+            dlg.accept()
+        self.assertNotIn(self.p, self.w.repos)
+        self.assertIn(p2, self.w.selected())
+        self.assertFalse(run(p2, "ls-files"))
+
+        m_conf, a_conf = menu_actions(self.w.rows[self.p])
+        self.assertFalse(a_conf["保存此仓快照"].isEnabled())
+        self.assertFalse(a_conf["保存此仓快照并同步"].isEnabled())
+        m_conf.deleteLater()
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            self.trigger_row_action(self.w.rows[self.p], "放弃合并（保留改动）")
+        m_rec, a_rec = menu_actions(self.w.rows[self.p])
+        self.assertTrue(a_rec["保存此仓快照"].isEnabled())
+        self.assertTrue(a_rec["保存此仓快照并同步"].isEnabled())
+        m_rec.deleteLater()
+
+        # 9) 重入与未就绪防御提示
+        with patch.object(self.w, "warn") as mock_warn:
+            self.w.download_worker = object()
+            try:
+                self.w.snapshot_single(self.p)
+                self.w.sync_with_snapshot_single(self.p)
+            finally:
+                self.w.download_worker = None
+            self.assertEqual(mock_warn.call_count, 2)
+            self.assertIsNone(self.w.worker)
+        with patch.object(self.w, "warn") as mock_warn:
+            self.w.snapshot_single(no_remote)
+            self.w.sync_with_snapshot_single(no_remote)
+            self.assertEqual(mock_warn.call_count, 2)
+            self.assertIsNone(self.w.worker)

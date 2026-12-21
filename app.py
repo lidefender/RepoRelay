@@ -528,6 +528,17 @@ class Window(QMainWindow):
 
         if kind == "repo" and local_path is not None:
             menu.addSeparator()
+            ready = bool(self.root and local_path in self.repos)
+            snap_action = menu.addAction(
+                "保存此仓快照",
+                lambda _=False, p=local_path: self.snapshot_single(p),
+            )
+            snap_action.setEnabled(ready)
+            sync_snap_action = menu.addAction(
+                "保存此仓快照并同步",
+                lambda _=False, p=local_path: self.sync_with_snapshot_single(p),
+            )
+            sync_snap_action.setEnabled(ready)
             menu.addAction("重新扫描此仓库", lambda _=False, p=local_path: self.rescan_single(p))
             state = self.row_states.get(local_path)
             if isinstance(state, MergePending):
@@ -1429,6 +1440,13 @@ class Window(QMainWindow):
     def snapshot_only(self):
         self.operate("快照预览", preview_snapshot)
 
+    def snapshot_single(self, path):
+        if self.worker or self.download_worker:
+            return self.warn("任务仍在执行，请等待结束后再操作")
+        if not self.root or path not in self.repos:
+            return self.warn("该仓库当前未就绪，请先处理状态或重新扫描")
+        self.operate("快照预览", preview_snapshot, paths=[path])
+
     def download(self):
         self.operate("拉取", pull)
 
@@ -1440,6 +1458,17 @@ class Window(QMainWindow):
 
     def synchronize_with_snapshot(self):
         self.operate("同步快照预览", lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=True))
+
+    def sync_with_snapshot_single(self, path):
+        if self.worker or self.download_worker:
+            return self.warn("任务仍在执行，请等待结束后再操作")
+        if not self.root or path not in self.repos:
+            return self.warn("该仓库当前未就绪，请先处理状态或重新扫描")
+        self.operate(
+            "同步快照预览",
+            lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=True),
+            paths=[path],
+        )
 
     def rule_targets(self):
         if not self.root:
