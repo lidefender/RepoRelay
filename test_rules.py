@@ -1,13 +1,16 @@
 """rules.py 的单元测试：三段式解析、校验、保护、原子写入与并发变化检测。"""
 import hashlib
+import json
 import os
 import stat
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import catalog
 import rules
 
 
@@ -485,6 +488,257 @@ class RulesTest(unittest.TestCase):
         e_staged = rules.load_editable_doc(self.root, bad_child, "CLAUDE.md", is_source=False)
         self.assertFalse(e_staged.editable)
         self.assertIn("暂存", e_staged.reason)
+
+    def _write_catalog(self, target_file=None, *, myagent_rel="../myagent", include_myagent_rel=True):
+        data = {
+            "lidefender": {
+                "locations": {
+                    "code": "root",
+                    "新代基础知识": "sibling",
+                    "myagent": "external",
+                },
+                "repositories": {
+                    "code": "https://github.com/lidefender/code",
+                    "RepoRelay": "https://github.com/lidefender/RepoRelay",
+                    "新代基础知识": "https://github.com/lidefender/syntecclub",
+                    "myagent": "https://github.com/lidefender/myagent",
+                },
+            }
+        }
+        if include_myagent_rel:
+            data["lidefender"]["relative"] = {"myagent": myagent_rel}
+        path = target_file if target_file is not None else self.root / catalog.FILENAME
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def _common_with_repo_paths(self, *, code=".", kb="../新代基础知识", agent="../myagent", extra_self=False):
+        extra = f"* `RepoRelay`: `{'.' if extra_self else 'RepoRelay'}` (self)\n" if extra_self else ""
+        return (
+            "开始先读 `README.md`、`docs/开发状态.md`、`.scratch/<feature>/`，示例 `../foo` 不应改写。\n\n"
+            "<!-- REPORelay:REPO_PATHS:BEGIN -->\n"
+            f"- `code`：`{code}`（独立代码项目主工作区）\n"
+            f"- `新代基础知识`：`{kb}`（SYNTEC 知识库）\n"
+            f"* `myagent`: `{agent}` (Agent 知识库)\n"
+            f"{extra}"
+            "<!-- REPORelay:REPO_PATHS:END -->\n"
+        )
+
+    def test_repo_paths_multilevel_rewrite_idempotent_and_preserves_other_links(self):
+        self._write_catalog()
+        (self.root / "CLAUDE.md").write_bytes(make_source(common=self._common_with_repo_paths(extra_self=True)))
+
+        r1 = self.make_child("RepoRelay")
+        r2 = self.make_child("github/LadDiff")
+        r3 = self.make_child("plugin/Plugin范例/Plugin")
+        # 目标 r1 预置 BOM + CRLF 文件，验证保留 BOM/CRLF 与 PROJECT
+        old_r1 = make_target(common="旧通用规则\n", dev="开发规则 v1\n", project="保留专有\n", eol="\r\n", bom=True)
+        (r1 / "CLAUDE.md").write_bytes(old_r1)
+        (r1 / "AGENTS.md").write_bytes(old_r1)
+
+        plan = rules.preview(self.root, [r1, r2, r3], mode="daily")
+        self.assertTrue(all(rp.actionable for rp in plan.repos))
+        report = rules.apply(plan)
+        self.assertFalse(report.aborted)
+        self.assertEqual(report.count("written"), 6)
+
+        # 验证 BOM + CRLF 与前缀/冒号/说明/正文其他链接均原样保留
+        r1_raw = (r1 / "CLAUDE.md").read_bytes()
+        self.assertTrue(r1_raw.startswith(b"\xef\xbb\xbf"))
+        r1_text = r1_raw[3:].decode("utf-8")
+        self.assertIn("\r\n", r1_text)
+        self.assertIn("- `code`：`..`（独立代码项目主工作区）\r\n", r1_text)
+        self.assertIn("- `新代基础知识`：`../../新代基础知识`（SYNTEC 知识库）\r\n", r1_text)
+        self.assertIn("* `myagent`: `../../myagent` (Agent 知识库)\r\n", r1_text)
+        self.assertIn("* `RepoRelay`: `.` (self)\r\n", r1_text)
+        self.assertIn("`README.md`、`docs/开发状态.md`、`.scratch/<feature>/`，示例 `../foo` 不应改写。", r1_text)
+        self.assertIn("保留专有", r1_text)
+
+        r2_text = (r2 / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("- `code`：`../..`（独立代码项目主工作区）\n", r2_text)
+        self.assertIn("- `新代基础知识`：`../../../新代基础知识`（SYNTEC 知识库）\n", r2_text)
+        self.assertIn("* `myagent`: `../../../myagent` (Agent 知识库)\n", r2_text)
+
+        r3_text = (r3 / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("- `code`：`../../..`（独立代码项目主工作区）\n", r3_text)
+        self.assertIn("- `新代基础知识`：`../../../../新代基础知识`（SYNTEC 知识库）\n", r3_text)
+        self.assertIn("* `myagent`: `../../../../myagent` (Agent 知识库)\n", r3_text)
+
+        # 二次预览全仓零差异
+        plan2 = rules.preview(self.root, [r1, r2, r3], mode="daily")
+        self.assertTrue(all(rp.status == "unchanged" for rp in plan2.repos))
+
+        # 手改子仓 REPO_PATHS 路径会被本地防手改拦截
+        tampered = r2_text.replace("../../../myagent", "../wrong")
+        (r2 / "CLAUDE.md").write_text(tampered, encoding="utf-8")
+        plan3 = rules.preview(self.root, [r2], mode="daily")
+        self.assertEqual(plan3.repos[0].status, "blocked")
+        self.assertIn("本地修改", plan3.repos[0].reason)
+
+    def test_repo_paths_onboard_upgrade_downgrade_and_editor(self):
+        self._write_catalog()
+        (self.root / "CLAUDE.md").write_bytes(make_source(common=self._common_with_repo_paths()))
+        child = self.make_child("sub_onboard")
+
+        # 1) onboard：草稿已填正确相对路径 -> 正文一致仅补校验值
+        exact_draft = make_target(
+            common=self._common_with_repo_paths(code="..", kb="../../新代基础知识", agent="../../myagent"),
+            include_hashes=False,
+        )
+        (child / "CLAUDE.md").write_bytes(exact_draft)
+        # 另一份草稿填了主仓视角路径 -> 识别为 COMMON 有差异
+        root_draft = make_target(common=self._common_with_repo_paths(), include_hashes=False)
+        (child / "AGENTS.md").write_bytes(root_draft)
+
+        onboard_plan = rules.preview(self.root, [child], mode="onboard")
+        by_name = {f.name: f for f in onboard_plan.repos[0].files}
+        self.assertEqual(by_name["CLAUDE.md"].changed_sections, ())
+        self.assertIn("正文已一致", by_name["CLAUDE.md"].reason)
+        self.assertEqual(by_name["AGENTS.md"].changed_sections, ("COMMON",))
+        self.assertEqual(rules.apply(onboard_plan).count("written"), 2)
+
+        # 2) 清单中 myagent 相对路径变化 -> 日常模式自动检出并更新
+        self._write_catalog(myagent_rel="../ai/myagent")
+        update_plan = rules.preview(self.root, [child], mode="daily")
+        self.assertEqual(update_plan.repos[0].status, "ready")
+        self.assertEqual(rules.apply(update_plan).count("written"), 2)
+        self.assertIn("../../ai/myagent", (child / "CLAUDE.md").read_text(encoding="utf-8"))
+
+        # 3) 编辑器：子仓只改 PROJECT 时保留含 REPO_PATHS 的 COMMON 与 SHA256 逐字节不变
+        before_child = (child / "CLAUDE.md").read_bytes()
+        entry = rules.load_editable_doc(self.root, child, "CLAUDE.md", is_source=False)
+        self.assertTrue(entry.editable)
+        saved, _ = rules.save_edited_doc(entry, dict(entry.sections_lf, PROJECT="# 项目专有规则\n\n更新专有"))
+        self.assertEqual(
+            saved[:saved.index(b"<!-- REPORelay:PROJECT:BEGIN -->")],
+            before_child[:before_child.index(b"<!-- REPORelay:PROJECT:BEGIN -->")],
+        )
+        # 主规则编辑器实时拦截非法 REPO_PATHS
+        src_entry = rules.load_editable_doc(self.root, self.root, "CLAUDE.md", is_source=True)
+        bad_common = "# 通用规则\n\n<!-- REPORelay:REPO_PATHS:BEGIN -->\n非法行\n<!-- REPORelay:REPO_PATHS:END -->"
+        with self.assertRaises(rules.RuleError):
+            rules.build_edited_bytes(src_entry, dict(src_entry.sections_lf, COMMON=bad_common))
+
+        # 4) 平滑回退：主规则移除 REPO_PATHS 并删除清单，仍可正常更新
+        (self.root / "CLAUDE.md").write_bytes(make_source(common="不含锚点的新通用规则\n"))
+        (self.root / catalog.FILENAME).unlink()
+        downgrade_plan = rules.preview(self.root, [child], mode="daily")
+        self.assertEqual(downgrade_plan.repos[0].status, "ready")
+        self.assertEqual(rules.apply(downgrade_plan).count("written"), 2)
+        self.assertNotIn("REPO_PATHS", (child / "CLAUDE.md").read_text(encoding="utf-8"))
+
+    def test_repo_paths_custom_catalog_overrides_and_apply_concurrent_guard(self):
+        custom_cat = Path(self._tmp.name) / "custom-catalog.json"
+        self._write_catalog(custom_cat, include_myagent_rel=False)
+        (self.root / "CLAUDE.md").write_bytes(make_source(common=self._common_with_repo_paths()))
+        child = self.make_child("app_override")
+
+        # 无 relative 且无 overrides 时报错
+        with self.assertRaises(rules.RuleError) as ctx:
+            rules.preview(self.root, [child], catalog_file=custom_cat)
+        self.assertIn("缺少相对路径", str(ctx.exception))
+
+        # 提供 catalog_overrides 后成功解析并计算相对路径
+        book = catalog.load(custom_cat)
+        myagent_entry = next(e for e in book.entries if e.name == "myagent")
+        custom_agent_dir = Path(self._tmp.name) / "custom_agents" / "myagent"
+        plan = rules.preview(
+            self.root,
+            [child],
+            catalog_file=custom_cat,
+            catalog_overrides={myagent_entry: custom_agent_dir},
+        )
+        self.assertEqual(plan.repos[0].status, "ready")
+        self.assertIn("../../custom_agents/myagent", plan.repos[0].files[0].after_raw.decode("utf-8"))
+
+        # 预览后修改清单文件 -> apply() 安全中止
+        custom_cat.write_text(custom_cat.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        aborted1 = rules.apply(plan)
+        self.assertTrue(aborted1.aborted)
+        self.assertIn("地址清单", aborted1.abort_reason)
+
+        # 预览后删除清单文件 -> apply() 安全中止不抛未捕获异常
+        plan2 = rules.preview(
+            self.root,
+            [child],
+            catalog_file=custom_cat,
+            catalog_overrides={myagent_entry: custom_agent_dir},
+        )
+        custom_cat.unlink()
+        aborted2 = rules.apply(plan2)
+        self.assertTrue(aborted2.aborted)
+        self.assertIn("地址清单", aborted2.abort_reason)
+
+    def test_repo_paths_validation_errors_and_cross_drive_rejected(self):
+        child = self.make_child("app_err")
+
+        # 1) 缺失清单
+        (self.root / "CLAUDE.md").write_bytes(make_source(common=self._common_with_repo_paths()))
+        with self.assertRaises(rules.RuleError) as ctx:
+            rules.preview(self.root, [child])
+        self.assertIn("未找到地址清单", str(ctx.exception))
+
+        # 2) 未登记仓库名
+        self._write_catalog()
+        unknown_common = (
+            "<!-- REPORelay:REPO_PATHS:BEGIN -->\n"
+            "- `unknown_repo`：`../unknown_repo`\n"
+            "<!-- REPORelay:REPO_PATHS:END -->\n"
+        )
+        (self.root / "CLAUDE.md").write_bytes(make_source(common=unknown_common))
+        with self.assertRaises(rules.RuleError) as ctx:
+            rules.preview(self.root, [child])
+        self.assertIn("未在地址清单", str(ctx.exception))
+
+        # 3) 跨盘符（通过不同 Windows 盘符路径拦截）
+        with self.assertRaises(rules.RuleError) as ctx:
+            rules._rel_posix(Path("C:/myagent"), Path("D:/code/app_err"))
+        self.assertIn("不支持跨盘符", str(ctx.exception))
+
+        # 在 preview 中跨盘符直接暂停对应子仓（不降级为绝对路径）
+        (self.root / "CLAUDE.md").write_bytes(make_source(common=self._common_with_repo_paths()))
+        with mock.patch("rules.os.path.relpath", side_effect=ValueError("path is on mount 'C:', start on mount 'D:'")):
+            cross_plan = rules.preview(self.root, [child])
+        self.assertEqual(cross_plan.repos[0].status, "blocked")
+        self.assertIn("不支持跨盘符", cross_plan.repos[0].reason)
+
+        # 4) 各类格式与位置非法用例
+        nfd_name = unicodedata.normalize("NFD", "café")
+        nfc_name = unicodedata.normalize("NFC", "café")
+        bad_docs = [
+            # 放在 DEVELOPMENT 中
+            make_source(common="普通\n", dev="<!-- REPORelay:REPO_PATHS:BEGIN -->\n- `code`：`.`\n<!-- REPORelay:REPO_PATHS:END -->\n"),
+            # 放在 PROJECT 中
+            make_source(common="普通\n", project="<!-- REPORelay:REPO_PATHS:BEGIN -->\n- `code`：`.`\n<!-- REPORelay:REPO_PATHS:END -->\n"),
+            # 空区块
+            make_source(common="<!-- REPORelay:REPO_PATHS:BEGIN -->\n\n<!-- REPORelay:REPO_PATHS:END -->\n"),
+            # 未闭合
+            make_source(common="<!-- REPORelay:REPO_PATHS:BEGIN -->\n- `code`：`.`\n"),
+            # 多余 END
+            make_source(common="<!-- REPORelay:REPO_PATHS:END -->\n"),
+            # 重复区块
+            make_source(common=(
+                "<!-- REPORelay:REPO_PATHS:BEGIN -->\n- `code`：`.`\n<!-- REPORelay:REPO_PATHS:END -->\n"
+                "<!-- REPORelay:REPO_PATHS:BEGIN -->\n- `myagent`：`../myagent`\n<!-- REPORelay:REPO_PATHS:END -->\n"
+            )),
+            # 空白仓库名
+            make_source(common="<!-- REPORelay:REPO_PATHS:BEGIN -->\n- `   `：`.`\n<!-- REPORelay:REPO_PATHS:END -->\n"),
+            # 仓库名含首尾空格
+            make_source(common="<!-- REPORelay:REPO_PATHS:BEGIN -->\n- ` code `：`.`\n<!-- REPORelay:REPO_PATHS:END -->\n"),
+            # 空白路径
+            make_source(common="<!-- REPORelay:REPO_PATHS:BEGIN -->\n- `code`：`  `\n<!-- REPORelay:REPO_PATHS:END -->\n"),
+            # 重复仓库名（含 NFC/NFD 等价）
+            make_source(common=(
+                "<!-- REPORelay:REPO_PATHS:BEGIN -->\n"
+                f"- `{nfc_name}`：`.`\n"
+                f"- `{nfd_name}`：`..`\n"
+                "<!-- REPORelay:REPO_PATHS:END -->\n"
+            )),
+            # 大小写错误
+            make_source(common="<!-- REPORELAY:REPO_PATHS:BEGIN -->\n- `code`：`.`\n<!-- REPORELAY:REPO_PATHS:END -->\n"),
+        ]
+        for raw in bad_docs:
+            with self.assertRaises(rules.RuleError):
+                rules.parse_document(raw, is_source=True)
 
 
 if __name__ == "__main__":

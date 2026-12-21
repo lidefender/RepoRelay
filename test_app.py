@@ -860,6 +860,55 @@ class Desktop(unittest.TestCase):
         self.assertIn("?? CLAUDE.md", run(self.p, "status", "--porcelain=v1"))
         self.assertIn("?? AGENTS.md", run(self.p, "status", "--porcelain=v1"))
 
+    def test_rules_sync_with_repo_paths_and_custom_catalog(self):
+        import json
+        import test_rules
+
+        # 准备自定义地址清单，登记 code、新代基础知识与外部 myagent
+        custom_cat = self.base / "custom-rules-catalog.json"
+        custom_cat.write_text(json.dumps({
+            "lidefender": {
+                "locations": {
+                    "code": "root",
+                    "新代基础知识": "sibling",
+                    "myagent": "external",
+                },
+                "repositories": {
+                    "code": "https://github.com/lidefender/code",
+                    "新代基础知识": "https://github.com/lidefender/syntecclub",
+                    "myagent": "https://github.com/lidefender/myagent",
+                },
+                "relative": {
+                    "myagent": "../myagent",
+                },
+            }
+        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.w.settings.setValue(self.w.catalog_key(), str(custom_cat))
+
+        common = (
+            "通用正文\n\n"
+            "<!-- REPORelay:REPO_PATHS:BEGIN -->\n"
+            "- `code`：`.`（主工作区）\n"
+            "- `新代基础知识`：`../新代基础知识`（知识库）\n"
+            "- `myagent`：`../myagent`（Agent 库）\n"
+            "<!-- REPORelay:REPO_PATHS:END -->\n"
+        )
+        (self.root / "CLAUDE.md").write_bytes(test_rules.make_source(common=common))
+
+        results_seen = []
+        with patch("rules_ui.preview_dialog", side_effect=lambda _p, plan: ("apply", [self.p])), \
+             patch("rules_ui.result_dialog", side_effect=lambda _p, r: (results_seen.append(r), False)[1]):
+            self.w.sync_rules()
+            self.wait()
+            self.wait()
+
+        self.assertEqual(len(results_seen), 1)
+        self.assertFalse(results_seen[0].aborted)
+        text = (self.p / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("- `code`：`..`（主工作区）\n", text)
+        self.assertIn("- `新代基础知识`：`../../新代基础知识`（知识库）\n", text)
+        self.assertIn("- `myagent`：`../../myagent`（Agent 库）\n", text)
+
     def test_rule_editor_and_preview_jump(self):
         from PySide6.QtWidgets import QMessageBox
         import rules

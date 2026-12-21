@@ -1540,10 +1540,18 @@ class Window(QMainWindow):
                 "（根仓库、同级知识库与外部目录项目不参与规则同步）"
             )
         root = self.root
+        catalog_file = self.catalog_file()
+        catalog_overrides = dict(self.catalog_overrides)
 
         def prepare_plan():
             try:
-                return rules.preview(root, targets, mode=mode), None
+                return rules.preview(
+                    root,
+                    targets,
+                    mode=mode,
+                    catalog_file=catalog_file,
+                    catalog_overrides=catalog_overrides,
+                ), None
             except (rules.RuleError, Stop, OSError) as exc:
                 return None, exc
 

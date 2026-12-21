@@ -7,9 +7,11 @@ import os
 import re
 import stat
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import catalog
 from relay import Stop, inside_worktree, linked, run
 
 SOURCE_NAME = "CLAUDE.md"
@@ -49,6 +51,12 @@ EXAMPLE_TEMPLATE = """<!-- REPORelay:COMMON:BEGIN -->
 _EXACT_BEGIN = re.compile(r"^<!-- REPORelay:(COMMON|DEVELOPMENT|PROJECT):BEGIN -->$")
 _EXACT_END = re.compile(r"^<!-- REPORelay:(COMMON|DEVELOPMENT|PROJECT):END -->$")
 _EXACT_SHA = re.compile(r"^<!-- REPORelay:(COMMON|DEVELOPMENT):SHA256=([0-9a-f]{64}) -->$")
+_EXACT_REPO_PATHS_BEGIN = re.compile(r"^<!-- REPORelay:REPO_PATHS:BEGIN -->$")
+_EXACT_REPO_PATHS_END = re.compile(r"^<!-- REPORelay:REPO_PATHS:END -->$")
+_REPO_PATH_LINE = re.compile(
+    r"^(?P<prefix>\s*[-*]\s+`)(?P<name>[^`\r\n]+)(?P<mid>`\s*[:：]\s*`)(?P<path>[^`\r\n]+)(?P<suffix>`.*)$"
+)
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _ANY_REPORELAY = re.compile(r"reporelay\s*:", re.IGNORECASE)
 _LEGACY_MIGRATED = re.compile(r"<!--\s*migrated-root-rules\s*:", re.IGNORECASE)
 _FOREIGN_RULE_MARKER = re.compile(
@@ -97,12 +105,27 @@ class SectionSpan:
 
 
 @dataclass(frozen=True)
+class RepoPathEntry:
+    name: str
+    path_text: str
+    line_idx: int
+
+
+@dataclass(frozen=True)
+class RepoPathsBlock:
+    begin_line_idx: int
+    end_line_idx: int
+    entries: tuple[RepoPathEntry, ...]
+
+
+@dataclass(frozen=True)
 class ParsedDoc:
     text: str
     has_bom: bool
     eol: str
     sections: dict[str, SectionSpan]
     has_hashes: bool
+    repo_paths: RepoPathsBlock | None = None
 
 
 @dataclass(frozen=True)
@@ -166,6 +189,8 @@ class RulePlan:
     mode: str  # daily | onboard
     source: SourceDoc
     repos: tuple[RepoPlan, ...]
+    catalog_file: Path | None = None
+    catalog_raw: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -253,10 +278,12 @@ def _make_marker_block(name, body_lf, eol, *, include_sha):
     return begin + sha_line + body + end
 
 
-def build_new_file_bytes(source: SourceDoc):
+def build_new_file_bytes(source: SourceDoc, section_bodies: dict[str, str] | None = None):
     eol = source.doc.eol
-    common = _make_marker_block("COMMON", source.doc.sections["COMMON"].body, eol, include_sha=True)
-    dev = _make_marker_block("DEVELOPMENT", source.doc.sections["DEVELOPMENT"].body, eol, include_sha=True)
+    common_body = section_bodies["COMMON"] if section_bodies else source.doc.sections["COMMON"].body
+    dev_body = section_bodies["DEVELOPMENT"] if section_bodies else source.doc.sections["DEVELOPMENT"].body
+    common = _make_marker_block("COMMON", common_body, eol, include_sha=True)
+    dev = _make_marker_block("DEVELOPMENT", dev_body, eol, include_sha=True)
     project = _make_marker_block("PROJECT", HEADINGS["PROJECT"] + "\n", eol, include_sha=False)
     return (common + eol + dev + eol + project).encode("utf-8")
 
@@ -271,6 +298,7 @@ def parse_document(raw: bytes, *, is_source: bool = False) -> ParsedDoc:
 
     # 全文先扫描旧标记、大小写错误和其他规则标记
     events = []  # (idx, kind, name, sha_or_none)
+    repo_paths_events = []  # (idx, kind)
     has_any_marker = False
     for idx, line in enumerate(lines):
         s = line.text
@@ -290,6 +318,14 @@ def parse_document(raw: bytes, *, is_source: bool = False) -> ParsedDoc:
         if m_sha:
             has_any_marker = True
             events.append((idx, "sha", m_sha.group(1), m_sha.group(2)))
+            continue
+        if _EXACT_REPO_PATHS_BEGIN.match(s):
+            has_any_marker = True
+            repo_paths_events.append((idx, "begin"))
+            continue
+        if _EXACT_REPO_PATHS_END.match(s):
+            has_any_marker = True
+            repo_paths_events.append((idx, "end"))
             continue
         if _ANY_REPORELAY.search(s):
             raise RuleError(
@@ -394,7 +430,157 @@ def parse_document(raw: bytes, *, is_source: bool = False) -> ParsedDoc:
         if idx not in inside_line_indices and line.text.strip() in heading_set:
             raise RuleError(f"第 {idx + 1} 行在分区外重复出现规则标题 {line.text.strip()!r}，存在分区歧义")
 
-    return ParsedDoc(text=text, has_bom=has_bom, eol=eol, sections=sections, has_hashes=has_hashes)
+    repo_paths_block = _parse_repo_paths_block(
+        lines,
+        repo_paths_events,
+        common_heading_idx=begin_line_idx["COMMON"] + (2 if "COMMON" in sha_map else 1),
+        common_end_idx=end_line_idx["COMMON"],
+    )
+
+    return ParsedDoc(
+        text=text,
+        has_bom=has_bom,
+        eol=eol,
+        sections=sections,
+        has_hashes=has_hashes,
+        repo_paths=repo_paths_block,
+    )
+
+
+def _parse_repo_paths_block(lines, events, *, common_heading_idx: int, common_end_idx: int) -> RepoPathsBlock | None:
+    if not events:
+        return None
+    rp_begin = None
+    rp_end = None
+    for idx, kind in events:
+        if kind == "begin":
+            if rp_begin is not None and rp_end is None:
+                raise RuleError(f"第 {idx + 1} 行 REPO_PATHS 标记嵌套")
+            if rp_begin is not None:
+                raise RuleError(f"第 {idx + 1} 行 REPO_PATHS 区块重复，仅允许出现一次")
+            rp_begin = idx
+        else:
+            if rp_begin is None or rp_end is not None:
+                raise RuleError(f"第 {idx + 1} 行存在多余的 REPO_PATHS:END 标记")
+            rp_end = idx
+    if rp_begin is None or rp_end is None:
+        raise RuleError("REPO_PATHS 标记未闭合：缺少对应的 REPO_PATHS:END")
+    if not (common_heading_idx < rp_begin < rp_end < common_end_idx):
+        raise RuleError("REPO_PATHS 区块仅允许位于通用规则（COMMON）分区标题之后")
+
+    entries: list[RepoPathEntry] = []
+    seen_names: set[str] = set()
+    for i in range(rp_begin + 1, rp_end):
+        s = lines[i].text
+        if not s.strip():
+            continue
+        m = _REPO_PATH_LINE.match(s)
+        if not m:
+            raise RuleError(
+                f"第 {i + 1} 行 REPO_PATHS 格式无效，应为：- `仓库名`：`相对路径`（可选说明）"
+            )
+        name = m.group("name")
+        path_text = m.group("path")
+        if not name.strip() or name != name.strip() or not path_text.strip():
+            raise RuleError(f"第 {i + 1} 行 REPO_PATHS 仓库名或相对路径不能为空或含首尾空白")
+        key = unicodedata.normalize("NFC", name).casefold()
+        if key in seen_names:
+            raise RuleError(f"第 {i + 1} 行 REPO_PATHS 中仓库名重复：{name}")
+        seen_names.add(key)
+        entries.append(RepoPathEntry(name=name, path_text=path_text, line_idx=i))
+
+    if not entries:
+        raise RuleError("REPO_PATHS 区块不能为空")
+    return RepoPathsBlock(begin_line_idx=rp_begin, end_line_idx=rp_end, entries=tuple(entries))
+
+
+def _drive_key(path: Path) -> str:
+    raw = str(path)
+    drive = os.path.splitdrive(raw)[0]
+    if not drive:
+        m = _WIN_DRIVE_RE.match(raw)
+        if m:
+            drive = m.group(0)
+    return drive.casefold()
+
+
+def _rel_posix(anchor_path: Path, from_repo: Path) -> str:
+    if _drive_key(anchor_path) != _drive_key(from_repo):
+        raise RuleError(f"不支持跨盘符计算相对路径：{anchor_path} 与 {from_repo} 不在同一盘符")
+    try:
+        rel = os.path.relpath(str(anchor_path), str(from_repo))
+    except ValueError as exc:
+        raise RuleError(f"不支持跨盘符计算相对路径：{exc}") from exc
+    return rel.replace("\\", "/")
+
+
+def _resolve_anchor_paths(
+    root: Path,
+    source: SourceDoc,
+    *,
+    catalog_file: Path | None = None,
+    catalog_overrides=None,
+) -> tuple[Path | None, bytes | None, dict[str, Path]]:
+    block = source.doc.repo_paths
+    if block is None:
+        return None, None, {}
+    c_file = Path(catalog_file) if catalog_file is not None else root / catalog.FILENAME
+    try:
+        book = catalog.load(c_file)
+    except (Stop, OSError) as exc:
+        raise RuleError(f"无法读取地址清单 {c_file.name}：{exc}") from exc
+    if book is None:
+        raise RuleError(f"主规则包含 REPO_PATHS 区块，但未找到地址清单 {c_file}")
+
+    exact_map = {e.name: e for e in book.entries}
+    folded_map = {unicodedata.normalize("NFC", e.name).casefold(): e for e in book.entries}
+    anchor_paths: dict[str, Path] = {}
+    for item in block.entries:
+        entry = exact_map.get(item.name) or folded_map.get(unicodedata.normalize("NFC", item.name).casefold())
+        if entry is None:
+            raise RuleError(f"REPO_PATHS 中的仓库 {item.name!r} 未在地址清单 {book.file.name} 中登记")
+        target = entry.target(root, catalog_overrides)
+        if target is None:
+            raise RuleError(f"REPO_PATHS 中的仓库 {item.name!r} 在地址清单中缺少相对路径或本机目录配置")
+        anchor_paths[item.name] = target.resolve() if (os.name == "nt" or not _WIN_DRIVE_RE.match(str(target))) else target
+    return book.file, book.raw, anchor_paths
+
+
+def render_section_body(
+    source: SourceDoc,
+    name: str,
+    repo_path: Path,
+    anchor_paths: dict[str, Path] | None = None,
+) -> str:
+    body = source.doc.sections[name].body
+    if name != "COMMON" or source.doc.repo_paths is None:
+        return body
+    if not anchor_paths:
+        raise RuleError("缺少仓库锚点路径映射，无法渲染 REPO_PATHS")
+
+    out: list[str] = []
+    in_block = False
+    for line in _split_lines(body):
+        if _EXACT_REPO_PATHS_BEGIN.match(line.text):
+            in_block = True
+            out.append(line.text + line.eol)
+            continue
+        if _EXACT_REPO_PATHS_END.match(line.text):
+            in_block = False
+            out.append(line.text + line.eol)
+            continue
+        if in_block and line.text.strip():
+            m = _REPO_PATH_LINE.match(line.text)
+            if not m:
+                raise RuleError(f"REPO_PATHS 行格式异常：{line.text}")
+            repo_name = m.group("name")
+            if repo_name not in anchor_paths:
+                raise RuleError(f"REPO_PATHS 中的仓库 {repo_name!r} 缺少目标路径")
+            rel = _rel_posix(anchor_paths[repo_name], repo_path)
+            out.append(f"{m.group('prefix')}{repo_name}{m.group('mid')}{rel}{m.group('suffix')}{line.eol}")
+        else:
+            out.append(line.text + line.eol)
+    return "".join(out)
 
 
 def _exact_entry_state(parent: Path, name: str):
@@ -527,15 +713,20 @@ def _unified_diff(name: str, before_text: str, after_text: str) -> str:
     return "".join(lines)
 
 
-def _splice_sections(doc: ParsedDoc, source: SourceDoc, sections_to_update: tuple[str, ...]) -> bytes:
+def _splice_sections(
+    doc: ParsedDoc,
+    source: SourceDoc,
+    sections_to_update: tuple[str, ...],
+    section_bodies: dict[str, str] | None = None,
+) -> bytes:
     """仅替换有差异的共享段内容和校验值，逐字节保留未变更段、PROJECT 段和区间外内容。"""
     text = doc.text
     # 按从后往前的顺序替换，避免前段偏移影响后段
     ordered = sorted(sections_to_update, key=lambda s: doc.sections[s].replace_start, reverse=True)
     for name in ordered:
         sec = doc.sections[name]
-        src_body = source.doc.sections[name].body
-        digest = source.doc.sections[name].normalized_hash
+        src_body = section_bodies[name] if section_bodies else source.doc.sections[name].body
+        digest = sha256_lf(src_body) if section_bodies else source.doc.sections[name].normalized_hash
         replacement = (
             f"<!-- REPORelay:{name}:SHA256={digest} -->{doc.eol}"
             + _format_section_body(src_body, doc.eol)
@@ -545,15 +736,27 @@ def _splice_sections(doc: ParsedDoc, source: SourceDoc, sections_to_update: tupl
     return (b"\xef\xbb\xbf" + encoded) if doc.has_bom else encoded
 
 
-def _plan_file(repo_path: Path, name: str, source: SourceDoc, mode: str) -> FilePlan:
+def _plan_file(
+    repo_path: Path,
+    name: str,
+    source: SourceDoc,
+    mode: str,
+    *,
+    anchor_paths: dict[str, Path] | None = None,
+) -> FilePlan:
     try:
         state, path = _exact_entry_state(repo_path, name)
         _git_file_guard(repo_path, name)
+        expected_bodies = {
+            s: render_section_body(source, s, repo_path, anchor_paths)
+            for s in SHARED_SECTIONS
+        }
+        expected_hashes = {s: sha256_lf(expected_bodies[s]) for s in SHARED_SECTIONS}
     except (RuleError, Stop, OSError) as exc:
         return FilePlan(name, repo_path / name, "blocked", str(exc), None, None, "")
 
     if state == "missing":
-        after_raw = build_new_file_bytes(source)
+        after_raw = build_new_file_bytes(source, expected_bodies)
         after_text = after_raw.decode("utf-8")
         return FilePlan(
             name=name,
@@ -595,11 +798,11 @@ def _plan_file(repo_path: Path, name: str, source: SourceDoc, mode: str) -> File
                 mode_bits=mode_bits,
                 project_preview=project_preview,
             )
-        after_raw = _splice_sections(doc, source, SHARED_SECTIONS)
+        after_raw = _splice_sections(doc, source, SHARED_SECTIONS, expected_bodies)
         after_text, _ = decode_utf8(after_raw)
         changed = tuple(
             s for s in SHARED_SECTIONS
-            if doc.sections[s].normalized_hash != source.doc.sections[s].normalized_hash
+            if doc.sections[s].normalized_hash != expected_hashes[s]
         )
         return FilePlan(
             name=name,
@@ -636,7 +839,7 @@ def _plan_file(repo_path: Path, name: str, source: SourceDoc, mode: str) -> File
 
     changed = tuple(
         s for s in SHARED_SECTIONS
-        if doc.sections[s].normalized_hash != source.doc.sections[s].normalized_hash
+        if doc.sections[s].normalized_hash != expected_hashes[s]
     )
     if not changed:
         return FilePlan(
@@ -652,7 +855,7 @@ def _plan_file(repo_path: Path, name: str, source: SourceDoc, mode: str) -> File
             project_preview=project_preview,
         )
 
-    after_raw = _splice_sections(doc, source, changed)
+    after_raw = _splice_sections(doc, source, changed, expected_bodies)
     after_text, _ = decode_utf8(after_raw)
     labels = "、".join(SECTION_LABELS[s] for s in changed)
     return FilePlan(
@@ -669,11 +872,24 @@ def _plan_file(repo_path: Path, name: str, source: SourceDoc, mode: str) -> File
     )
 
 
-def preview(root: Path, repo_paths, *, mode: str = "daily") -> RulePlan:
+def preview(
+    root: Path,
+    repo_paths,
+    *,
+    mode: str = "daily",
+    catalog_file: Path | None = None,
+    catalog_overrides=None,
+) -> RulePlan:
     if mode not in ("daily", "onboard"):
         raise RuleError(f"未知同步模式：{mode}")
     root = Path(root).resolve()
     source = load_source(root)
+    resolved_catalog_file, catalog_raw, anchor_paths = _resolve_anchor_paths(
+        root,
+        source,
+        catalog_file=catalog_file,
+        catalog_overrides=catalog_overrides,
+    )
     plans = []
     seen = set()
     for raw_path in repo_paths:
@@ -711,7 +927,10 @@ def preview(root: Path, repo_paths, *, mode: str = "daily") -> RulePlan:
             ))
             continue
 
-        file_plans = [_plan_file(repo_path, name, source, mode) for name in TARGET_NAMES]
+        file_plans = [
+            _plan_file(repo_path, name, source, mode, anchor_paths=anchor_paths)
+            for name in TARGET_NAMES
+        ]
         blocked = [fp for fp in file_plans if fp.status == "blocked"]
         if blocked:
             # 同仓两份文件先全部检查，任一不通过则两份都不写
@@ -734,7 +953,14 @@ def preview(root: Path, repo_paths, *, mode: str = "daily") -> RulePlan:
         else:
             plans.append(RepoPlan(repo_path, rel_name, toplevel, branch, head, tuple(file_plans), "unchanged", "已是最新"))
 
-    return RulePlan(root=root, mode=mode, source=source, repos=tuple(plans))
+    return RulePlan(
+        root=root,
+        mode=mode,
+        source=source,
+        repos=tuple(plans),
+        catalog_file=resolved_catalog_file,
+        catalog_raw=catalog_raw,
+    )
 
 
 def _atomic_write(path: Path, data: bytes, mode_bits: int | None):
@@ -757,6 +983,20 @@ def _atomic_write(path: Path, data: bytes, mode_bits: int | None):
         raise
 
 
+def _check_catalog_unchanged(plan: RulePlan) -> str | None:
+    if plan.catalog_raw is None:
+        return None
+    if plan.catalog_file is None:
+        return "地址清单路径无效，请重新预览"
+    try:
+        current_raw = catalog.read_raw(plan.catalog_file)
+    except (Stop, OSError) as exc:
+        return f"地址清单已失效：{exc}"
+    if current_raw != plan.catalog_raw:
+        return "预览后地址清单已发生变化，请重新预览"
+    return None
+
+
 def apply(plan: RulePlan, selected_paths=None) -> RuleReport:
     selected = (
         {Path(p) for p in selected_paths}
@@ -764,7 +1004,7 @@ def apply(plan: RulePlan, selected_paths=None) -> RuleReport:
         else {rp.repo_path for rp in plan.repos if rp.actionable}
     )
 
-    # 确认时复核主规则来源
+    # 确认时复核主规则来源与地址清单
     try:
         current_source = load_source(plan.root)
     except (RuleError, Stop, OSError) as exc:
@@ -772,13 +1012,16 @@ def apply(plan: RulePlan, selected_paths=None) -> RuleReport:
     if (current_source.common_hash != plan.source.common_hash
             or current_source.dev_hash != plan.source.dev_hash):
         return RuleReport(plan.mode, True, "预览后主规则共享段已发生变化，请重新预览", ())
+    cat_err = _check_catalog_unchanged(plan)
+    if cat_err is not None:
+        return RuleReport(plan.mode, True, cat_err, ())
 
     results: list[FileResult] = []
     for rp in plan.repos:
         if rp.repo_path not in selected or not rp.actionable:
             continue
 
-        # 每次写仓前复核来源未变
+        # 每次写仓前复核来源与地址清单未变
         try:
             now_source = load_source(plan.root)
             if (now_source.common_hash != plan.source.common_hash
@@ -786,6 +1029,9 @@ def apply(plan: RulePlan, selected_paths=None) -> RuleReport:
                 return RuleReport(plan.mode, True, "同步期间主规则共享段发生变化，已中止剩余仓库", tuple(results))
         except (RuleError, Stop, OSError) as exc:
             return RuleReport(plan.mode, True, f"同步期间主规则文件失效，已中止剩余仓库：{exc}", tuple(results))
+        cat_err = _check_catalog_unchanged(plan)
+        if cat_err is not None:
+            return RuleReport(plan.mode, True, f"同步期间{cat_err}，已中止剩余仓库", tuple(results))
 
         # 复核目标仓库身份、分支、HEAD
         try:
