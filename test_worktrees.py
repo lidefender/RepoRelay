@@ -22,7 +22,10 @@ def init_repo(path: Path):
 
 
 def git_cmd(path: Path, *args):
-    return subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(
+        ["git", "-C", str(path), *args],
+        check=True, capture_output=True, text=True, encoding="utf-8",
+    ).stdout.strip()
 
 
 def age_tree(path: Path, days_ago: float):

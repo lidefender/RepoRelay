@@ -25,7 +25,10 @@ def init_git(path: Path, branch="main"):
 
 
 def git_cmd(path: Path, *args):
-    return subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(
+        ["git", "-C", str(path), *args],
+        check=True, capture_output=True, text=True, encoding="utf-8",
+    ).stdout.strip()
 
 
 def make_source(common="通用规则 v1\n", dev="开发规则 v1\n", project="主仓专有内容\n", eol="\n", bom=False):

@@ -673,7 +673,7 @@ def _git_file_guard(repo_path: Path, name: str):
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     proc = subprocess.run(
         ["git", "-C", str(repo_path), "check-ignore", "-q", "--", name],
-        capture_output=True, text=True, env=env, creationflags=flags,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, creationflags=flags,
     )
     if proc.returncode == 0:
         raise RuleError(f"{name} 已被 Git 忽略，已暂停")
