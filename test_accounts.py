@@ -162,3 +162,79 @@ esac
             self.assertEqual((roots[0] / name / "work").read_text(), "updated " + name)
             self.assertEqual(inspect(roots[0] / name).url, url)
             self.assertEqual(run(roots[0] / name, "log", "-1", "--format=%ae"), "local@example.invalid")
+
+    def test_gh_only_and_dual_auth_accounts(self):
+        repo = self.root / "local"
+        gh_url = "git@github.com:charlie/demo.git"
+        other_url = "git@gitlab.com:charlie/demo.git"
+
+        # 仅 gh 授权：无 SSH 私钥也能通过 check() 并自动匹配
+        self.store.add_verified_gh("Charlie")
+        self.assertIn("charlie", self.store.gh)
+        self.assertNotIn("charlie", self.store.keys)
+        self.assertIn("charlie", self.store.logins)
+        ident = self.store.identity(repo, gh_url)
+        self.assertEqual(ident.login, "charlie")
+        self.assertEqual(ident.effective_transport, "gh")
+        self.assertTrue(ident.gh)
+        self.assertEqual(ident.filename, "")
+        ident.check()
+
+        # 非 GitHub 远端使用 gh 凭证时提前拦截
+        self.store.bind(repo, other_url, "charlie")
+        with self.assertRaisesRegex(Stop, "github.com"):
+            self.store.identity(repo, other_url).check()
+
+        # 双授权共存：默认优先 SSH，可按账号切换为优先 gh
+        self.store.add_verified_gh("alice")
+        alice_url = "https://github.com/alice/demo.git"
+        reloaded = Accounts(self.settings)
+        self.assertEqual(reloaded.identity(repo, alice_url).effective_transport, "ssh")
+        reloaded.replace([
+            ("alice", str(self.paths["alice"]), True, "gh"),
+            ("charlie", "", True, "ssh"),
+        ])
+        self.assertEqual(reloaded.identity(repo, alice_url).effective_transport, "gh")
+        self.assertIn("bob", reloaded.removed)
+
+        # 既无私钥又未启用 gh 的行拒绝保存
+        with self.assertRaisesRegex(Stop, "至少配置"):
+            reloaded.replace([("dave", "", False, "ssh")])
+
+        # 仅保留 gh 账号时，未配置账号的仓库不静默降级
+        reloaded.replace([("charlie", "", True, "gh")])
+        with self.assertRaises(Stop):
+            reloaded.identity(repo, "git@github.com:stranger/demo.git").check()
+
+    def test_gh_transport_git_command_isolation_and_token_scrub(self):
+        self.store.add_verified_gh("charlie")
+        ident = self.store.identity(self.root, "git@github.com:charlie/demo.git")
+        sentinel = "gho_SECRET_TEST_TOKEN_999"
+
+        captured = {}
+
+        def fake_run(cmd, **kw):
+            captured["cmd"] = cmd
+            captured["env"] = kw["env"]
+            return subprocess.CompletedProcess(cmd, 128, b"", f"fatal: auth failed for {sentinel}".encode())
+
+        with patch.dict(os.environ, GITHUB_TOKEN="leaked_env", GH_DEBUG="api"), \
+             patch("github_projects.token_for", return_value=sentinel), \
+             patch("github_projects.gh_executable", return_value="/opt/homebrew/bin/gh"), \
+             patch("relay.subprocess.run", side_effect=fake_run):
+            with self.assertRaises(Stop) as ctx:
+                run(self.root, "fetch", "origin", key=ident)
+
+        # Token 绝不出现在命令行或错误日志中
+        self.assertNotIn(sentinel, " ".join(captured["cmd"]))
+        self.assertNotIn(sentinel, str(ctx.exception))
+        self.assertIn("***", str(ctx.exception))
+        self.assertEqual(captured["env"]["GH_TOKEN"], sentinel)
+        self.assertNotIn("GITHUB_TOKEN", captured["env"])
+        self.assertNotIn("GH_DEBUG", captured["env"])
+        # 先清空全局与 URL 级 helper，再注入隔离的 gh git-credential
+        cmd_str = " ".join(captured["cmd"])
+        self.assertIn("-c credential.helper=", cmd_str)
+        self.assertIn("-c credential.https://github.com.helper= -c credential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential", cmd_str)
+        self.assertIn("url.https://github.com/.insteadOf=git@github.com:", cmd_str)
+        self.assertIn("url.https://github.com/.insteadOf=ssh://git@ssh.github.com:443/", cmd_str)

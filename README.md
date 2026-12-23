@@ -13,17 +13,19 @@
 
 创建 GitHub 私有仓库和在线匹配子仓库还需要 GitHub CLI（`gh`）。在终端运行 `gh auth login --hostname github.com`，用自己的账号登录。SSH 密钥用于 Git 传输，创建仓库使用 gh 的登录权限。仅关联已有远端、导出本地清单或按清单恢复时不需要 gh。
 
-## 首次配置 GitHub 密钥
+## 首次配置 GitHub 授权（SSH 密钥 / gh 登录）
 
-1. 打开菜单栏 **账号 → 密钥配置向导…**，输入 GitHub 登录名，点 **一键创建并打开 GitHub**。向导调用 OpenSSH 的 `ssh-keygen`，在本机 `~/.ssh/reporelay-登录名/id_ed25519` 创建无口令的 Ed25519 私钥。请保护本机账户权限。需要口令时请自行生成加密密钥，在「管理账号」中导入并先加入 ssh-agent。
-2. 软件自动复制公钥并打开 [GitHub 添加 SSH 公钥页](https://github.com/settings/ssh/new)。确认浏览器登录的是对应账号，填写能区分设备的标题，选择 **Authentication Key**，将公钥粘贴到 Key 并点 **Add SSH key**。若页面没有打开，向导内可以重新复制和跳转。详见 [GitHub 添加公钥说明](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/adding-a-new-ssh-key-to-your-github-account)。
-3. 回到软件点 **检测配置**。通过 [GitHub SSH 认证测试](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/testing-your-ssh-connection) 且账号名一致后，软件才保存该账号的私钥路径。此检测只确认 SSH 登录身份，不验证某个仓库的写权限或 gh 登录。已有账号可直接从下拉框选中复测。
-4. 两个账号、两台电脑都分别操作。中途关闭会保留文件，下次输入同一账号可以继续，不会覆盖密钥。公私钥不完整时请先检查目录，不要删除还在使用的私钥。
-5. 向导和命名账号的标准 GitHub 连接使用随软件附带的 [主机公钥](github_known_hosts)，不会改写本机 known_hosts。主机校验失败时请对照 [GitHub 官方指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) 核实网络与主机密钥更新。若连接超时，请检查访问 github.com 的 SSH 端口 22 是否可用。
+1. 打开菜单栏 **账号 → 账号授权向导…**，可按需选择 **SSH 密钥** 或 **GitHub CLI (gh) 登录**，同一账号也可同时配置两种方式（国内网络 HTTPS 偶发不稳定时默认优先 SSH，可在「管理账号」按账号切换为优先 `gh` HTTPS）。
+2. **使用 GitHub CLI (`gh`) 登录（`0.23.0`）**：切换到 **GitHub CLI (gh) 登录** 标签页；若本机尚未安装 `gh`，可点击 **一键安装 GitHub CLI (gh)**（Windows 调用 `winget`、macOS 调用 `brew`）。已安装后，点击 **导入本机已登录的 gh 账号** 可直接记录本机已登录账号，或点击 **网页登录新的 gh 账号** 复制 8 位设备验证码并在浏览器完成授权。仅配置 `gh` 登录即可直接克隆、拉取、推送与建仓，无需手动配置 SSH 私钥。
+3. **使用 SSH 密钥**：在 **SSH 密钥** 标签页输入 GitHub 登录名，点 **一键创建并打开 GitHub**。向导调用 OpenSSH 的 `ssh-keygen`，在本机 `~/.ssh/reporelay-登录名/id_ed25519` 创建无口令的 Ed25519 私钥。请保护本机账户权限。需要口令时请自行生成加密密钥，在「管理账号」中导入并先加入 ssh-agent。
+4. 软件自动复制公钥并打开 [GitHub 添加 SSH 公钥页](https://github.com/settings/ssh/new)。确认浏览器登录的是对应账号，填写能区分设备的标题，选择 **Authentication Key**，将公钥粘贴到 Key 并点 **Add SSH key**。若页面没有打开，向导内可以重新复制和跳转。详见 [GitHub 添加公钥说明](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/adding-a-new-ssh-key-to-your-github-account)。
+5. 回到软件点 **检测配置**。通过 [GitHub SSH 认证测试](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/testing-your-ssh-connection) 且账号名一致后，软件才保存该账号的私钥路径（不覆盖同一账号已有的 `gh` 授权）。此检测只确认 SSH 登录身份，不验证某个仓库的写权限或 gh 登录。已有账号可直接从下拉框选中复测。
+6. 两个账号、两台电脑都分别操作。中途关闭会保留文件，下次输入同一账号可以继续，不会覆盖密钥。公私钥不完整时请先检查目录，不要删除还在使用的私钥。
+7. 向导和命名账号的标准 GitHub SSH 连接使用随软件附带的 [主机公钥](github_known_hosts)，不会改写本机 known_hosts；走 `gh` HTTPS 同步时仅在当前 Git 子进程内按账号注入 `GH_TOKEN` 与隔离的 `gh auth git-credential`，不修改仓库原 remote 地址、不泄露 token。主机校验失败时请对照 [GitHub 官方指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) 核实网络与主机密钥更新。若连接超时，请检查访问 github.com 的 SSH 端口 22 是否可用。
 
 ## 两个 GitHub 账号一起用
 
-1. 使用向导后无需重复添加。手动配置时点 **管理账号**，每个账号填一行 GitHub 登录名并选择对应的 SSH 私钥。用「添加账号」增加第二行，点「保存凭证」。换密钥可以修改原行。本机只记录登录名、私钥路径及仓库选择，不保存私钥内容和口令。
+1. 使用向导后无需重复添加。手动配置时点 **管理账号**，每个账号填一行 GitHub 登录名，可配置本机 SSH 私钥、勾选 **gh 登录**，或两者同时保留并在 **双授权偏好** 中选择 `优先 SSH`（默认）或 `优先 gh (HTTPS)`。用「添加账号」增加第二行，点「保存凭证」。本机只记录登录名、私钥路径、授权类型与仓库选择，不保存私钥内容、口令和 token。
 2. 扫描后看 **GitHub 凭证** 列。远端为 `git@github.com:alice/demo.git` 或 `https://github.com/alice/demo.git` 时自动匹配 alice。组织仓库或协作仓库可从该行下拉框指定任意已配置账号。选择会按本地仓库路径和远端地址保存在本机。换回「自动」取消指定。
 3. 两个账号的仓库可以同时勾选推拉。缺少匹配账号、已移除绑定或私钥失效时，对应仓库暂停，可重新指定。「默认凭证」沿用旧版默认私钥、系统 SSH 或 Git HTTPS 凭据。选定命名账号时，标准 GitHub HTTPS 仅本次传输改走 SSH，Git 配置里的远端地址不变。
 4. 命名账号用 OpenSSH 的 `-F none` 和 `IdentitiesOnly=yes` 隔离密钥，不读取个人 SSH 配置里的别名、代理和端口，请使用标准 github.com 地址。可在「密钥配置向导」中选择账号复测。此处只选择访问凭证，Git 提交者姓名和邮箱仍取自原 Git 配置。
@@ -115,4 +117,4 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md)、[规则编辑与预览规格](.scratch/reporelay-sync/rules-editor.md)、[规则相对路径自动计算规格](.scratch/reporelay-sync/rules-repo-paths.md)、[DSH 配置分包规格](.scratch/reporelay-sync/dsh-pack.md)、[合并冲突操作规格](.scratch/reporelay-sync/conflict-actions.md)、[每行操作优化规格](.scratch/reporelay-sync/row-actions.md)、[右键操作菜单规格](.scratch/reporelay-sync/context-menu.md)、[清理过期工作树规格](.scratch/reporelay-sync/worktree-cleanup.md) 和 [单项目保存快照与同步规格](.scratch/reporelay-sync/row-snapshot-sync.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md)、[规则编辑与预览规格](.scratch/reporelay-sync/rules-editor.md)、[规则相对路径自动计算规格](.scratch/reporelay-sync/rules-repo-paths.md)、[DSH 配置分包规格](.scratch/reporelay-sync/dsh-pack.md)、[合并冲突操作规格](.scratch/reporelay-sync/conflict-actions.md)、[每行操作优化规格](.scratch/reporelay-sync/row-actions.md)、[右键操作菜单规格](.scratch/reporelay-sync/context-menu.md)、[清理过期工作树规格](.scratch/reporelay-sync/worktree-cleanup.md)、[单项目保存快照与同步规格](.scratch/reporelay-sync/row-snapshot-sync.md) 和 [多账号双授权规格](.scratch/reporelay-sync/gh-account-auth.md)。

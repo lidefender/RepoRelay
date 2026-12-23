@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHeaderView,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QHeaderView,
                                QTableWidget, QTableWidgetItem, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QVBoxLayout)
 
@@ -57,14 +57,14 @@ def setup(parent, path, default_mode=0):
     credential = QComboBox()
     credential.addItem("凭证 · 按地址自动匹配", "")
     credential.addItem("默认凭证", DEFAULT)
-    for login in parent.accounts.keys:
+    for login in parent.accounts.logins:
         credential.addItem(login, login)
     layout.addWidget(credential)
     def owner():
         selected = credential.currentData()
         if selected and selected != DEFAULT:
             return selected
-        return "lidefender" if "lidefender" in parent.accounts.keys else next(iter(parent.accounts.keys), "lidefender")
+        return "lidefender" if "lidefender" in parent.accounts.logins else next(iter(parent.accounts.logins), "lidefender")
 
     def update_owner():
         if mode.currentIndex():
@@ -87,9 +87,9 @@ def setup(parent, path, default_mode=0):
             address.setText("")
         previous[0] = index
         if index == 1:
-            note.setText("需要 gh auth login 登录对应账号。确认快照后才创建私有仓库，推送使用 SSH。")
+            note.setText("需要 gh 登录对应账号。确认快照后才创建私有仓库，同步按所选账号的 SSH 或 gh 凭证执行。")
         elif index == 2:
-            note.setText("需要 gh auth login 登录对应账号。确认快照后才创建公开仓库，所有人可见，推送使用 SSH。")
+            note.setText("需要 gh 登录对应账号。确认快照后才创建公开仓库，所有人可见，同步按所选账号的 SSH 或 gh 凭证执行。")
         else:
             note.setText("已有本地历史会一并推送。已配置远端的项目须填写原地址。")
     mode.currentIndexChanged.connect(change)
@@ -128,17 +128,19 @@ def mapping(parent, choices, error=""):
 
 def edit_accounts(parent):
     dlg, layout = dialog(parent, "管理 GitHub 凭证",
-        "每行填写一个 GitHub 登录名和这台电脑上的 SSH 私钥路径。移除不会删除文件。绑定该账号的仓库会暂停同步，直到重新配置。")
-    dlg.resize(770, 400)
-    table = QTableWidget(0, 3)
-    table.setHorizontalHeaderLabels(["GitHub 登录名", "本机私钥路径", ""])
+        "每个账号可配置 SSH 私钥、启用 GitHub CLI (gh) 登录，或两者同时保留（默认优先 SSH，可按账号切换）。移除不会删除本地密钥文件。")
+    dlg.resize(920, 430)
+    table = QTableWidget(0, 5)
+    table.setHorizontalHeaderLabels(["GitHub 登录名", "SSH 私钥路径（可选）", "操作", "gh 登录", "双授权偏好"])
     table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-    table.setColumnWidth(0, 160)
-    table.setColumnWidth(2, 90)
+    table.setColumnWidth(0, 150)
+    table.setColumnWidth(2, 76)
+    table.setColumnWidth(3, 96)
+    table.setColumnWidth(4, 140)
     table.verticalHeader().setDefaultSectionSize(44)
     layout.addWidget(table)
 
-    def add(login="", filename=""):
+    def add(login="", filename="", use_gh=False, prefer="ssh"):
         row = table.rowCount()
         table.insertRow(row)
         table.setItem(row, 0, QTableWidgetItem(login))
@@ -146,15 +148,28 @@ def edit_accounts(parent):
         table.setItem(row, 1, field)
         pick = QPushButton("选择")
         def browse():
-            filename = QFileDialog.getOpenFileName(dlg, "选择 SSH 私钥", str(Path.home() / ".ssh"))[0]
-            if filename:
-                field.setText(filename)
+            chosen = QFileDialog.getOpenFileName(dlg, "选择 SSH 私钥", str(Path.home() / ".ssh"))[0]
+            if chosen:
+                field.setText(chosen)
         pick.clicked.connect(browse)
         table.setCellWidget(row, 2, pick)
+        gh_box = QCheckBox("已授权")
+        gh_box.setChecked(bool(use_gh))
+        table.setCellWidget(row, 3, gh_box)
+        pref_box = QComboBox()
+        pref_box.addItem("优先 SSH", "ssh")
+        pref_box.addItem("优先 gh (HTTPS)", "gh")
+        pref_box.setCurrentIndex(1 if prefer == "gh" else 0)
+        table.setCellWidget(row, 4, pref_box)
         table.setCurrentCell(row, 0)
 
-    for login, filename in parent.accounts.keys.items():
-        add(login, filename)
+    for login in parent.accounts.logins:
+        add(
+            login,
+            parent.accounts.keys.get(login, ""),
+            login in parent.accounts.gh,
+            parent.accounts.prefer.get(login, "ssh"),
+        )
     if not table.rowCount():
         add()
     tools = QHBoxLayout()
@@ -169,8 +184,16 @@ def edit_accounts(parent):
     actions(dlg, layout, "保存凭证")
     while dlg.exec():
         try:
-            parent.accounts.replace([(table.item(i, 0).text(), table.item(i, 1).text())
-                                     for i in range(table.rowCount())])
+            rows = []
+            for i in range(table.rowCount()):
+                login_text = table.item(i, 0).text() if table.item(i, 0) else ""
+                key_text = table.item(i, 1).text() if table.item(i, 1) else ""
+                gh_widget = table.cellWidget(i, 3)
+                pref_widget = table.cellWidget(i, 4)
+                use_gh = gh_widget.isChecked() if gh_widget else False
+                pref = pref_widget.currentData() if pref_widget else "ssh"
+                rows.append((login_text, key_text, use_gh, pref))
+            parent.accounts.replace(rows)
             return True
         except Stop as exc:
             parent.warn(exc)

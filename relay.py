@@ -350,16 +350,40 @@ class Identity:
     filename: str
     protected: frozenset
     github: bool = False
+    gh: bool = False
+    transport: str = "ssh"
+
+    @property
+    def effective_transport(self):
+        if not self.login:
+            return "ssh"
+        if self.transport == "gh" and self.gh:
+            return "gh"
+        if self.filename:
+            return "ssh"
+        if self.gh:
+            return "gh"
+        return ""
 
     @property
     def label(self):
-        if self.login and not self.filename:
+        if self.login and not self.filename and not self.gh:
             return "待指定 · " + self.login
-        return self.login or ("默认私钥" if self.filename else "系统默认")
+        if self.login:
+            if self.filename and self.gh:
+                return f"{self.login} ({'gh' if self.effective_transport == 'gh' else 'SSH'})"
+            if self.gh:
+                return f"{self.login} (gh)"
+            return self.login
+        return "默认私钥" if self.filename else "系统默认"
 
     def check(self):
-        if self.login and not self.filename:
+        if self.login and not self.filename and not self.gh:
             raise Stop(f"{self.login} 未配置，请为仓库指定凭证")
+        if self.effective_transport == "gh":
+            if not self.github:
+                raise Stop("gh 登录凭证仅适用于标准 github.com 仓库")
+            return
         if self.filename and (not Path(self.filename).is_file() or self.filename.lower().endswith(".pub")):
             raise Stop(f"{self.label} 的私钥不可用，请检查凭证")
 
@@ -475,13 +499,32 @@ def run(path, *args, key="", index=None, data=b"", optional=False, timeout=180):
     ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
     config = []
     use_github = False
+    secret_token = ""
     if isinstance(key, Identity):
         key.check()
-        if key.login:
-            use_github = key.github
-            ssh += " -F none"
-            config = ["-c", "url.git@github.com:.insteadOf=https://github.com/"]
-        key = key.filename
+        if key.login and key.effective_transport == "gh":
+            import github_projects
+            secret_token = github_projects.token_for(key.login)
+            gh_exe = github_projects.gh_executable() or "gh"
+            gh_cmd = shlex.quote(Path(gh_exe).as_posix())
+            for var in ("GITHUB_TOKEN", "GH_DEBUG"):
+                env.pop(var, None)
+            env["GH_TOKEN"] = secret_token
+            config = [
+                "-c", "credential.helper=",
+                "-c", "credential.https://github.com.helper=",
+                "-c", f"credential.https://github.com.helper=!{gh_cmd} auth git-credential",
+                "-c", "url.https://github.com/.insteadOf=git@github.com:",
+                "-c", "url.https://github.com/.insteadOf=ssh://git@github.com:",
+                "-c", "url.https://github.com/.insteadOf=ssh://git@ssh.github.com:443/",
+            ]
+            key = ""
+        else:
+            if key.login:
+                use_github = key.github
+                ssh += " -F none"
+                config = ["-c", "url.git@github.com:.insteadOf=https://github.com/"]
+            key = key.filename
     if key:
         f = Path(key).resolve()
         if not f.is_file() or f.suffix.lower() == ".pub":
@@ -501,6 +544,8 @@ def run(path, *args, key="", index=None, data=b"", optional=False, timeout=180):
         raise Stop(f"Git {args[0]} 超时，请重新扫描核对结果")
     if result.returncode and not (optional and result.returncode == 1):
         msg = result.stderr.decode(errors="replace") or result.stdout.decode(errors="replace")
+        if secret_token:
+            msg = msg.replace(secret_token, "***")
         msg = re.sub(r"(https?://)[^/\s]*@", r"\1***@", msg)
         raise Stop(f"Git {args[0]} 失败 · {msg.strip()[:900]}")
     return result.stdout.decode("utf-8").rstrip("\n") if not result.returncode else ""

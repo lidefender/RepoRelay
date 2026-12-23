@@ -174,7 +174,7 @@ class Window(QMainWindow):
         line(layout, label("工作目录"), self.folder, button("选择目录", self.choose_root),
              button("重新扫描", self.rescan))
         self.manage = button("管理账号", self.manage_keys)
-        self.manage.setText(f"管理账号 ({len(self.accounts.keys)})")
+        self.manage.setText(f"管理账号 ({len(self.accounts.logins)})")
         line(layout, label("默认私钥"), self.key, button("选择私钥", self.choose_key), self.manage)
         self.summary = label("请选择工作目录")
         self.ignored_button = button("已忽略 (0)", self.manage_ignored)
@@ -285,7 +285,7 @@ class Window(QMainWindow):
         account_menu = add_menu("账号")
         account_menu.addAction("管理账号…", self.manage_keys)
         account_menu.addAction("选择默认私钥…", self.choose_key)
-        account_menu.addAction("密钥配置向导…", self.key_wizard)
+        account_menu.addAction("账号授权向导…", self.key_wizard)
 
         sync_menu = add_menu("同步")
         sync_menu.addAction("保存当前快照", self.snapshot_only)
@@ -820,7 +820,7 @@ class Window(QMainWindow):
         dlg.exec()
         dlg.deleteLater()
         if dlg.saved:
-            self.manage.setText(f"管理账号 ({len(self.accounts.keys)})")
+            self.manage.setText(f"管理账号 ({len(self.accounts.logins)})")
             self.refresh_keys()
 
     def open_dsh_pack(self):
@@ -853,7 +853,7 @@ class Window(QMainWindow):
 
     def manage_keys(self):
         if project_ui.edit_accounts(self):
-            self.manage.setText(f"管理账号 ({len(self.accounts.keys)})")
+            self.manage.setText(f"管理账号 ({len(self.accounts.logins)})")
             self.refresh_keys()
 
     def refresh_keys(self):
@@ -1688,7 +1688,7 @@ class Window(QMainWindow):
         self.start(title, task, 1, lambda: done(values[0]))
 
     def match_code(self):
-        logins = list(self.accounts.keys) or [""]
+        logins = list(self.accounts.logins) or [""]
         def query():
             choices, errors = {}, []
             for login in logins:

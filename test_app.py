@@ -589,7 +589,7 @@ class Desktop(unittest.TestCase):
         for name in ("选择工作目录…", "重新扫描", "新增其他目录项目…", "项目建仓…", "匹配 code 子仓库…", "导出清单…", "从清单恢复…"):
             self.assertIn(name, repo_actions)
         account_actions = {a.text(): a for a in self.w.menuBar().actions()[1].menu().actions() if a.text()}
-        for name in ("管理账号…", "选择默认私钥…", "密钥配置向导…"):
+        for name in ("管理账号…", "选择默认私钥…", "账号授权向导…"):
             self.assertIn(name, account_actions)
         self.assertTrue(self.w.match_action.isVisible())
         self.assertFalse(self.w.restore_action.isEnabled())
