@@ -446,6 +446,7 @@ class Desktop(unittest.TestCase):
         self.w.rescan()
         self.wait()
         def configure(dlg):
+            from PySide6.QtCore import Qt
             table = dlg.findChild(QTableWidget)
             add = next(b for b in dlg.findChildren(QPushButton) if b.text() == "添加账号")
             add.click()
@@ -454,6 +455,11 @@ class Desktop(unittest.TestCase):
                 key.touch()
                 table.item(i, 0).setText(login)
                 table.item(i, 1).setText(str(key))
+                gh_item = table.item(i, 3)
+                self.assertIsNone(table.cellWidget(i, 3))
+                self.assertEqual(gh_item.text(), "未授权")
+                self.assertFalse(bool(gh_item.flags() & Qt.ItemIsEditable))
+                self.assertFalse(table.cellWidget(i, 4).isEnabled())
         self.dialog_click("保存凭证", configure)
         self.w.manage_keys()
         self.assertEqual(set(self.w.accounts.keys), {"alice", "bob"})

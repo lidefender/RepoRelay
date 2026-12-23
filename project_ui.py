@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QHeaderView,
+from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHeaderView,
                                QTableWidget, QTableWidgetItem, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QVBoxLayout)
 
@@ -128,7 +128,7 @@ def mapping(parent, choices, error=""):
 
 def edit_accounts(parent):
     dlg, layout = dialog(parent, "管理 GitHub 凭证",
-        "每个账号可配置 SSH 私钥、启用 GitHub CLI (gh) 登录，或两者同时保留（默认优先 SSH，可按账号切换）。移除不会删除本地密钥文件。")
+        "每个账号可配置 SSH 私钥，也可在「账号授权向导」完成 GitHub CLI (gh) 登录后自动记录（gh 登录状态只读，不可手动勾选；双授权默认优先 SSH，可按账号切换）。移除不会删除本地密钥文件。")
     dlg.resize(920, 430)
     table = QTableWidget(0, 5)
     table.setHorizontalHeaderLabels(["GitHub 登录名", "SSH 私钥路径（可选）", "操作", "gh 登录", "双授权偏好"])
@@ -139,6 +139,22 @@ def edit_accounts(parent):
     table.setColumnWidth(4, 140)
     table.verticalHeader().setDefaultSectionSize(44)
     layout.addWidget(table)
+
+    verified_gh = set(parent.accounts.gh)
+
+    def sync_row_state(row_idx):
+        login_item = table.item(row_idx, 0)
+        key_item = table.item(row_idx, 1)
+        gh_item = table.item(row_idx, 3)
+        pref_widget = table.cellWidget(row_idx, 4)
+        login_norm = (login_item.text() if login_item else "").strip().casefold()
+        has_gh = bool(login_norm and login_norm in verified_gh)
+        has_ssh = bool((key_item.text() if key_item else "").strip())
+        if gh_item is not None:
+            gh_item.setText("已授权" if has_gh else "未授权")
+            gh_item.setData(Qt.UserRole, has_gh)
+        if pref_widget is not None:
+            pref_widget.setEnabled(has_gh and has_ssh)
 
     def add(login="", filename="", use_gh=False, prefer="ssh"):
         row = table.rowCount()
@@ -153,13 +169,16 @@ def edit_accounts(parent):
                 field.setText(chosen)
         pick.clicked.connect(browse)
         table.setCellWidget(row, 2, pick)
-        gh_box = QCheckBox("已授权")
-        gh_box.setChecked(bool(use_gh))
-        table.setCellWidget(row, 3, gh_box)
+        gh_item = QTableWidgetItem("已授权" if use_gh else "未授权")
+        gh_item.setData(Qt.UserRole, bool(use_gh))
+        gh_item.setTextAlignment(Qt.AlignCenter)
+        gh_item.setFlags(gh_item.flags() & ~Qt.ItemIsEditable)
+        table.setItem(row, 3, gh_item)
         pref_box = QComboBox()
         pref_box.addItem("优先 SSH", "ssh")
         pref_box.addItem("优先 gh (HTTPS)", "gh")
         pref_box.setCurrentIndex(1 if prefer == "gh" else 0)
+        pref_box.setEnabled(bool(use_gh and filename.strip()))
         table.setCellWidget(row, 4, pref_box)
         table.setCurrentCell(row, 0)
 
@@ -172,6 +191,7 @@ def edit_accounts(parent):
         )
     if not table.rowCount():
         add()
+    table.cellChanged.connect(lambda r, c: sync_row_state(r) if c in (0, 1) else None)
     tools = QHBoxLayout()
     create = QPushButton("添加账号")
     create.clicked.connect(lambda: add())
@@ -188,9 +208,9 @@ def edit_accounts(parent):
             for i in range(table.rowCount()):
                 login_text = table.item(i, 0).text() if table.item(i, 0) else ""
                 key_text = table.item(i, 1).text() if table.item(i, 1) else ""
-                gh_widget = table.cellWidget(i, 3)
+                login_norm = login_text.strip().casefold()
+                use_gh = bool(login_norm and login_norm in verified_gh)
                 pref_widget = table.cellWidget(i, 4)
-                use_gh = gh_widget.isChecked() if gh_widget else False
                 pref = pref_widget.currentData() if pref_widget else "ssh"
                 rows.append((login_text, key_text, use_gh, pref))
             parent.accounts.replace(rows)
