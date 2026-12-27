@@ -1,0 +1,269 @@
+# RepoRelay 0.25.0 · 多设备同步状态总览（阶段 1：核心与独立 UI 模块）
+
+状态：`ready-for-agent`。目标版本 0.25.0（本阶段不修改 `version.py`，不打包、不发版；本次明确分工优先于默认发版规则，阶段 2 必须完成 0.25.0 版本收口与文档更新）。
+
+## 1. 范围与边界
+
+本阶段只新增独立核心模块、独立 UI 模块与测试，不修改 `app.py`、`relay.py`、`test_app.py`、`test_relay.py`、`accounts.py`、`project_ui.py`、`README.md`、`docs/`、`CONTEXT.md`、`version.py`、`updater.py`、`build_win.py`、`.github/workflows/release.yml`、`large_files.py` 及其他 `.scratch` 规格。
+
+- 新增：`device_status.py`（状态模型、本机远端实测、快照编解码与独立私有 Git 存储、总览聚合）、`device_ui.py`（`DeviceStatusView(QWidget)` 与 `DeviceSettingsDialog`）、`test_device_status.py`、`test_device_ui.py`、本规格。
+- 复用（只读）：`relay.run`、`relay.inspect`、`relay.fetch`、`relay.scan`、`relay.ssh_url`、`relay.Stop`、`relay.MergeConflict`、`relay.MergePending`、`relay.Identity`、`relay.linked`、`accounts.Accounts`（仅集成约定引用，不在本阶段改代码）。
+- 硬约束：只使用隔离临时目录与本地裸仓测试；不操作用户真实仓库同步、不连接真实 GitHub、不读写设备快照真实远端；不改现有规则文件；不打 tag、不发布 Release、不触发 `Windows Release`。
+
+## 2. 状态模型与展示维度
+
+### 2.1 仓库行状态（`RepoState.status`）
+
+| 状态码 | 中文 | 判定（本机远端实测成功后） | 风险仓 |
+| --- | --- | --- | --- |
+| `conflict` | 冲突 | 存在未解决的合并冲突（`relay.MergeConflict`，仅索引存在未合并项；遵循 `CONTEXT.md`） | 是 |
+| `diverged` | 分叉 | 本地与上游均有独有提交（`ahead > 0` 且 `behind > 0`；含无共同历史） | 是 |
+| `dirty` | 本机未提交 | 非冲突/非分叉且存在未提交改动（含已暂存、未暂存、未跟踪；只记录数量 `dirty_count`） | 是 |
+| `ahead` | 待推送 | 本地干净且 `ahead > 0`、`behind == 0`（含远端尚无该分支） | 是 |
+| `behind` | 待拉取 | 本地干净且 `behind > 0`、`ahead == 0`（含本地尚无提交而远端已有提交） | 是 |
+| `synced` | 已同步 | 远端实测一致（`ahead == 0` 且 `behind == 0`，或本地与远端均为空）且本地干净 | 否 |
+| `unknown` | 未知 | 未开启/未核验远端、离线、读取失败、过期、授权失败、损坏快照、远端核验失败、无远端/游离 HEAD/进行中 Git 操作、`MergePending` 等无法确认的情况 | 是 |
+
+- `MergePending`（`MERGE_HEAD` 存在但无未合并项）不归为「冲突」：遵循 `CONTEXT.md` 第 8 行，状态为 `unknown`、`conflict=False`，原因写明「合并待提交，请核对后执行 git merge --continue」。
+- 优先级：`conflict > diverged > dirty > ahead > behind > synced`；任何无法完成远端核验或无法确认的情况一律 `unknown` 并附中文原因，绝不沿用旧值冒充当前 `synced`。其他设备快照过期或仓库核验过期后强制归为 `unknown`（`expired=True`，界面显示「未知（已过期）」）。
+- 每行同时记录 `dirty`、`dirty_count`、`ahead`、`behind`、`diverged`、`conflict`，用于中文摘要与筛选，不记录任何文件路径或文件名。
+- 时间语义：`verified_at` 为仓库最后核验时间（UTC ISO 8601，带 `Z` 或偏移）；本机每次实测更新为本次测量时间，失败行记录尝试核验时间；其他设备行保留其仓库 `verified_at` 与设备快照上报时间 `reported_at`（等于快照 `generated_at`）。本机行 `reported_at` 为空字符串，界面显示「—」。解析必须兼容 Python 3.10（不依赖 3.11 的 `Z` 后缀支持），拒绝无时区时间。
+- 过期判定：快照 `generated_at` 超过 `expiry_seconds` 时整台设备过期；即使快照新鲜，单仓 `verified_at` 超过阈值也按该行过期处理（`unknown` + `expired=True`，保留最后核验/上报时间与来源）。未来时间超过 300 秒容差视为无效/未知（见 §3.3）。
+
+### 2.2 来源显式标注
+
+| 来源码 | 中文 | 含义 |
+| --- | --- | --- |
+| `remote_live` | 远端实测 | 当前设备对业务仓库执行 `inspect` + 远端 `fetch`（不修改分支/远端配置/HEAD/提交历史；允许 Git 更新 `FETCH_HEAD`）后测得的状态与核验时间 |
+| `device_report` | 设备最后上报 | 其他设备上传到快照存储的快照内容与其上报时间，不是实时状态 |
+
+- 界面表格独立展示「来源」「最后核验时间」「上报时间」「原因」。其他设备的新鲜快照按其上报内容显示状态，但来源固定为「设备最后上报」，原因文案注明「非实时状态」；不得据此推断其他机器当前实时状态，也不得显示为「远端实测」或触发本机预览回调。
+- 其他设备快照或单仓核验过期时，状态固定为 `unknown`，保留最后上报/核验时间与来源，原因写明已过期和阈值，不得显示为「已同步」。
+- `RepoState.realtime`：本机远端实测行 `True`，其他设备上报行 `False`。
+
+### 2.3 设备级状态与聚合
+
+设备级状态码（`DeviceSummary.state`）：`ok`（正常）、`disabled`（未开启）、`offline`（离线/远端不可达/读取失败）、`empty`（空存储/无其他设备快照）、`stale`（该设备上报过期）、`auth_failed`（授权失败/凭证失效）、`corrupted`（快照格式损坏或读取失败）、`invalid`（设置/远端配置无效，如快照远端与业务远端相同或缓存目录非法）。`unknown` 用于无法归类的读取异常（按 `offline` 或 `corrupted` 记录中文原因，不静默忽略）。
+
+总览聚合 `DeviceOverview` 字段：`enabled`、`state`、`message`（中文）、`generated_at`、`rows`（`DeviceRepoRow` 元组）、`devices`（`DeviceSummary` 元组）。
+
+- `overview.state`：未开启为 `disabled`；设置/远端校验失败为 `invalid`；快照拉取授权失败为 `auth_failed`；离线/读取失败为 `offline`；无其他设备快照为 `empty`；拉取成功且有损坏或过期设备时为 `partial`；全部正常为 `ok`。`overview.message` 汇总中文说明（含过期/损坏数量），并始终标明其他设备状态是否未知。
+- 未开启/离线/授权失败/空存储/配置无效时，`devices` 中包含本机摘要（若有）与「其他设备」占位摘要（`device_id=""`、`is_local=False`、对应状态与中文原因）；不生成其他设备状态行。
+- 损坏快照生成一条未知占位行（`status=unknown`、`source=device_report`、`is_local=False`、`expired=False`），保留设备名/文件名回退标识与中文失败原因；不影响其他设备读取。
+- 过期设备生成该设备各仓库的 `unknown` 行（`expired=True`），设备摘要 `state=stale`。
+- 仅存在本机自己的快照文件时按 `empty` 处理（「快照远端仅有本机快照，其他设备状态未知」）。
+
+### 2.4 过期阈值
+
+默认 `DEFAULT_EXPIRY_SECONDS = 86400`（24 小时，可配置，设置中按小时输入，保存为正整数秒；边界判定 `>`，恰好等于阈值不算过期）。阈值适用于其他设备上报快照与单仓 `verified_at`；本机行始终以本次远端实测为准。
+
+## 3. 跨设备状态交换（显式开启 + 独立私有存储）
+
+### 3.1 设置模型
+
+`DeviceSettings` 数据类字段与默认值：
+
+```json
+{
+  "enabled": false,
+  "remote": "",
+  "branch": "main",
+  "directory": "devices",
+  "device_id": "",
+  "device_name": "",
+  "expiry_seconds": 86400
+}
+```
+
+- `DeviceSettings.load(settings)` / `.save(settings)` 使用调用方传入的 QSettings 兼容对象（`value/setValue/sync`），单键 `device_status_v1` 存 JSON；默认关闭。损坏 JSON、非法字段或旧版本结构安全回退为默认值（不抛未处理异常，`last_error` 记录中文诊断，不写回）；未知顶层字段保留在 `extra` 中并在保存时原样写回。
+- `validate(require_enabled=True)` 返回规范化副本或抛中文 `DeviceSettingsError`/`Stop` 类错误：启用时必须提供 `remote`（禁用时允许为空）；`branch` 须为安全 Git 分支名（禁止空、`-` 开头、`..`、`~^:?*[\`、控制字符、结尾 `.`/`.lock`、连续 `//`）；`directory` 须为安全相对 POSIX 路径（禁止绝对路径、`..`/`.` 段、反斜杠、盘符/冒号、NUL、控制字符）；`expiry_seconds` 须为非负整数且 `> 0`（严格区分 bool）；`device_id` 须匹配 `^[A-Za-z0-9_-]{1,64}$`（为空时允许生成）。
+- `ensure_device()`：启用且 `device_id` 为空时生成匿名 16 位十六进制 ID（`secrets.token_hex(8)`）；`device_name` 为空时默认 `设备-<id 前 6 位>`。`device_id`/`device_name` 生成仅在启用保存时发生；对话框取消不生成、不写设置。
+- `device_name` 长度上限 80，拒绝控制字符；`remote` 只保存在本机设置中，不写入快照。
+- `default_store_dir()` 返回 `Path.home() / ".reporelay" / "device-snapshots"`；测试与集成可注入其他路径，绝不读写真实用户默认目录。
+
+### 3.2 独立快照存储与凭证
+
+- `SnapshotStore(settings, workdir, *, protected_remotes=(), protected_paths=())`：独立裸仓库缓存目录（默认见上）；只读写该缓存裸仓与快照远端分支，绝不读写业务代码仓库的分支、远端、配置或历史。
+- 安全边界：`workdir` 不得是符号链接，不得等于或位于任何 `protected_paths`（工作区/业务仓库路径）内，不得是已有非裸工作仓库（存在 `.git` 目录或非空且不是裸仓）；`protected_remotes`（业务仓库远端 URL 规范化后的集合）不得与快照远端等价（去除凭据、GitHub 规范化、本地路径 `resolve()`）；违反时 `validate` 返回 `invalid` 中文错误并拒绝任何 Git 操作。本地路径型 `remote`（无 `scheme://` 且非 `user@host:path`）先 `expanduser().resolve()` 为绝对路径，避免相对缓存目录解析错位。
+- 凭证：`publish/pull` 接收 `key`（`relay.Identity`、私钥路径或默认空字符串），通过 `relay.run(..., key=key)` 执行；兼容默认凭证、SSH `Identity` 与 `gh` HTTPS `Identity`；不新增 token/密码落盘，不修改全局 Git 配置或 `gh` 账号。
+- 错误分类与脱敏：操作前先执行 `Identity.check()` / 私钥路径校验，失败归 `auth_failed`；Git 错误按关键字（`permission denied`、`authentication failed`、`could not read username/password`、`publickey`、`access denied`、`401/403`、`not authorized`、`terminal prompts disabled`、`gh` 未登录/超时）归 `auth_failed`，本地远端不存在/非 Git 仓库/超时/其他网络错误归 `offline`，分支不存在视为空存储，快照文件解析失败归 `corrupted`。原因文本为中文并脱敏（移除 token 形态 `gh[pousr]_…`、带凭据 URL 的用户信息、`Identity.filename` 及其文件名、家目录路径）；任何失败不得写入 token。
+- 使用 Git 底层对象命令在独立缓存裸仓工作：`init --bare -b <branch>`、`config`（本地仅写 `user.name=RepoRelay`、`user.email=reporelay@localhost`、`commit.gpgsign=false`、`remote.origin.url`）、`fetch --no-tags origin +refs/heads/<branch>:refs/remotes/origin/<branch>`、`rev-parse`、`ls-tree`、`cat-file`、`hash-object`、`read-tree`、`update-index --cacheinfo`、`write-tree`、`commit-tree`、`push --no-follow-tags origin <commit>:refs/heads/<branch>`。提交说明固定为 `设备快照更新 <device_id>`，不含设备名、路径或个人信息。
+- 空存储处理：空裸仓或目标分支尚不存在时 fetch 的 `couldn't find remote ref` 视为无基线（空树），首次发布创建分支；本地无提交（unborn HEAD）时用 `rev-list --count <upstream>` 计算 behind，避免对空 `HEAD` 执行三点计数。远端存在非快照/未知文件时，在本机不删除、不修改，发布保留远端树中其他路径，仅更新本设备文件。
+- 原子写入与冲突：快照 JSON 以单个 blob 写入提交树（临时索引文件 + `relay.run(..., index=...)`），不存在半写文件；非强制普通 push，仅推送 `commit:refs/heads/<branch>`。多设备各写 `directory/<device_id>.json`，互不覆盖；push 被拒（远端并发更新）时重新 fetch 在新基线重建提交并重试一次；仍失败或同一路径冲突时返回中文冲突原因（`state="conflict"`），不覆盖其他设备文件、不 force push。相同设备 ID 的多台电脑会写入同一文件，以最后一次成功推送为准，冲突时提示修改设备 ID/设备名。同一 `workdir` 的 store 操作使用进程内锁串行化，避免并发刷新互相踩踏。
+- 读取校验：仅接受 `directory/` 下 `.json` 普通 blob（拒绝 symlink/submodule/tree 等模式）；单文件上限 1 MiB、仓库行上限 2000；单个损坏文件记录中文错误并继续读取其他文件；`device.id` 必须等于文件名主干，否则按损坏快照处理。
+
+### 3.3 快照格式 v1 与最小化
+
+```json
+{
+  "version": 1,
+  "device": {"id": "a1b2c3d4e5f60708", "name": "办公室电脑"},
+  "generated_at": "2026-12-27T10:00:00Z",
+  "repos": [
+    {
+      "key": "github:owner/repo",
+      "branch": "main",
+      "status": "ahead",
+      "dirty": false,
+      "dirty_count": 0,
+      "ahead": 2,
+      "behind": 0,
+      "diverged": false,
+      "conflict": false,
+      "verified_at": "2026-12-27T09:59:50Z",
+      "summary": "待推送 2 个提交"
+    }
+  ]
+}
+```
+
+- 布局统一为 `directory/<device_id>.json`（默认 `devices/<device_id>.json`），不存在其他版本目录；JSON 使用稳定键排序与 UTF-8 编码。
+- 必含字段：`version`（当前仅接受 `1`，未知版本拒绝并给中文原因）、`device.id`、`device.name`、`generated_at`、`repos[]` 的 `key`、`branch`、`status`、`dirty`、`dirty_count`、`ahead`、`behind`、`diverged`、`conflict`、`verified_at`、`summary`。
+- 仓库键稳定且不含本机路径：标准 GitHub 远端（仅 `relay.ssh_url` 支持的四种形式：`git@github.com:`、`https://github.com/`、`ssh://git@github.com/`、`ssh://git@ssh.github.com:443/`）使用 `github:<owner>/<repo>`（小写，去 `.git`）；其他远端用于比较的规范化文本去凭据/末尾斜杠，本地路径 `resolve()`，计算 SHA-256 得到 `remote-sha256:<hex>`；无远端仓库按需求使用本机解析路径的不可逆 SHA-256 `path-sha256:<hex>`（仅本机熵来源，不同设备路径不同时无法匹配，且绝不写入原始路径）。原始 URL、绝对路径、工作区路径不进入快照。
+- 明确禁止采集：文件内容、文件路径/文件名列表、凭据/私钥路径/token/密码、绝对路径/工作区本地路径、Git 提交说明或 diff。`summary` 仅由状态和计数生成固定中文短句，不含错误文本、路径或仓库名；`reason`（含 `MergeConflict` 可能携带的文件名、fetch 错误等诊断）仅保存在本机内存/界面，不序列化进快照。
+- 读取时严格校验：字段类型（bool 与 int 严格区分、计数为非负整数）、时间带时区且可解析、`status` 合法、重复 `key+branch` 拒绝、`device_id`/文件名匹配、字符串长度上限（`key` 256、`branch` 255、`summary` 200、`device.name` 80）、语义一致性（`synced` 必须不 dirty/ahead/behind/diverged/conflict；`conflict` 须 `conflict=true`；`diverged` 须 `diverged=true` 且 ahead/behind > 0；`ahead` 须 ahead>0 且 behind=0；`behind` 须 behind>0 且 ahead=0；`dirty` 须 `dirty=true` 且 `dirty_count>0`）。未知附加字段忽略、不展示、不回写。时间无时区/非法/未来超过 300 秒：快照级记为损坏；单仓 `verified_at` 未来超过 300 秒时该行 `unknown` 并说明原因。
+
+### 3.4 本机远端实测
+
+- `measure_repo(path, key="", *, now=None, fetch=True) -> RepoState`：`relay.inspect` 读取分支/远端/HEAD；冲突（`MergeConflict`）归 `conflict`；`MergePending` 归 `unknown` 并保留「合并待提交」原因；其他 `Stop`（游离 HEAD、无远端、Git 操作未结束、链接/工作树等）归 `unknown` 并保留中文原因。`inspect` 失败时分支取 `symbolic-ref --short -q HEAD`（空则 `""`），远端取 `git config --get remote.origin.url`（无则按无远端/路径哈希生成键）。
+- 未提交计数：`git status --porcelain=v1 -z --no-renames --untracked-files=normal --ignore-submodules=none` 条目数（已暂存/未暂存/未跟踪均计入，只保存数量，不保存名称）。
+- `fetch=True` 时调用 `relay.fetch(repo, key, allow_new=True)` 取得上游提交，再按 §2.1 计算 `ahead/behind`：上游为空且本地有提交时 `ahead=rev-list --count HEAD`；上游有提交且本地无提交（unborn HEAD）时 `ahead=0`、`behind=rev-list --count upstream`；两者均有提交时 `rev-list --left-right --count head...upstream`；上游为空且本地为空时 `synced`。远端分支被删除时按 `ahead`（远端尚无该分支）处理。`fetch` 或计数失败归 `unknown`，不沿用旧值。允许 Git 更新对象库/`FETCH_HEAD`，但不得修改业务仓库分支、远端配置、HEAD 或提交历史。
+- `fetch=False`（未开启快照交换时使用，禁止网络请求）：只做 `inspect` + 本地状态计数；冲突归 `conflict`，`MergePending` 归 `unknown`，`inspect` 失败归 `unknown`；本地有未提交改动归 `dirty`（摘要注明未核验远端）；本地干净归 `unknown`（原因「未开启多设备状态交换且未核验远端，状态未知」）；绝不产生「已同步」。
+- `measure_workspace(root, *, key="", identity_for=None, now=None, fetch=True) -> WorkspaceMeasurement(repos, errors)`：复用 `relay.scan(root)` 逐仓调用 `measure_repo`；`identity_for(path) -> key` 可为各仓解析凭证（缺省使用统一 `key`）；保留扫描错误中文信息。仓库本地路径仅保存在内存/界面的 `RepoState.repo_path`（不序列化）。
+- `suggested_preview_mode(status)`：`dirty -> "snapshot"`，`ahead -> "push"`，`behind/diverged/conflict/unknown -> "sync"`。未知或错误情况下由主窗口现有预览流程再次核验并给出中文原因。
+
+## 4. 诚实语义
+
+| 场景 | 总览/行表现 | 中文原因示例 | 禁止行为 |
+| --- | --- | --- | --- |
+| 未开启 | 总览 `disabled`；仅展示调用方传入的本机可用行或 `fetch=False` 本地信息；其他设备占位为未知/未开启；不调用存储 | 「多设备同步状态交换未开启：仅展示本机可用信息，其他设备状态未知」 | 不发任何网络请求（不 pull/publish、不 fetch 业务远端）、不创建缓存/远端、不把其他设备显示为已同步 |
+| 离线/远端不可达/读取失败 | 总览 `offline`；保留本机行；其他设备未知占位；不返回旧快照 | 「无法读取设备快照远端：…（其他设备状态未知）」 | 不把离线设备或旧值显示为已同步 |
+| 空存储/无快照/仅本机快照 | 总览 `empty`；本机行正常，其他设备无快照 | 「快照远端暂无其他设备快照，其他设备状态未知」 | 不显示为已同步 |
+| 过期 | 该设备各仓行强制 `unknown` + `expired=True`，保留最后上报/核验时间与来源；设备摘要 `stale`；单仓 `verified_at` 过期同样处理 | 「设备最后上报已超过 N 小时，已过期，不能视为实时状态；最后上报时间 …」 | 过期行不得显示为已同步 |
+| 授权失败/凭证失效 | 总览 `auth_failed`；其他设备未知占位；不落盘 token | 「设备快照授权失败：…（其他设备状态未知，未保存任何 token）」 | 不静默降级为已同步，不泄露密钥/token/私钥路径 |
+| 读取损坏快照 | 该文件对应设备 `corrupted`，生成未知占位行并保留失败原因 | 「读取设备快照失败：快照格式无效…；该设备状态未知，不视为已同步」 | 不中断其他设备读取，不显示为已同步 |
+| 配置无效（快照远端=业务远端/缓存目录非法） | 总览 `invalid`，拒绝 Git 操作 | 「设备快照设置无效：快照远端不能与业务代码远端相同…」 | 不向业务远端推送快照，不触碰业务仓库 |
+| 远端实测失败 | 对应本机仓库行 `unknown`，说明失败原因与尝试核验时间 | 「远端核验失败：…；状态未知，未沿用旧值」 | 不沿用旧值冒充当前已同步 |
+| 合并待提交（`MERGE_HEAD` 无未合并项） | 本机行 `unknown`（非冲突），中文原因保留 | 「合并待提交，请核对后执行 git merge --continue」 | 不误报为冲突，不显示为已同步 |
+| 快照上报失败 | `PublishResult.ok=False`，中文原因；本机行不受影响 | 「设备快照推送失败：…（未覆盖其他设备文件）」 | 不覆盖其他设备、不 force push、不把失败当成功 |
+
+## 5. 独立 UI 模块（`device_ui.py`）
+
+- `DeviceStatusView(QWidget)`：中文总览面板。构造默认 `auto_load=False`，不调用 provider、不访问网络/真实仓库/QSettings。数据由注入 provider（无参可调用对象或带 `load()` 方法的对象）返回 `DeviceOverview`；`refresh()` 递增令牌并在后台 `QThread` 调用 provider，不冻结界面；旧刷新结果或旧异常晚到一律忽略（不覆盖新结果、不弹出旧错误）；`cancel_refresh()` 递增令牌使在途结果失效（不终止线程，但结果被丢弃）；`closeEvent` 取消并使线程退出等待，避免 `QThread: Destroyed while thread is still running`；提供 `wait_until_idle(timeout)` 供测试/集成等待（不阻塞 Qt 事件循环的轮询由调用方处理，或内部仅 wait 信号）。
+- 控件：`device_filter`（全部设备/各设备）、`status_filter`（全部状态/仅风险仓/各状态码）、`search`（仓库/分支/设备/原因/摘要中文过滤）、`refresh_button`（刷新，不因加载中禁用，允许触发新刷新）、`banner`（总览状态与中文提示）、`summary_label`（总行数、可见数、风险数、刷新时间）、`table`（列：仓库、分支、设备、状态、来源、最后核验时间、上报时间、原因、操作）。空状态与错误/过期/未开启/离线/授权失败/损坏提示均为简体中文。
+- 过滤：`risk_only`/状态码/设备/关键字（大小写不敏感）由 `filter_rows(rows, ...)` 实现并供 UI 使用；风险筛选覆盖 `conflict/diverged/dirty/ahead/behind/unknown`（含过期），`synced` 非风险；无结果显示中文空状态行。
+- 风险行操作：仅本机（`is_local=True`、`repo_path` 存在且为目录）风险仓显示「进入预览」按钮；点击触发 `on_open_preview(repo_path, mode)` 回调并发射 `preview_requested = Signal(object, str)`（`Path`, `mode`），`mode` 来自 `suggested_preview_mode`；回调异常捕获并在横幅显示中文错误，不崩溃。其他设备行、非风险行、占位行不提供本机预览入口（显示「仅本机可操作」或空）。
+- `DeviceSettingsDialog(QDialog)`：开关（默认关闭）、快照远端（`QLineEdit`）、分支（默认 `main`）、目录（默认 `devices`）、设备名、过期阈值（小时，正数，默认 24）；保存前调用 `DeviceSettings.validate()`/`ensure_device()`，错误以中文提示且不关闭；保存调用 `.save(settings)`；取消不改设置、不生成 ID。回填现有设置。
+
+## 6. 主窗口集成约定（阶段 2，本阶段不改 `app.py`）
+
+- 入口：菜单栏 `同步 → 多设备状态总览…`（可另加工具栏按钮「设备状态」），打开 `DeviceStatusDialog` 或嵌入 `DeviceStatusView`；设置入口 `同步 → 多设备状态设置…`（或总览面板内打开 `DeviceSettingsDialog`）。
+- 设置：复用主窗口 `QSettings`（`DeviceSettings.load(self.settings)` / `.save(self.settings)`，键 `device_status_v1`），字段为开关 `enabled`、快照远端 `remote`、分支 `branch`、目录 `directory`、设备名 `device_name`、过期阈值 `expiry_seconds`；设备 ID 自动生成并持久化。
+- 凭证：复用 `self.accounts`。快照存储操作使用 `self.accounts.identity(store_dir, settings.remote)`（标准 GitHub 远端按所有者自动匹配；所有者未配置时按现有规则返回未配置身份，展示授权失败中文原因，不静默降级；也可显式选择登录名）；业务仓库实测继续按现有逐仓 `self.accounts.identity(path, repo.url, self.accounts.selected(path, repo.url))`；不保存 token、不改全局账号。
+- 本机仓库范围：优先复用主窗口当前 `self.repos` 中已加载仓库（含外部目录项目，不含已忽略/缺失/关联工作树）的本地路径与凭证；无现成状态时调用 `device_status.measure_workspace(self.root, identity_for=lambda p: identity, fetch=settings.enabled)`（`identity_for` 接收路径，返回该仓凭证）。总览口径与主表当前扫描结果保持一致；外部目录、忽略、缺失、工作树按主窗口现有规则处理并在总览说明。
+- 刷新时机：打开总览时、点击「刷新」时、批量同步/推送/拉取完成并已有新仓库状态后（非繁忙时）、启用或修改设备快照设置后。刷新流程（provider，在后台线程执行，配置与身份在主线程快照）：`enabled` 时先 `measure_workspace(..., fetch=True)`，再 `report_snapshot(...)` 上报本机快照，再 `collect_overview(..., pull_result=store.pull(key))`；未启用时仅 `collect_overview(..., pull_result=None)`，传入已有本机状态或 `fetch=False` 本地测量，不调用 `SnapshotStore`、不发网络请求。
+- 上报 API：`report_snapshot(settings, local_statuses, *, key="", store=None, workdir=None, protected_remotes=(), protected_paths=(), now=None) -> PublishResult`；未启用立即返回 `disabled` 且不触网；失败原因中文展示，不阻断本机总览。
+- 预览回调：`on_open_preview(repo_path, mode)`；主窗口实现校验路径在当前 `self.repos`/`self.rows` 且未忽略（不在列表中时提示先重新扫描，不暗中改主表），随后调用现有 `self.operate_mode(mode, paths=[Path(repo_path)], repo_states=...)`；后续确认、结果中心、失败重试全部复用现有 `SyncResultCenter` 与 `operate()` 流程，不新增结果模型。`self.root` 为空时提示先选择工作目录。
+
+## 7. 测试与验收
+
+- `test_device_status.py`：
+  1. 两模拟设备 + 隔离裸仓快照远端：A/B 各自工作区含业务仓库克隆（同一本地裸业务远端 URL），A 开启并上报快照，B 拉取后看到 A 的来源为「设备最后上报」、上报/核验时间、状态与中文原因且注明非实时，自己仓库为「远端实测」；断言快照远端与业务远端完全分离，业务仓库分支、远端配置、HEAD、提交历史与工作区内容未变（允许 `FETCH_HEAD` 更新），且拒绝将快照远端配置为业务远端。
+  2. 状态覆盖：仅暂存/仅未暂存/未跟踪的未提交及 `dirty_count`；待推送（含远端无该分支）；待拉取；分叉（含无共同历史）；未解决合并冲突（`MergeConflict`）；合并待提交（`MergePending` → unknown）；已同步；未知（无远端、游离 HEAD、进行中 Git 操作、远端 fetch 失败、远端分支删除）；本地 unborn HEAD 与空/非空远端；最后核验时间更新；失败后重测不沿用旧 `synced`。
+  3. 诚实语义：未开启（不调用存储、不创建缓存/远端、`fetch=False` 无网络且不产生已同步）、离线（远端路径缺失/非 Git 仓库）、空存储（空裸仓/分支不存在/仅本机快照）、过期（旧时间戳、边界、单仓 `verified_at` 过期、自定义阈值，强制 unknown+expired 且不为已同步）、授权失败（失效 `Identity`/私钥缺失，原因含中文且无 token/私钥路径）、读取损坏快照（坏 JSON/缺字段/错误类型/未知版本/重复键/文件名不匹配/时间无时区，单个损坏不中断其他设备）、本机远端实测失败、其他设备新鲜快照不标实时。
+  4. 快照最小化：仓库含 `SECRET_TOKEN`、敏感文件名、敏感工作区/绝对路径、带凭据远端 URL、私钥路径；断言原始 JSON 与远端 blob 不含文件内容、文件名、路径、绝对路径、工作区路径、原始 URL、凭据/token/密码、私钥路径、提交说明/diff；包含版本、设备 ID/名、UTC 时间、仓库键/分支/最小状态与固定摘要；`reason`/异常诊断不进入快照；提交身份/说明固定无个人信息。
+  5. 存储与并发：首次发布到空裸仓；无全局 Git 身份可提交；重复发布幂等；两设备推送各自文件并存且保留远端既有其他文件；push 被拒后重新 fetch 重建提交并重试一次；持续拒绝返回中文冲突且不 force push；缓存目录/分支/目录/设备 ID 非法、缓存符号链接或位于受保护工作区、快照远端等于业务远端均被拒绝；同一 workdir 并发操作不损坏。
+  6. 配置/时间/导入：`DeviceSettings` 往返、默认关闭、损坏 JSON 安全回退、未知字段保留、启用但 remote 空拒绝、禁用可空、`expiry_seconds` 校验、ID 自动生成与持久化、取消不生成；Python 3.10 的 `Z` 时间解析、UTC/偏移/无时区/未来时间；`repo_key` GitHub/非 GitHub/无远端；`measure_workspace` 多级仓库、扫描错误、`identity_for`；`filter_rows` 与 `suggested_preview_mode`。
+- `test_device_ui.py`（Qt 离屏，临时 QSettings/临时目录/清理线程）：
+  1. 构造不调用 provider；刷新后台加载并渲染中文列、来源、时间与原因；provider 异常显示中文横幅且旧数据不冒充新结果；连续刷新/旧结果晚到不覆盖新结果；`cancel_refresh` 使在途结果失效；关闭时线程退出无警告。
+  2. 筛选：仅风险仓、设备、状态码、仓库/分支/原因关键字；空结果中文提示；风险筛选覆盖各风险状态且不含 `synced`。
+  3. 未开启/离线/空存储/过期/授权失败/损坏快照的中文横幅与行占位，断言对应场景不出现「已同步」。
+  4. 本机风险仓「进入预览」触发 `on_open_preview(Path, mode)` 回调与 `preview_requested` 信号，参数正确；非风险/其他设备/占位行不触发；回调异常显示中文错误。
+  5. `DeviceSettingsDialog` 默认关闭与默认值、启用必须填远端、分支/目录/过期小时校验中文错误、保存调用 `DeviceSettings.save()`、取消不改设置不生成 ID、启用生成 16 位十六进制 ID 并持久化、重新打开回填。
+- 隔离与清理：所有测试使用临时目录、临时 QSettings 与本地裸仓，测试结束清理并等待线程退出；不连接真实 GitHub、不读写用户真实仓库或 `~/.reporelay`。
+- 验证命令：`~/.venvs/reporelay/bin/python -m py_compile *.py`、`git -c core.whitespace=cr-at-eol diff --check`、`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（全量，含既有 164 项与新增测试）。
+
+## 8. 代码前规格预审
+
+- 审查来源：环境无 `spawn_teammate`，按规则降级为只读子智能体 `spec-reviewer`（Explore，只读，未修改任何文件）。
+- 预审范围：`AGENTS.md`、`CLAUDE.md`、`README.md`、`CONTEXT.md`、`docs/开发状态.md`、`docs/开发记录.md` 最近记录、本规格、`spec.md`、`sync-ignore.md`、`performance.md`、`gh-account-auth.md`、`committed-large-files.md`，以及 `relay.py`、`accounts.py`、`app.py` 中 `operate_mode`/`approve`/`SyncResultCenter`/`QSettings`/`accounts` 相关结构。
+- 审查结论（已逐条处理）：
+  1. 采纳：`MergePending` 不归冲突（遵循 `CONTEXT.md`），改为 `unknown` 并保留「合并待提交」原因；`conflict` 仅对应未合并索引冲突。
+  2. 采纳：明确「未开启不访问网络」范围为不调用快照存储且不执行业务远端 fetch；`measure_repo(fetch=False)` 只读本地，不产生「已同步」。
+  3. 采纳：补充本机快照 `publish` 公开 API（`report_snapshot`/`SnapshotStore.publish`）、触发时机与失败语义。
+  4. 采纳：统一快照布局 `directory/<device_id>.json`；`reported_at` 明确定义为快照 `generated_at`；增加单仓 `verified_at` 过期、未来时间容差、无时区拒绝、Python 3.10 `Z` 兼容与可注入 `now`。
+  5. 采纳：补充设备级状态与聚合优先级、`partial/empty/invalid`、损坏/过期/离线占位语义。
+  6. 采纳：增加代码级远端分离校验（快照远端不得等价于业务远端；缓存目录不得位于受保护路径/为符号链接/已有工作仓），本地相对远端绝对化。
+  7. 采纳：补充完整授权失败分类与脱敏规则（`Identity.check()`、gh/Git 关键字、token/私钥/URL 脱敏）。
+  8. 采纳：深化快照校验（严格类型、计数非负、重复键、语义一致性、字符串/大小/行数上限、文件名与设备 ID 匹配、只接受普通 blob、未知字段忽略不回写）与设备 ID/设备名/目录/分支安全校验。
+  9. 采纳：明确缓存裸仓固定提交身份/提交说明、空裸仓与 unborn HEAD/无共同历史/分支删除算法、幂等与 push 冲突重试、同 workdir 串行化；环境变量与测试隔离注意事项写入测试约定。
+  10. 采纳：明确 QThread 生命周期、旧结果/旧异常忽略、取消仅失效结果、关闭等待、provider 在主线程快照配置；`preview_requested` 使用 `Signal(object, str)`，回调异常中文提示。
+  11. 采纳：修正 `measure_workspace` 的 `identity_for(path)` 签名与主窗口仓库范围约定；补充 `DeviceSettings` 加载/保存/校验/未知字段保留/取消不生成 ID。
+  12. 保留并说明：无远端仓库按任务要求使用不可逆 `path-sha256`，规格明确其跨设备不匹配且不写入原始路径；`relay.fetch` 表述收窄为不修改分支/远端配置/HEAD/提交历史，允许 `FETCH_HEAD`/对象库更新。
+  13. 规格优先级：本阶段范围以任务明确分工为准，不升 `version.py`、不构建/发版；阶段 2 收口项包括版本号、README/CONTEXT/开发状态/开发记录、主窗口菜单与设置入口、结果中心/预览回调联调。
+- 冲突处理决定：`CONTEXT.md` 的 `MERGE_HEAD` 语义优先于草案初版归类；任务对无远端仓库的不可逆哈希键要求保留；默认发版规则按任务明确阶段边界暂缓，阶段 2 收口。未发现无法安全判断的阻塞冲突。
+- 验证入口：`py_compile`、`git diff --check`、离屏全量 `unittest`（含新增 `test_device_status.py`/`test_device_ui.py`），使用临时本地裸仓与 Qt 离屏，不访问真实远端/用户仓库。
+
+## 9. 阶段 1 实现与验证记录（2026-12-27）
+
+### 9.1 新增文件与职责
+
+- `device_status.py`：核心模块。
+  - 常量：`SNAPSHOT_VERSION=1`、`DEFAULT_EXPIRY_SECONDS=86400`、状态码/中文标签/风险集合、来源码（`remote_live` 远端实测、`device_report` 设备最后上报、`local_only` 未核验远端本机信息）、设备级状态（含 `partial`）与设置键 `device_status_v1`。
+  - 模型：`DeviceSettings`（load/save/normalized/ensure_device）、`RepoState`（含仅本机诊断 `reason`/`repo_path`，不序列化）、`DeviceSnapshot`（v1 编解码与严格校验）、`SnapshotReadError`/`PullResult`/`PublishResult`、`DeviceSummary`/`DeviceRepoRow`/`DeviceOverview`、`WorkspaceMeasurement`。
+  - 函数：`repo_key`、`to_snapshot_dict`/`from_dict`、`measure_repo`/`measure_workspace`（`fetch=False` 完全离线）、`report_snapshot`、`collect_overview`、`build_overview`、`filter_rows`、`suggested_preview_mode`、`validate_branch`/`validate_directory`/`validate_device_id`/`validate_device_name`/`validate_expiry`、`redact`。
+  - 存储：`SnapshotStore`（独立裸仓缓存 + Git 底层对象命令 + 非强制 push + 并发锁 + 远端同步重试/同设备冲突检测 + 路径/远端隔离校验）。
+- `device_ui.py`：`DeviceStatusView(QWidget)`（中文表格、设备/状态/风险/关键字筛选、后台 QThread 刷新、旧结果/旧异常忽略、`cancel_refresh`、`preview_requested = Signal(object, str)`、`on_open_preview(repo_path, mode)` 回调与异常中文提示、关闭等待线程）与 `DeviceSettingsDialog(QDialog)`（开关默认关闭、远端/分支/目录/设备名/过期小时校验、保存生成匿名 ID、取消不写入不生成 ID）。
+- `test_device_status.py`（18 项）与 `test_device_ui.py`（10 项）：全部使用临时目录、临时 QSettings 与本地裸仓，不访问真实 GitHub 或用户仓库。
+
+### 9.2 主窗口集成约定补充示例
+
+设置与凭证在主线程快照后交给后台 provider；仅允许当前 `self.repos`/`self.rows` 中未忽略的路径进入预览回调：
+
+```python
+settings = device_status.DeviceSettings.load(self.settings)
+
+def provider():
+    if not settings.enabled:
+        local = device_status.measure_workspace(
+            self.root, identity_for=lambda p: key_for(p), fetch=False).repos
+        return device_status.collect_overview(settings, local)
+    active = settings.normalized().ensure_device()
+    local_states = [...]  # 复用 self.repos 对应路径测量；measure_workspace(..., fetch=True)
+    store_dir = device_status.default_store_dir()
+    key = self.accounts.identity(store_dir, active.remote)
+    protected_remotes = [repo.url for repo in self.repos.values()]
+    protected_paths = [self.root, *(repo.path for repo in self.repos.values())]
+    store = device_status.SnapshotStore(
+        active, store_dir, protected_remotes=protected_remotes,
+        protected_paths=protected_paths)
+    device_status.report_snapshot(
+        active, local_states, key=key, store=store,
+        protected_remotes=protected_remotes, protected_paths=protected_paths)
+    return device_status.collect_overview(
+        active, local_states, key=key, store=store,
+        protected_remotes=protected_remotes, protected_paths=protected_paths)
+
+view = device_ui.DeviceStatusView(
+    self, provider=provider,
+    on_open_preview=lambda path, mode: self.operate_mode(
+        mode, paths=[path], repo_states={path: relay.inspect(path)}))
+```
+
+- 刷新完成后可连接 `view.updated` 同步主窗口刷新按钮/日志；批量同步或重新扫描结束后调用 `view.refresh()`。
+- `on_open_preview` 需先确认路径在当前 `self.repos`/`self.rows` 且未忽略；不在列表时提示重新扫描，不暗中改主表；随后复用 `operate_mode`/`approve`/`SyncResultCenter` 与失败重试。
+
+### 9.3 验证结果（macOS，Python 3.10 虚拟环境，Git 2.50.1）
+
+- `~/.venvs/reporelay/bin/python -m py_compile *.py`：通过。
+- `git -c core.whitespace=cr-at-eol diff --check`：通过。
+- 新增测试：`test_device_status.py` 18 项 + `test_device_ui.py` 10 项，28 项全部通过（约 10.2 秒）。
+- 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 192 项（既有 164 项 + 新增 28 项），191 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），最终复跑耗时 173.024 秒，OK。
+- 双设备隔离验证要点：设备 A/B 共用同一本地裸业务远端 URL、各自独立工作区与独立裸快照远端；A 上报后 B 拉取看到来源「设备最后上报」与上报/核验时间且注明非实时，B 自己仓库为「远端实测」；业务裸远端 refs/config/HEAD/log 与工作区不变（允许 `FETCH_HEAD` 更新），快照远端仅含 `devices/<device_id>.json`，并拒绝将快照远端配置为业务远端；未开启时创建存储即断言失败、无网络/缓存/远端写入；离线/空存储/过期/授权失败/损坏快照/未来时间均不显示为已同步。
+- 快照最小化验证：原始 JSON 与远端 blob 断言不含文件内容、文件名、绝对路径、工作区路径、远端路径、凭据/token/私钥路径、个人提交身份；字段集合严格为约定最小集合；`reason` 与异常诊断不进入快照。
+
+### 9.4 已知限制与待办
+
+- 阶段 1 未修改 `app.py`/`relay.py`：主窗口菜单（建议 `同步 → 多设备状态总览…`、`同步 → 多设备状态设置…`）、设置项接入、`on_open_preview` 联调与结果中心复用留待阶段 2（需在扫描性能改动合并后的最新 main 或叠加 PR 上完成）。
+- 真实 GitHub 私有快照远端、SSH/gh 双授权真实网络、两台真实设备跨机验证与 Windows 实机待现场验证；当前仅本地裸仓 + Qt 离屏验证。
+- 本次未改 `version.py`（仍 0.24.0）、未改 README/docs/CONTEXT、未构建、未打 tag、未创建或更新 Release、未触发 `Windows Release` 工作流；阶段 2 需完成 0.25.0 版本收口与文档更新。
