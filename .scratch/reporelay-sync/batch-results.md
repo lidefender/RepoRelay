@@ -1,8 +1,8 @@
 # RepoRelay 0.24.0 · 远程多仓同步逐仓结果与预览失败统一报告加固
 
-状态：规格预审与 P0①「同步结果中心」增量预审已完成，P0① 已实现并通过全量回归（154 项：153 通过、1 项 Windows 原地替换实测跳过，耗时 121.268 秒），待推送更新 PR #3。目标版本 `0.24.0`。
+状态：P0①「同步结果中心」已实现并合并（PR #3，`ef8eb17`）；与 P0② 失败重试及 P0③ 大文件检查接入协同后，本分支全量回归 164 项中 163 项通过、1 项 Windows 原地替换实测跳过，耗时 153.038 秒。目标版本 `0.24.0`。
 
-**用户边界（覆盖项目默认发版规则）**：本次只开发、提交并开 PR，不打 tag、不发布 Release、不触发 `Windows Release` 工作流（`workflow_dispatch` 也不运行），不实际同步/拉取/推送/修改用户真实仓库，不迁移规则文件。按 2026-12-27 协调者范围更新，文档（`README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md`）由文档 worker 统一维护，本 worker 不再修改；本次可修改 `app.py`、`relay.py`、`project_ui.py`、`test_app.py`、`test_relay.py` 与本规格文件；不修改 `large_files.py`、`test_large_files.py`、`updater.py`、`build_win.py`、`.github/workflows/release.yml`。
+**用户边界（覆盖项目默认发版规则）**：原开发阶段只开发、提交并开 PR，不打 tag、不发布 Release、不触发 `Windows Release` 工作流（`workflow_dispatch` 也不运行），不实际同步/拉取/推送/修改用户真实仓库，不迁移规则文件；PR #3 后续已由集成阶段合并。本轮仍不打 tag、不发布 Release、不触发工作流、不操作用户真实仓库、不迁移规则文件。原阶段中文档由文档 worker 统一维护；实现阶段修改 `app.py`、`relay.py`、`project_ui.py`、`test_app.py`、`test_relay.py` 与本规格文件，未修改 `large_files.py`、`test_large_files.py`、`updater.py`、`build_win.py`、`.github/workflows/release.yml`。
 
 ## 1. 背景与问题
 
@@ -94,7 +94,7 @@
    - `git -c core.whitespace=cr-at-eol diff --check`
    - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`
 3. 在线更新与旧版升级核查结论写入文档，未修改 Release / 未触发工作流 / 未实际操作真实用户仓库。
-4. 提交仅包含 RepoRelay 仓库预期文件，提交信息具体；推送分支并创建 PR；不合并、不打 tag、不发布。
+4. 原开发阶段要求提交预期文件、推送分支并创建 PR，不打 tag、不发布；PR #3 已合并，本轮未打 tag、未发布。
 
 ## 6. 规格预审记录
 
@@ -126,7 +126,7 @@
 | 一键提交本地快照并同步（含单仓保存此仓快照并同步） | `sync_snapshot` | 一键提交本地快照并同步 |
 
 - 每次上述批量操作结束后，在中文界面按仓库展示分类结果：**成功 / 无需同步 / 跳过 / 冲突 / 失败**（五类固定中文名称，计数即使为 0 也展示）。
-- 一键拉取不纳入本次结果中心（无预览阶段，且 P0② 重试规格仅列上述四种模式）；保留原有 `拉取结束 · 共 N 个仓库，未完成 M 个` 汇总、逐仓日志与冲突弹窗行为，不回归。
+- 一键拉取不纳入本次结果中心（无预览阶段；P0② 重试仍仅支持上述四种模式）；保留原有 `拉取结束 · 共 N 个仓库，未完成 M 个` 汇总、逐仓日志与冲突弹窗行为，不回归。
 
 ### 7.2 分类、阶段与计数映射
 
@@ -135,6 +135,7 @@
 | 场景 | 分类 | 阶段 `stage` | preview_failed | execution_failed |
 | --- | --- | --- | --- | --- |
 | 预览阶段异常（原确认框“跳过”） | 失败 | 预览阶段 | True | False |
+| 已提交大文件命中（`LargeFilePause`） | 跳过 | 预览阶段 | False | False |
 | 预览成功但无需执行（已是最新/空仓库/无本地改动/仅排除项/一键同步有未保存改动且无可同步提交） | 无需同步 | 预览阶段 | False | False |
 | 执行成功且结果非“无需…” | 成功 | 预览阶段 → 执行阶段 | False | False |
 | 执行返回“无需…”/“已是最新”/“空仓库，无需同步” | 无需同步 | 预览阶段 → 执行阶段 | False | False |
@@ -186,12 +187,9 @@
   - method：`get_item(path)` 返回首个匹配 `RepoResult` 或 `None`；`replace_item(item)` 按 `path` 原地替换首个匹配项，未命中则追加，不改变 `operation/mode/status/message/root`，不做 `mode` 强校验（调用方保证），返回 `None`；`summary_text()` 返回 7.3 精确摘要串。
 - `Window.batch_result: BatchResult | None` 保存最近一次结果中心结构化数据；`Window.result_center`（`SyncResultCenter`）公开 `summary_label`、`tree`、`set_batch(batch)`；`SyncResultCenter` 行顺序按 `RESULT_CATEGORIES` 顺序再按 `name`/`path` 排序（不依赖线程完成顺序），每仓固定一个详情子项（`详情：…`，跨列显示，完整 `detail` 放入 tooltip），失败/冲突/跳过默认展开，成功/无需同步默认折叠。
 - `Window._build_batch_result(mode, preview_events=None, execution_events=None, *, status="completed", message="") -> BatchResult` 纯函数式读取事件（不访问磁盘/Git/`self.repos`/`self.rows`），支持现有直接调用 `approve` 的测试。`Window.update_batch_item(item) -> BatchResult`：`batch_result` 为 None 时新建批次，否则 `replace_item` 后刷新树与摘要并返回当前批次。
-- P0② 重试接口预留（本次不实现按钮/重试调用）：
-  - `Window.operate_mode(mode, paths=None, batch_target=None)` 是现有四个入口与 P0② 共用的按模式操作入口，内部调用 `operate(MODE_PREVIEW_TITLES[mode], PREVIEW_ACTIONS[mode], paths=paths, result_mode=mode, batch_target=batch_target)`。
-  - `operate`/`start`/`approve` 增加可选 `batch_target`；普通操作为 None，按现有整批新建并替换 `self.batch_result`；传入已有 `batch_target` 时表示重试子集：预览/执行仍走原确认边界，终态时把本子集构建的 `RepoResult` 通过 `replace_item` 合并回 `batch_target`（保留其他仓库结果，计数自动重算），并刷新结果中心；若用户取消重试预览，则保持原 `batch_target` 与结果中心不变（不新建 cancelled 批次）。预览阶段 `finish()` 不写结果中心；执行 `finish()` 只写一次。
-  - P0② 可从 `batch_result.items` 取 `item.path`/`item.mode`，调用 `operate_mode(item.mode, paths=[item.path], batch_target=batch_result)` 重试；成功/无需同步/跳过/冲突项不参与“仅重试失败仓库”；冲突需人工处理后重新预览。
+- P0② 失败重试已实现：`Window.operate_mode(mode, paths=None, batch_target=None)` 按原模式复用 `MODE_PREVIEW_TITLES` 与 `PREVIEW_ACTIONS`；重试子集经 `replace_item` 合并回原批次，保留其余仓库结果并重算计数，取消预览不覆盖原批次。仅失败项可重试，冲突需人工处理后重新预览。
 - 同一工作区根内 `rescan`/`rescan_single` 保留现有 `batch_result` 与结果中心（方便修复后重试）；工作区根切换到不同路径时清空结果中心与 `batch_result`；`拉取`、`扫描`、`恢复`、规则同步不覆盖已有结果中心。
-- P0③ 接入点预留：`_build_repo_result` 对 `Plan`/`Exception`/`str` 之外的暂停/检查结果对象按鸭子类型读取 `category`（五类之一）、`stage`、`reason`、`suggestion`、`detail`（若提供），否则归“失败”并保留 `str(value)` 为原因/详情，绝不静默归入“无需同步”；P0③ 接入大文件检查时无需改写本分类骨架。本次不修改 `large_files.py`。
+- P0③ 已接入：`app.operate()` 对推送、同步和提交快照并同步的预览结果调用大文件检查；命中按上表归类为「跳过 · 预览阶段」，不进入确认执行计划，也不进入仅失败重试。重试会重新预览并再次检查；推送前还会按实际提交 hash 复核。本次不修改 `large_files.py`。
 
 ### 7.5 验收与测试
 
@@ -200,8 +198,8 @@
   2. 冲突（执行阶段 `MergeConflict`；并对 `MergePending` 做结构化分类断言）显示冲突分类、中文原因/建议/详情；冲突弹窗仍打开且其他仓库结果准确。
   3. 全成功、全部/部分无需同步、全预览失败无计划、取消预览（保留取消日志且无提交/合并/推送）、空批次（无选择）的结果中心文案与计数准确。
   4. 每个仓库项存在可展开详情子项，包含预览阶段与执行阶段结果、失败信息/跳过原因/冲突文件、成功提交哈希与待推/待拉/排除数量。
-  5. `BatchResult`/`update_batch_item` 回写测试：替换某个仓库结果后计数、摘要文本与树项同步更新（验证 P0② 接口可用），但不实现重试按钮/逻辑。
-  6. `BatchResult`/`_build_batch_result` 纯构造测试：五类计数之和=total、preview_failed/execution_failed 交叉关系、get_item/replace_item（原地替换、追加、未知 path、重复 path）、update_batch_item（None/已有批次/树与摘要同步）、summary_text 精确串；MergeConflict/MergePending/预览异常/取消/无需/成功映射；`operate_mode(..., batch_target=...)` 重试子集合并到原批次且计数重算、取消重试预览不覆盖原批次；同根 rescan 保留、切换根清空、拉取/扫描/规则不覆盖结果中心；单仓 guard 不产生空批次；P0③ 非 Exception 暂停对象扩展分类断言。
+  5. `BatchResult`/`update_batch_item` 回写测试：替换某个仓库结果后计数、摘要文本与树项同步更新，并验证 P0② 重试子集回写契约。
+  6. `BatchResult`/`_build_batch_result` 纯构造测试：五类计数之和=total、preview_failed/execution_failed 交叉关系、get_item/replace_item（原地替换、追加、未知 path、重复 path）、update_batch_item（None/已有批次/树与摘要同步）、summary_text 精确串；MergeConflict/MergePending/预览异常/取消/无需/成功映射；`operate_mode(..., batch_target=...)` 重试子集合并到原批次且计数重算、取消重试预览不覆盖原批次；同根 rescan 保留、切换根清空、拉取/扫描/规则不覆盖结果中心；单仓 guard 不产生空批次；P0③ 非 Exception 暂停对象分类及其与失败重试的协同。
 - 验证命令：`~/.venvs/reporelay/bin/python -m py_compile *.py`、`git -c core.whitespace=cr-at-eol diff --check`、`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`；提交前确认 `git diff origin/main --stat` 仅含允许修改文件；不修改文档/版本/大文件模块/发布脚本。
 
 ### 7.6 P0① 增量预审记录
@@ -211,7 +209,7 @@
   - 阻塞 1（预览异常分类）：采纳方案 (A)，预览阶段异常归“失败”且 `preview_failed=True`、stage=预览阶段；“跳过”仅用于取消预览时本应执行但未执行的计划项；取消时本来无需执行项保持“无需同步”，预览异常仍归“失败”；全预览失败显示失败数>0、`preview_failed>0`、`execution_failed=0`。
   - 阻塞 2（取消/阶段/计数）：采纳，明确取消仅确认框拒绝时 `status=cancelled`、无计划为 `completed`；`preview_failed` 与 `execution_failed` 为交叉计数，五类计数和=total，预览-only 显式 `execution_events={}`、`execution_failed=0`；结果构建纯事件读取、不依赖 `self.repos`/磁盘，支持直接调用 `approve` 的测试；现有 finish/本次同步日志文本与顺序不改。
   - 阻塞 3（mode/生命周期）：采用只回写原批次的 `batch_target` 接口，`operate_mode(mode, paths, batch_target)` 暴露稳定模式→预览入口映射（含 `MODE_PREVIEW_TITLES`/`PREVIEW_ACTIONS`），执行阶段传递原 mode；预览 `finish()` 不写结果中心，终态各写一次；冲突弹窗保持非模态结果面板不抢占 `activeModalWidget()`。
-  - 阻塞 4（P0② 接口）：采纳，`BatchResult`/`Window.update_batch_item`/`operate_mode(..., batch_target=...)` 支持重试子集合并回原批次、保留其他仓库结果并重算计数；取消重试预览保持原批次；本次不实现重试按钮/逻辑。
-  - 阻塞 5（字段/文案契约）：采纳，明确定义 property/method、默认值、替换/追加/未知路径/None 行为、摘要精确串、preview_result/execution_result/detail/commit/suggestion 构造与关键字表；同时预留 P0③ 暂停对象鸭子类型分类扩展点；结果中心同一根 rescan 保留、切换根重置，拉取/扫描/规则同步不覆盖。
+  - 阻塞 4（P0② 接口）：预审阶段采纳 `BatchResult`/`Window.update_batch_item`/`operate_mode(..., batch_target=...)` 的重试子集合并契约，保留其他仓库结果并重算计数、取消预览保持原批次；该阶段尚未实现重试入口，后续由 PR #4 完成。
+  - 阻塞 5（字段/文案契约）：采纳，明确定义 property/method、默认值、替换/追加/未知路径/None 行为、摘要精确串、preview_result/execution_result/detail/commit/suggestion 构造与关键字表；当时预留的 P0③ 暂停对象鸭子类型分类扩展点已由 PR #5 接入；结果中心同一根 rescan 保留、切换根重置，拉取/扫描/规则同步不覆盖。
   - 测试补充：已纳入 7.5 第 6 项（纯构造/映射/回写/重试子集合并/生命周期/扩展分类）与全模式/混合批次/冲突弹窗兼容断言。
 - 未决冲突：无。
