@@ -53,9 +53,11 @@ class DeviceStatusView(QWidget):
     preview_requested = Signal(object, str)
     updated = Signal(object)
 
-    def __init__(self, parent=None, *, provider=None, on_open_preview=None, auto_load=False):
+    def __init__(self, parent=None, *, provider=None, provider_factory=None,
+                 on_open_preview=None, auto_load=False):
         super().__init__(parent)
         self.provider = provider
+        self.provider_factory = provider_factory
         self.on_open_preview = on_open_preview
         self.overview = None
         self._rows = []
@@ -138,15 +140,32 @@ class DeviceStatusView(QWidget):
 
     def refresh(self):
         """后台刷新；返回本次刷新令牌（供测试/集成判断旧结果）。"""
-        if self.provider is None:
+        if self.provider is None and self.provider_factory is None:
             self.last_error = "尚未配置设备状态数据源"
             self.banner.setText("尚未配置设备状态数据源，无法刷新")
             return 0
         self._token += 1
         token = self._token
+        provider = self.provider
+        if self.provider_factory is not None:
+            try:
+                provider = self.provider_factory()
+            except Exception as exc:
+                self._pending_token = 0
+                self.refresh_button.setText("刷新")
+                self.last_error = redact(exc)
+                self.banner.setText(f"刷新设备状态失败：{self.last_error}（保留上次结果）")
+                self.summary_label.setText("刷新失败，未更新设备状态")
+                return token
+        if provider is None:
+            self._pending_token = 0
+            self.refresh_button.setText("刷新")
+            self.last_error = "尚未配置设备状态数据源"
+            self.banner.setText("尚未配置设备状态数据源，无法刷新")
+            return token
         self._pending_token = token
         self.refresh_button.setText("刷新中…")
-        worker = _OverviewWorker(token, self.provider)
+        worker = _OverviewWorker(token, provider)
         worker.loaded.connect(self._on_loaded)
         worker.finished.connect(lambda w=worker: self._worker_finished(w))
         self._workers.add(worker)
@@ -327,14 +346,57 @@ class DeviceStatusView(QWidget):
         super().closeEvent(event)
 
 
+class DeviceStatusDialog(QDialog):
+    """非模态总览对话框：包装 DeviceStatusView，关闭时取消并清理后台刷新。"""
+
+    def __init__(self, parent=None, *, provider=None, provider_factory=None,
+                 on_open_preview=None, on_open_settings=None, auto_load=True):
+        super().__init__(parent)
+        self.setWindowTitle("多设备状态总览")
+        self.resize(1180, 720)
+        self.setModal(False)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.view = DeviceStatusView(
+            self, provider=provider, provider_factory=provider_factory,
+            on_open_preview=on_open_preview)
+        layout.addWidget(self.view, 1)
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(20, 0, 20, 14)
+        if on_open_settings is not None:
+            self.settings_button = QPushButton("多设备状态设置…")
+            self.settings_button.clicked.connect(on_open_settings)
+            bottom.addWidget(self.settings_button)
+        bottom.addStretch()
+        self.close_button = QPushButton("关闭")
+        self.close_button.clicked.connect(self.close)
+        bottom.addWidget(self.close_button)
+        layout.addLayout(bottom)
+        if auto_load:
+            self.view.refresh()
+
+    def closeEvent(self, event):
+        self.view.close()
+        super().closeEvent(event)
+
+
 class DeviceSettingsDialog(QDialog):
     """多设备快照设置：默认关闭；显式开启并填写独立私有远端后才允许读写快照。"""
 
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, parent=None, *, accounts=None, credential_path=None):
         super().__init__(parent)
         self.qsettings = settings
         self.existing = DeviceSettings.load(settings)
         self.saved = None
+        self.accounts = accounts
+        if credential_path is not None:
+            self.credential_path = Path(credential_path)
+        elif accounts is not None:
+            self.credential_path = ds.default_store_dir()
+        else:
+            self.credential_path = None
+        self.credential_combo = None
         self.setWindowTitle("多设备状态设置")
         self.setMinimumWidth(620)
         layout = QVBoxLayout(self)
@@ -354,6 +416,16 @@ class DeviceSettingsDialog(QDialog):
         self.remote_edit.setPlaceholderText("独立私有 Git 远端，例如 git@github.com:you/reporelay-snapshots.git")
         layout.addWidget(_plain("快照远端（独立于业务代码仓库）", wrap=False))
         layout.addWidget(self.remote_edit)
+
+        if accounts is not None:
+            cred_row = QHBoxLayout()
+            cred_row.addWidget(_plain("访问凭证", wrap=False))
+            self.credential_combo = QComboBox()
+            self.credential_combo.setMinimumWidth(220)
+            cred_row.addWidget(self.credential_combo, 1)
+            layout.addLayout(cred_row)
+            self.remote_edit.textChanged.connect(self._refresh_credentials)
+            self._refresh_credentials()
 
         row = QHBoxLayout()
         row.addWidget(_plain("分支", wrap=False))
@@ -394,6 +466,20 @@ class DeviceSettingsDialog(QDialog):
         if self.existing.last_error:
             self.error_label.setText(self.existing.last_error)
 
+    def _refresh_credentials(self, *_args):
+        if self.credential_combo is None or self.accounts is None:
+            return
+        remote = self.remote_edit.text().strip()
+        options = self.accounts.options(str(self.credential_path), remote)
+        desired = self.accounts.selected(str(self.credential_path), remote)
+        self.credential_combo.blockSignals(True)
+        self.credential_combo.clear()
+        for text, data in options:
+            self.credential_combo.addItem(text, data)
+        index = self.credential_combo.findData(desired if desired is not None else "")
+        self.credential_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.credential_combo.blockSignals(False)
+
     def _save(self):
         candidate = DeviceSettings(
             enabled=self.enabled_check.isChecked(),
@@ -418,5 +504,13 @@ class DeviceSettingsDialog(QDialog):
         except Exception as exc:
             self.error_label.setText(f"保存设备状态设置失败：{redact(exc)}")
             return
+        if (self.accounts is not None and self.credential_combo is not None
+                and candidate.remote):
+            try:
+                self.accounts.bind(str(self.credential_path), candidate.remote,
+                                   self.credential_combo.currentData() or "")
+            except Exception as exc:
+                self.error_label.setText(f"保存访问凭证绑定失败：{redact(exc)}")
+                return
         self.saved = candidate
         self.accept()

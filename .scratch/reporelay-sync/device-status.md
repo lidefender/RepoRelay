@@ -267,3 +267,67 @@ view = device_ui.DeviceStatusView(
 - 阶段 1 未修改 `app.py`/`relay.py`：主窗口菜单（建议 `同步 → 多设备状态总览…`、`同步 → 多设备状态设置…`）、设置项接入、`on_open_preview` 联调与结果中心复用留待阶段 2（需在扫描性能改动合并后的最新 main 或叠加 PR 上完成）。
 - 真实 GitHub 私有快照远端、SSH/gh 双授权真实网络、两台真实设备跨机验证与 Windows 实机待现场验证；当前仅本地裸仓 + Qt 离屏验证。
 - 本次未改 `version.py`（仍 0.24.0）、未改 README/docs/CONTEXT、未构建、未打 tag、未创建或更新 Release、未触发 `Windows Release` 工作流；阶段 2 需完成 0.25.0 版本收口与文档更新。
+
+## 10. 阶段 2 集成：增量规格预审与实施约定（2026-12-27）
+
+### 10.1 预审范围与来源
+
+- 审查来源：环境无 `spawn_teammate`，按规则降级为只读子智能体 `spec-reviewer`（Explore，只读，未修改任何文件），并在结论中注明限制。
+- 预审范围：`AGENTS.md`、`CLAUDE.md`、`README.md`、`CONTEXT.md`、`docs/开发状态.md`、本规格（§5/§6/§9.2）、`scan-performance.md`、`app.py`（合并 ② 后）、`device_status.py`、`device_ui.py`、`accounts.py`、`relay.py`、`test_app.py`/`test_device_ui.py`/`test_scan_performance.py`。
+- 分支前置：本工作位于集成分支 `SYNTEC-20104411/reporelay-025-integration`，先 `--no-ff` 合并 `origin/SYNTEC-20104411/reporelay-scan-perf`（`b7db89d`）与 `origin/SYNTEC-20104411/reporelay-025-docs`（`5bf0fdc`），两者与本阶段 1 文件集无冲突；合并后 `version.py=0.25.0`，`app.py`/`relay.py` 已含 ② 的分代扫描/增量/取消改动，新增 `device_status.py`/`device_ui.py`/`device_status`/`scan_bench.py`/`test_scan_performance.py`。
+
+### 10.2 审查结论与处理决定
+
+1. 采纳（API 现状）：`collect_overview` 实际签名为 `collect_overview(settings, local_statuses=(), *, key="", store=None, workdir=None, protected_remotes=(), protected_paths=(), now=None)`，内部调用 `store.pull(key)`，无 `pull_result` 参数；§6 中 `collect_overview(..., pull_result=store.pull(key))` 的伪代码以实际接口为准，集成使用 `collect_overview(active, local_states, key=key, store=store, ...)`，不改动 `device_status.py` 公共 API。
+2. 采纳（诚实语义）：配置无效（启用但远端为空、分支/目录/过期阈值非法、设备 ID 未生成、快照远端等于业务远端、缓存目录非法）统一产出 `state=invalid` 的中文总览，不提前抛异常退化为“保留上次结果”，配置无效时本机测量使用 `fetch=False`，不执行快照 Git 操作；本机无可测量仓库时不调用 `report_snapshot` 上报空快照，避免覆盖本机已有快照；主窗口正在扫描/执行/等待确认时总览刷新仅做本机 `fetch=False` 测量并提示“任务进行中，未核验远端/未上报快照”，不发布部分快照。
+3. 采纳（未开启隔离）：`Window.device_store_dir` 默认仅保存 `None`，仅在 `enabled` 分支或设置对话框显式路径需求时解析 `device_status.default_store_dir()`；默认关闭时 provider 不构造 `SnapshotStore`、不调用 `report_snapshot`/`store.pull`、不调用 `relay.fetch`、不创建缓存/远端目录；无扫描行时的 `measure_workspace` 回退遵循忽略集与关联工作树排除，并补充外部目录项目。
+4. 采纳（线程边界）：`DeviceStatusView` 增加可选关键字参数 `provider_factory=None`（保留既有 `provider` 无参可调用/`load()` 契约）。`refresh()` 在主线程调用 `provider_factory` 生成携带不可变配置快照的 provider（每次重新 `DeviceSettings.load(self.settings)`、读取 `self.rows`/`self.repos` 路径与 `accounts.identity` 凭证），后台 `QThread` 只执行该 provider；工厂异常按中文横幅处理并先递增令牌使旧结果失效。
+5. 采纳（对话窗与线程生命周期）：总览使用非模态 `DeviceStatusDialog.show()` 单实例，重复打开时置前并刷新；`DeviceStatusDialog.closeEvent` 显式关闭 `DeviceStatusView`（取消刷新并等待工作线程），主窗口 `closeEvent` 先关闭总览对话框；关闭等待沿用视图既有 3 秒预算。保留 `DeviceStatusView(auto_load=False)` 构造不调用 provider。
+6. 采纳（预览回调）：`on_open_preview` 依次校验 `self.root`、主窗口 `busy/worker/download_worker/scan_token/confirming` 忙碌或扫描中 guard、模式合法、路径规范化且存在/为目录/非链接、未忽略、在 `self.rows` 且在 `self.repos`（确认/待提交合并、无远端、地址不匹配等未就绪行给出中文原因，不绕过检查）、`inspect` 重新读取与清单地址核对；通过后仅 `table.selectRow` 定位（不改任何行勾选状态），调用现有 `self.operate_mode(mode, paths=[target], repo_states={target: repo})`，完整复用 `confirm`/结果中心/失败重试/已提交大文件检查；失败记日志并抛出中文 `Stop`，由 `DeviceStatusView` 横幅展示，不弹阻塞式 `QMessageBox`。
+7. 采纳（凭证）：`DeviceSettingsDialog` 增加可选 `accounts` 与 `credential_path` 关键字参数，显示访问凭证下拉（`accounts.options/bind`），保存设置成功后才绑定选择，取消不绑定；主窗口通过同一 `store_dir`（`window._device_store_dir()`）传入设置对话框与 provider，provider 使用 `accounts.identity(store_dir, active.remote)`。无命名账号配置时沿用 `accounts` 现有默认凭证规则；显式选择未配置账号或不适用的 gh 身份时由 `Identity.check()` 归为 `auth_failed` 中文原因，不静默降级、不落盘 token。
+8. 采纳（脱敏）：本机测量行原因使用 `device_status.redact(..., secret_paths=...)` 脱敏（覆盖 token、带凭据 URL、私钥路径/文件名）；发布失败信息使用 `PublishResult.message` 追加到总览 `message`，不阻断本机行。
+9. 采纳（刷新时机）：总览打开/刷新按钮/设置保存成功后/`rescan_single` 成功后刷新；主窗口 `finish()` 在 `set_busy(False)`、`worker=None` 且 `after()` 执行后，对标题 `扫描`/`保存快照`/`推送`/`同步`/`拉取` 且总览可见时刷新；扫描取消后刷新使旧行失效；总览刷新不复用扫描缓存，同步预览/执行继续实时复核。
+10. 采纳（阶段边界）：本次仅完成阶段 2 的“主窗口接入与集成验证”代码子阶段；`README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md` 不在本次文件边界内，最终 0.25.0 文档收口留待后续 Copilot worker；合并后 `version.py` 已为 `0.25.0`，本次不再修改版本号、不构建、不打 tag、不发布、不触发工作流。
+
+### 10.3 冲突处理与验证入口
+
+- 未发现无法安全判断的阻塞冲突；上述决定覆盖审查提出的 P0/P1 项。
+- 集成方案：`app.py` 增加 `import device_status`/`import device_ui`、`DeviceStatusDialog` 调用与菜单入口；`device_ui.py` 最小扩展 `provider_factory`、`DeviceStatusDialog` 与凭证下拉；新增 `test_device_integration.py`（菜单/设置、默认关闭隔离、两模拟设备+独立裸快照远端、过期/离线/授权失败中文原因、筛选/刷新、风险仓进入现有预览确认取消/确认与结果中心、业务仓库不被污染、扫描 guard）。
+- 验证入口：`~/.venvs/reporelay/bin/python -m py_compile *.py`、`git -c core.whitespace=cr-at-eol diff --check`、`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（全量，含 ② 170 项、① 28 项与集成新增测试）、可选 `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python scan_bench.py`；仅使用临时目录、临时 QSettings 与本地裸仓，不连接真实 GitHub、不读写 `~/.reporelay` 或用户真实仓库。
+
+## 11. 阶段 2 主窗口接入实现与验证记录（2026-12-27）
+
+### 11.1 集成分支与合并
+
+- 分支：`SYNTEC-20104411/reporelay-025-integration`，从 `SYNTEC-20104411/reporelay-device-core`（`3321d69`）创建，不覆盖原分支与 PR #9。
+- `git merge --no-ff origin/SYNTEC-20104411/reporelay-scan-perf`：合并 `589907e`（含 `b7db89d` 扫描性能优化：`app.py`/`relay.py` 分代/增量/取消、`test_scan_performance.py`、`scan_bench.py`、`scan-performance.md`），无冲突。
+- `git merge --no-ff origin/SYNTEC-20104411/reporelay-025-docs`：合并 `242cf2d`（含 `5bf0fdc` 版本与文档准备：`version.py=0.25.0`、`README.md`、`docs/开发状态.md`、`docs/开发记录.md`），无冲突。
+- 合并后确认 `app.py`/`relay.py` 已含 ② 改动，`version.py=0.25.0`，`device_status.py`/`device_ui.py`/`test_device_status.py`/`test_device_ui.py`/`test_scan_performance.py`/`scan_bench.py` 均在。
+
+### 11.2 主窗口接入实现
+
+- `app.py`：
+  - `同步` 菜单新增 **多设备状态总览…** 与 **多设备状态设置…**；`Window` 新增可选 `device_store_dir` 关键字参数（默认 `None`，惰性解析 `device_status.default_store_dir()`，便于测试/集成隔离）。
+  - 设置：`open_device_settings()` 打开 `DeviceSettingsDialog`（传入 `self.accounts` 与同一 `store_dir` 作为访问凭证绑定路径），读取/写入 `QSettings` 键 `device_status_v1`；默认关闭；取消不写设置、不生成 ID、不绑定凭证；保存后记中文日志并在总览可见时刷新。`DeviceSettingsDialog` 增加访问凭证下拉（`accounts.options/bind`），保存成功后才绑定。
+  - 总览：`open_device_status()` 打开非模态单实例 `DeviceStatusDialog`（`DeviceStatusView` 通过 `provider_factory` 刷新，构造/刷新不阻塞 UI，沿用后台 `QThread`、旧结果/旧异常忽略、筛选、刷新按钮与关闭清理）；重复打开置前并刷新；主窗口 `closeEvent` 先关闭总览对话框。
+  - 数据来源：`_device_provider_factory()` 在主线程快照 `root`、`DeviceSettings`（每次刷新重新加载）、当前 `self.rows`/`self.repos` 路径与 `accounts.identity` 凭证、`store_dir`、`protected_remotes`/`protected_paths`、忙碌/扫描状态；后台 provider 执行。未开启仅对本机路径 `measure_repo(fetch=False)` 并 `collect_overview(未开启)`，不构造 `SnapshotStore`、不调用 `report_snapshot`/`pull`、不 `fetch`、不创建缓存/远端；无扫描行时回退 `measure_workspace` 并按忽略集/关联工作树排除，补充外部目录项目。开启后先校验设置与存储配置（无效时 `invalid` 中文总览且只用离线本地信息，不执行 Git 操作），再 `measure_repo(fetch=True)` → `report_snapshot` → `collect_overview(store=store)`；上报失败追加中文提示不阻断本机行；本机无可测量仓库时不上报空快照；主窗口忙碌/扫描中刷新只做离线本地测量并提示未核验/未上报，避免发布部分快照。本机行原因经 `device_status.redact(..., secret_paths=...)` 脱敏。
+  - 刷新时机：打开总览/刷新按钮/设置保存后/`rescan_single` 成功后；`finish()` 在 `worker=None`、`set_busy(False)` 且 `after()` 执行后，对标题 `扫描`/`保存快照`/`推送`/`同步`/`拉取` 且总览可见时刷新；扫描取消后刷新使旧展示失效。总览测量不复用扫描缓存，不改变同步预览/执行的实时复核。
+  - 风险仓进入已有预览：`open_device_preview(path, mode)` 校验 `self.root`、`busy/worker/download_worker/scan_token/confirming` 忙碌或扫描中 guard、模式、路径解析与目录存在、非链接/关联工作树、未忽略、在 `self.rows` 且在 `self.repos`（冲突/待提交合并/无远端/地址不匹配等未就绪行给出中文原因）、`inspect` 重新读取及清单地址核对；通过后仅 `table.selectRow`/滚动定位（不改任何行勾选状态），调用现有 `operate_mode(mode, paths=[target], repo_states={target: repo})`，复用 `confirm`/结果中心/失败重试/已提交大文件检查；拒绝时记日志并抛出中文 `Stop` 由总览横幅显示，不弹阻塞式 `QMessageBox`。
+- `device_ui.py`（最小扩展）：`DeviceStatusView` 增加可选 `provider_factory`（`refresh()` 主线程调用并重置令牌，工厂异常显示中文横幅）；新增 `DeviceStatusDialog`（非模态、设置/关闭按钮、关闭时调用视图 `closeEvent` 取消刷新并等待线程）；`DeviceSettingsDialog` 增加可选 `accounts`/`credential_path` 访问凭证下拉。
+- 新增 `test_device_integration.py`（6 项）：菜单与设置对话框打开/取消/保存、凭证选择绑定与取消、默认关闭无网络/无快照存储访问、两模拟设备+独立本地裸快照远端（远端实测+设备最后上报+刷新感知变化+上报失败提示+业务仓库与远端不被污染+快照远端等于业务远端 invalid）、过期/损坏/离线/授权失败/无效设置中文原因、风险仓按钮触发已有预览确认取消/确认并走结果中心与 mode 映射、未就绪/已忽略/不存在/不在列表/非法模式/扫描中确认中 guard、`provider_factory` 主线程快照与后台执行/异常/对话框关闭。
+- 未修改 `device_status.py`、`relay.py`、`accounts.py`、`large_files.py`、`updater.py`、`build_win.py`、`.github/workflows/release.yml`、`version.py`、`README.md`、`docs/`、`CONTEXT.md` 及其他 `.scratch` 规格。
+
+### 11.3 验证结果（macOS，Python 3.10 虚拟环境，Git 2.50.1）
+
+- `~/.venvs/reporelay/bin/python -m py_compile *.py`：通过。
+- `git -c core.whitespace=cr-at-eol diff --check`：通过。
+- 新增集成测试：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest test_device_integration -v` 共 6 项全部通过，约 10.8 秒。
+- 定向回归：`test_scan_performance test_device_status test_device_ui test_app.Desktop.test_menubar_actions_and_visibility` 共 35 项全部通过，12.044 秒。
+- 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 204 项，203 项通过、1 项跳过（Windows 原地替换脚本实测），最终复跑 189.061 秒，OK（含 ② 170 项、① 28 项与集成新增 6 项）。
+- 基准：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python scan_bench.py` 通过（30/100 仓冷热各 3 轮全部有效，约 4.7 秒；100 仓冷首行约 15～17 ms、完成约 173～244 ms，热首行约 30～38 ms、完成约 177～206 ms）。
+
+### 11.4 已知限制与后续
+
+- 本次只完成阶段 2 的代码集成与离线集成验证；`README.md`/`docs/开发状态.md`/`docs/开发记录.md` 的 0.25.0 最终文档收口按文件边界由后续 Copilot worker 负责；本次未改版本号、未构建、未打 tag、未发布、未触发 `Windows Release` 工作流、未合并/批准 PR。
+- 总览关闭沿用阶段 1 视图的 3 秒等待预算；真实网络下超过 3 秒的 Git 子进程仍可能继续到结束，后续可评估在关闭时更细粒度取消。
+- 真实 GitHub 私有快照远端、SSH/gh 双授权真实网络、两真实设备跨机同步与 Windows 实机仍待现场验证；当前集成测试仅使用临时本地裸仓与 Qt 离屏。
