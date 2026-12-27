@@ -208,6 +208,24 @@ class Local(unittest.TestCase):
         self.assertEqual(done, {shallow: "ok", deep: "ok"})
         self.assertEqual(started, {shallow, deep})
 
+    def test_large_merge_result_stops_push(self):
+        (self.a / "text").write_text("base\n")
+        self.send(self.a)
+        run(self.base, "clone", "origin.git", str(self.b))
+        chunk = "x" * (6 * 1024 * 1024) + "\n"
+        (self.a / "text").write_text(chunk + "base\n")
+        self.send(self.a)
+        (self.b / "text").write_text("base\n" + chunk)
+        run(self.b, "commit", "-am", "本地")
+        plan = preview(inspect(self.b), [], sync=True, take_snapshot=False)
+        with self.assertRaisesRegex(Stop, "推送前复核") as error:
+            publish(plan, [], "", "", sync=True, take_snapshot=False)
+        head = inspect(self.b).head
+        self.assertIn(head, str(error.exception))
+        self.assertEqual(run(self.b, "rev-parse", "HEAD^1"), plan.repo.head)
+        self.assertEqual(run(self.b, "rev-parse", "HEAD^2"), plan.upstream)
+        self.assertEqual(run(self.base / "origin.git", "rev-parse", "main"), plan.upstream)
+
     def test_sync_both_directions(self):
         self.pair()
         (self.a / "remote").write_text("new")

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 import catalog
 import dsh_pack_ui
 import github_projects
+import large_files
 import manifest
 import project_ui
 import projects
@@ -32,7 +33,7 @@ from accounts import Accounts
 from key_wizard import KeyWizard
 from relay import (LOCAL_WORKERS, LocalFolder, MergeConflict, MergePending, NET_WORKERS, NoRemote,
                    Stop, batch, code_tracked_dirs, finish_merge, inspect, inside_worktree, linked,
-                   local_folders, open_in_file_manager, open_in_vscode, preview, preview_snapshot,
+                   large_file_details, local_folders, open_in_file_manager, open_in_vscode, preview, preview_snapshot,
                    publish, pull, safe_abort_merge, save_snapshot, scan)
 from version import APP_VERSION, RELEASES_PAGE_URL
 
@@ -92,6 +93,18 @@ PREVIEW_ACTIONS = {
     "sync": lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=False),
     "sync_snapshot": lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=True),
 }
+
+
+@dataclass(frozen=True)
+class LargeFilePause:
+    reason: str
+    detail: str
+    suggestion: str
+    category = RESULT_SKIPPED
+    execution_result = "未执行（已提交大文件超限）"
+
+    def __str__(self):
+        return f"{self.reason}\n{self.detail}\n建议：{self.suggestion}"
 
 
 @dataclass
@@ -252,6 +265,10 @@ def _suggestion_for(category, stage, mode, operation, reason):
     if category == RESULT_SKIPPED:
         return "如需处理该仓库，请重新发起预览并确认"
     if category == RESULT_FAILED:
+        if "推送前复核发现" in text:
+            return "请手动处理待推送提交中的大文件后重新预览，详见下方建议"
+        if "已提交大文件检查失败" in text:
+            return "请核对 Git 版本及本地提交对象是否完整后重新预览"
         if "已被忽略" in text:
             return "请在「已忽略」中恢复显示该仓库并重新扫描工作区后再重试"
         if "不在当前列表" in text:
@@ -377,6 +394,7 @@ def _make_repo_result(name, path, mode, preview=None, *, has_preview=True, execu
             detail = "\n".join([
                 f"结果：{ext_preview['category']}（{ext_preview['stage']}）",
                 f"预览阶段：{preview_result}",
+                *plan_lines,
                 f"执行阶段：{ext_preview['execution_result'] or '未执行（预览阶段未完成）'}",
                 f"建议：{suggestion}",
             ])
@@ -1605,6 +1623,8 @@ class Window(QMainWindow):
             status = "已暂停 · " + str(value)
         elif error:
             status = ("跳过 · " if self.title == "扫描" else "未完成 · ") + str(value)
+        elif isinstance(value, LargeFilePause):
+            status = str(value)
         elif self.title == "快照预览":
             status = (f"待保存 {len(value.changes)} 项 · 排除 {len(value.skipped)} 项"
                       if value.changes else f"无本地改动 · 排除 {len(value.skipped)} 项")
@@ -1628,10 +1648,15 @@ class Window(QMainWindow):
             cell = self.table.item(self.rows[path], 4)
             cell.setText(status.replace("\n", " "))
             cell.setToolTip(status)
-            cell.setForeground(Qt.darkRed if error else Qt.darkGreen)
+            cell.setForeground(Qt.darkRed if error or isinstance(value, LargeFilePause) else Qt.darkGreen)
         self.log(f"【{self.name(path)}】{status}")
         self.progress.setValue(len(self.events))
         self.summary.setText(f"{self.title} · 已处理 {len(self.events)} 个")
+
+    def large_file_pauses(self):
+        events = self.preview_events or self.events
+        count = sum(isinstance(v, LargeFilePause) for v in events.values())
+        return count, f"（大文件暂停 {count} 个）" if count else ""
 
     def batch_counts(self):
         preview_failed = sum(isinstance(v, Exception) for v in self.preview_events.values())
@@ -1702,7 +1727,8 @@ class Window(QMainWindow):
         if self.events or self.preview_events or self.title == "扫描":
             note = (f"（预览失败 {preview_failed} 个，执行失败 {execution_failed} 个）"
                     if self.preview_events and failed else "")
-            self.log(f"{self.title}结束 · 共 {total} 个仓库，未完成 {failed} 个{note}")
+            paused, pause_note = self.large_file_pauses()
+            self.log(f"{self.title}结束 · 共 {total} 个仓库，未完成 {failed + paused} 个{note}{pause_note}")
         if self.result_mode and self.title not in PREVIEW_MODES:
             batch = self._build_batch_result(
                 self.result_mode, self.preview_events, self.events, status="completed")
@@ -2022,6 +2048,12 @@ class Window(QMainWindow):
             identities[path].check()
             try:
                 result = fn(repos[path], children, identities[path])
+                if is_preview and not local_only:
+                    report = large_files.check_committed_large_files(result.repo, result.upstream)
+                    if report.has_issues:
+                        return LargeFilePause(
+                            f"已暂停 · 待推送提交中有 {len(report.items)} 项超过 10 MiB",
+                            large_file_details(report), report.advice)
             except Exception as exc:
                 if not is_preview and not isinstance(exc, MergeConflict):
                     refresh_repo(path)
@@ -2042,10 +2074,11 @@ class Window(QMainWindow):
             elif title in ("拉取", "同步"):
                 if title == "同步":
                     _, preview_failed, execution_failed = self.batch_counts()
-                    total_failed = preview_failed + execution_failed
-                    if total_failed:
-                        self.log(f"本次同步共 {total_failed} 个仓库未完成"
-                                 f"（预览失败 {preview_failed} 个，执行失败 {execution_failed} 个）")
+                    paused, pause_note = self.large_file_pauses()
+                    incomplete = preview_failed + execution_failed + paused
+                    if incomplete:
+                        self.log(f"本次同步共 {incomplete} 个仓库未完成"
+                                 f"（预览失败 {preview_failed} 个，执行失败 {execution_failed} 个）{pause_note}")
                 self.report_conflicts()
         self.start(title, task, len(paths), done, preview_events=preview_events,
                    result_mode=result_mode, batch_target=batch_target)
@@ -2408,7 +2441,7 @@ class Window(QMainWindow):
     def approve(self, identities, *, mode="push", batch_target=None):
         def preview_order(item):
             path, plan = item
-            if isinstance(plan, Exception):
+            if isinstance(plan, (Exception, LargeFilePause)):
                 tier = 1
             elif plan.changes or plan.ahead or plan.behind:
                 tier = 0
@@ -2467,7 +2500,7 @@ class Window(QMainWindow):
         sync = mode in ("sync", "sync_snapshot")
         take_snapshot = mode != "sync"
         for path, plan in ordered:
-            if isinstance(plan, Exception):
+            if isinstance(plan, (Exception, LargeFilePause)):
                 lines.append(f"【{self.name(path)}】跳过 · {plan}\n")
                 continue
             r = plan.repo
@@ -2486,20 +2519,19 @@ class Window(QMainWindow):
                 plans[path] = plan
         operation = "同步" if sync else "推送"
         if not plans:
-            if mode == "sync" and any(not isinstance(p, Exception) and p.dirty for p in self.events.values()):
+            if mode == "sync" and any(not isinstance(p, (Exception, LargeFilePause)) and p.dirty for p in self.events.values()):
                 self.log("没有可同步的已提交内容（工作区有未保存改动，未自动提交）。\n" + "\n".join(lines))
                 message = "没有可同步的已提交内容（工作区有未保存改动，未自动提交）"
             else:
                 self.log(f"没有可{operation}的内容。\n" + "\n".join(lines))
                 message = f"没有可{operation}的内容"
             preview_failed = sum(isinstance(v, Exception) for v in self.events.values())
-            if preview_failed:
-                if sync:
-                    self.log(f"本次同步共 {preview_failed} 个仓库未完成"
-                             f"（预览失败 {preview_failed} 个，执行失败 0 个）")
-                else:
-                    self.log(f"本批共 {len(self.events)} 个仓库，未完成 {preview_failed} 个"
-                             f"（预览失败 {preview_failed} 个，执行失败 0 个）")
+            paused, pause_note = self.large_file_pauses()
+            incomplete = preview_failed + paused
+            if incomplete:
+                summary = (f"本次同步共 {incomplete} 个仓库未完成" if sync else
+                           f"本批共 {len(self.events)} 个仓库，未完成 {incomplete} 个")
+                self.log(f"{summary}（预览失败 {preview_failed} 个，执行失败 0 个）{pause_note}")
             self._finish_preview_only_result(
                 mode, batch_target, status="completed", message=message)
             return
@@ -2508,7 +2540,8 @@ class Window(QMainWindow):
         elif mode == "sync_snapshot":
             hint = "确认后逐仓提交本地改动、合并远端并按需推送。冲突仓库暂停，其他仓库继续。已有提交会随历史推送。"
         else:
-            hint = "请核对新增、修改与删除。常见产物目录和 Git 忽略项不会提交，预览中列为跳过项。已有提交将原样推送，包含其中已提交的大文件。取消不会提交或推送。"
+            hint = "请核对新增、修改与删除。常见产物目录和 Git 忽略项不会提交，预览中列为跳过项。取消不会提交或推送。"
+        hint += "待推送历史中有文件超过 10 MiB 时暂停该仓，其他仓库继续。不会自动改写历史。"
         message = ask(self, f"确认{operation} {len(plans)} 个仓库", hint,
             "\n".join(lines), "确认同步" if sync else "确认提交并推送", any(p.changes for p in plans.values()))
         if message:
@@ -2649,7 +2682,7 @@ class Window(QMainWindow):
         else:
             confirm_label = "确认提交并推送"
         message = confirm(self, "预览项目快照",
-            "请核对文件与目标。已有提交将原样发送，历史中的大文件和密钥不会被过滤。",
+            "请核对文件与目标。待推送历史中有文件超过 10 MiB 时会停止推送，已提交的密钥不会被过滤。",
             "\n".join(lines), confirm_label, bool(plan.changes))
         if not message:
             self.log("取消发布，保留本地仓库和排除规则")
