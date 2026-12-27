@@ -252,6 +252,16 @@ def _suggestion_for(category, stage, mode, operation, reason):
     if category == RESULT_SKIPPED:
         return "如需处理该仓库，请重新发起预览并确认"
     if category == RESULT_FAILED:
+        if "已被忽略" in text:
+            return "请在「已忽略」中恢复显示该仓库并重新扫描工作区后再重试"
+        if "不在当前列表" in text:
+            return "请重新扫描工作区，确认仓库仍受管理后再发起预览"
+        if any(key in text for key in ("目录不存在", "不是目录", "路径不可用")):
+            return "确认仓库路径存在且可访问，重新扫描后再重试"
+        if any(key in text for key in ("合并冲突", "合并待提交", "MERGE_HEAD")):
+            return "请先人工解决合并冲突并完成合并（提交）或放弃合并（保留改动），再重新预览；不会自动重试未解决的冲突"
+        if "无法读取仓库状态" in text:
+            return "确认仓库路径、Git 配置和权限后重新扫描再试"
         if any(key in text for key in ("私钥", "凭证", "认证", "权限")):
             return "检查账号凭证、私钥配置与远端权限后重新扫描并预览"
         if any(key in text for key in ("Git fetch 失败", "网络", "超时", "连接", "远端地址")):
@@ -322,6 +332,21 @@ def _make_repo_result(name, path, mode, preview=None, *, has_preview=True, execu
 
     if has_preview and isinstance(preview, Exception):
         text = str(preview).strip()
+        if isinstance(preview, (MergeConflict, MergePending)):
+            reason = _first_line(text) or text or (
+                "合并待提交，请先完成或放弃合并" if isinstance(preview, MergePending) else "合并冲突，请先人工处理")
+            suggestion = _suggestion_for(RESULT_CONFLICT, STAGE_PREVIEW, mode, operation, reason)
+            preview_result = f"冲突 · {text}" if text else "冲突"
+            execution_result = "未执行（存在未解决的合并冲突）"
+            detail = "\n".join([
+                f"结果：{RESULT_CONFLICT}（{STAGE_PREVIEW}）",
+                f"预览阶段：{preview_result}",
+                f"执行阶段：{execution_result}",
+                f"建议：{suggestion}",
+            ])
+            return build(STAGE_PREVIEW, RESULT_CONFLICT, reason, suggestion, detail,
+                         preview_result=preview_result, execution_result=execution_result,
+                         preview_failed=False, execution_failed=True)
         reason = _first_line(text) or text or "预览阶段失败"
         suggestion = _suggestion_for(RESULT_FAILED, STAGE_PREVIEW, mode, operation, reason)
         preview_result = f"预览失败 · {text}" if text else "预览失败"
@@ -519,9 +544,13 @@ def label(text, style="hint"):
 class SyncResultCenter(QWidget):
     """主窗口内的同步结果中心：按仓库展示分类、阶段、原因/建议与可展开详情。"""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, on_retry_failed=None, on_retry_item=None):
         super().__init__(parent)
         self.batch = None
+        self.busy = False
+        self.item_buttons = {}
+        self.on_retry_failed = on_retry_failed
+        self.on_retry_item = on_retry_item
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 6, 0, 0)
         layout.setSpacing(6)
@@ -532,9 +561,17 @@ class SyncResultCenter(QWidget):
         header.addWidget(self.title_label)
         header.addWidget(self.summary_label, 1)
         layout.addLayout(header)
+        retry_row = QHBoxLayout()
+        self.retry_hint_label = label("批量操作结束后可对失败仓库重试")
+        self.retry_hint_label.setWordWrap(True)
+        self.retry_failed_button = QPushButton("仅重试失败仓库")
+        self.retry_failed_button.clicked.connect(self._retry_failed_clicked)
+        retry_row.addWidget(self.retry_hint_label, 1)
+        retry_row.addWidget(self.retry_failed_button)
+        layout.addLayout(retry_row)
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(5)
-        self.tree.setHeaderLabels(["仓库", "分类", "阶段", "原因", "建议"])
+        self.tree.setColumnCount(6)
+        self.tree.setHeaderLabels(["仓库", "分类", "阶段", "原因", "建议", "操作"])
         self.tree.setRootIsDecorated(True)
         self.tree.setAlternatingRowColors(True)
         self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -550,26 +587,80 @@ class SyncResultCenter(QWidget):
         header_view.setSectionResizeMode(3, QHeaderView.Stretch)
         header_view.setSectionResizeMode(4, QHeaderView.Interactive)
         self.tree.setColumnWidth(4, 200)
+        header_view.setSectionResizeMode(5, QHeaderView.Interactive)
+        self.tree.setColumnWidth(5, 96)
         self.tree.setMinimumHeight(96)
         self.tree.setMaximumHeight(230)
         layout.addWidget(self.tree)
         self.set_batch(None)
 
+    def _retry_failed_clicked(self):
+        if self.on_retry_failed:
+            self.on_retry_failed()
+
+    def _retry_item_clicked(self, path):
+        if self.on_retry_item:
+            self.on_retry_item(path)
+
     def _add_placeholder(self, title, hint):
-        item = QTreeWidgetItem([title, "", "", hint, ""])
+        item = QTreeWidgetItem([title, "", "", hint, "", ""])
         item.setToolTip(3, hint)
         self.tree.addTopLevelItem(item)
 
+    def _sorted_items(self, batch):
+        return sorted(batch.items, key=lambda item: (
+            RESULT_CATEGORIES.index(item.category) if item.category in RESULT_CATEGORIES else 99,
+            item.name, str(item.path)))
+
+    def _refresh_retry_state(self):
+        batch = self.batch
+        failed_count = sum(1 for item in batch.items if item.category == RESULT_FAILED) if batch else 0
+        conflict_count = sum(1 for item in batch.items if item.category == RESULT_CONFLICT) if batch else 0
+        mode_ok = bool(batch and batch.mode in MODE_PREVIEW_TITLES)
+        retry_enabled = bool(mode_ok and failed_count and not self.busy)
+        self.retry_failed_button.setEnabled(retry_enabled)
+        if self.busy:
+            hint = "任务正在执行或等待确认，暂不可重试"
+        elif batch is None:
+            hint = "批量操作结束后可对失败仓库重试"
+        elif not batch.items:
+            hint = "当前批次没有可重试的仓库"
+        elif not failed_count and conflict_count:
+            hint = f"当前没有失败仓库可重试；{conflict_count} 个冲突仓库需先人工解决，再重新预览和确认"
+        elif not failed_count:
+            hint = "当前没有失败仓库可重试"
+        elif not mode_ok:
+            hint = "该批次缺少可重试的操作模式，请重新发起预览"
+        else:
+            suffix = f"；{conflict_count} 个冲突仓库需先人工解决，不会自动重试" if conflict_count else ""
+            hint = f"可重试失败仓库 {failed_count} 个{suffix}"
+        self.retry_hint_label.setText(hint)
+        if retry_enabled:
+            tip = ("仅选择当前结果中分类为失败的仓库，沿用原操作模式重新读取状态、生成预览并确认；"
+                   "不处理成功、无需同步、跳过或冲突仓库")
+        else:
+            tip = hint
+        self.retry_failed_button.setToolTip(tip)
+        for button in self.item_buttons.values():
+            button.setEnabled(retry_enabled)
+
+    def set_busy(self, busy):
+        self.busy = bool(busy)
+        self._refresh_retry_state()
+
     def set_batch(self, batch):
         self.batch = batch
+        self.item_buttons = {}
         self.tree.clear()
         if batch is None:
             self.summary_label.setText("尚未执行批量操作")
             self._add_placeholder("暂无同步结果", "批量操作结束后将在此按仓库展示成功、无需同步、跳过、冲突与失败结果")
+            self._refresh_retry_state()
             return
         self.summary_label.setText(batch.summary_text())
         if not batch.items:
             self._add_placeholder("（空批次）", batch.message or "本批没有仓库")
+            self._refresh_retry_state()
             return
         colors = {
             RESULT_SUCCESS: Qt.darkGreen,
@@ -578,9 +669,9 @@ class SyncResultCenter(QWidget):
             RESULT_FAILED: Qt.darkRed,
             RESULT_NOOP: Qt.darkGray,
         }
-        for result in batch.items:
+        for result in self._sorted_items(batch):
             item = QTreeWidgetItem([
-                result.name, result.category, result.stage, result.reason, result.suggestion,
+                result.name, result.category, result.stage, result.reason, result.suggestion, "",
             ])
             item.setData(0, Qt.UserRole, result)
             item.setToolTip(0, str(result.path))
@@ -590,12 +681,23 @@ class SyncResultCenter(QWidget):
             if color is not None:
                 item.setForeground(1, color)
             detail_text = result.detail or "无"
-            detail = QTreeWidgetItem([f"详情：{detail_text}", "", "", "", ""])
+            detail = QTreeWidgetItem([f"详情：{detail_text}", "", "", "", "", ""])
             detail.setToolTip(0, detail_text)
             detail.setFirstColumnSpanned(True)
             item.addChild(detail)
             self.tree.addTopLevelItem(item)
+            if result.category == RESULT_FAILED:
+                retry = QPushButton("重试")
+                retry.setObjectName("row_btn")
+                retry.setToolTip("重新读取该仓库状态并生成预览，确认后仅按原操作模式重试该仓库")
+                retry.clicked.connect(lambda checked=False, p=result.path: self._retry_item_clicked(p))
+                self.tree.setItemWidget(item, 5, retry)
+                self.item_buttons[result.path] = retry
+            elif result.category == RESULT_CONFLICT:
+                item.setText(5, "需人工处理冲突")
+                item.setToolTip(5, "先人工解决合并冲突并完成合并，或放弃合并（保留改动），再重新预览并确认；不会自动重试未解决的冲突")
             item.setExpanded(result.category not in (RESULT_SUCCESS, RESULT_NOOP))
+        self._refresh_retry_state()
 
 
 class Worker(QThread):
@@ -668,6 +770,8 @@ class Window(QMainWindow):
         self.result_mode = None
         self.batch_target = None
         self.batch_result = None
+        self.busy = False
+        self.confirming = False
         self.panel = QWidget()
         self.setCentralWidget(self.panel)
         layout = QVBoxLayout(self.panel)
@@ -754,7 +858,8 @@ class Window(QMainWindow):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_row_context_menu)
         layout.addWidget(self.table, 3)
-        self.result_center = SyncResultCenter()
+        self.result_center = SyncResultCenter(
+            on_retry_failed=self.retry_failed_batches, on_retry_item=self.retry_failed_item)
         layout.addWidget(self.result_center)
         self.details = QTextEdit()
         self.details.setReadOnly(True)
@@ -823,8 +928,14 @@ class Window(QMainWindow):
         help_menu.addAction("打开发布页面", lambda: QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL)))
 
     def set_busy(self, busy):
-        self.panel.setEnabled(not busy)
-        self.menuBar().setEnabled(not busy)
+        self.busy = bool(busy)
+        self.panel.setEnabled(not self.busy)
+        self.menuBar().setEnabled(not self.busy)
+        self.result_center.set_busy(self.busy or self.confirming)
+
+    def _set_confirming(self, value):
+        self.confirming = bool(value)
+        self.result_center.set_busy(self.busy or self.confirming)
 
     def warn(self, text):
         QMessageBox.warning(self, "RepoRelay", str(text))
@@ -1562,11 +1673,11 @@ class Window(QMainWindow):
                            status=status, message=message, items=items, root=self.root)
 
     def _finish_preview_only_result(self, mode, batch_target, *, status, message, planned_paths=None):
+        if batch_target is not None and status == "cancelled":
+            return
         batch = self._build_batch_result(
             mode, dict(self.events), {}, status=status, message=message, planned_paths=planned_paths)
         if batch_target is not None:
-            if status == "cancelled":
-                return
             for item in batch.items:
                 batch_target.replace_item(item)
             self.batch_result = batch_target
@@ -1870,7 +1981,7 @@ class Window(QMainWindow):
                    len(keys), restored)
 
     def operate(self, title, fn, paths=None, identities=None, preview_events=None,
-                result_mode=None, batch_target=None):
+                result_mode=None, batch_target=None, repo_states=None, preview_errors=None):
         paths = self.selected() if paths is None else paths
         if result_mode is None:
             result_mode = PREVIEW_MODES.get(title)
@@ -1883,8 +1994,14 @@ class Window(QMainWindow):
             return
         children = [*self.boundaries, *self.worktrees]
         repos = self.repos.copy()
+        if repo_states:
+            repos.update(repo_states)
+        errors = dict(preview_errors or {})
+        for failed_path in errors:
+            repos.pop(failed_path, None)
         if identities is None:
-            identities = {p: self.accounts.identity(p, repos[p].url) for p in paths}
+            identities = {p: self.accounts.identity(p, repos[p].url)
+                          for p in paths if p not in errors}
         is_preview = title in PREVIEW_MODES
         local_only = title in ("快照预览", "保存快照")
         preview_events = dict(preview_events or {})
@@ -1900,6 +2017,8 @@ class Window(QMainWindow):
                 pass
 
         def action(path):
+            if path in errors:
+                raise errors[path]
             identities[path].check()
             try:
                 result = fn(repos[path], children, identities[path])
@@ -2029,11 +2148,105 @@ class Window(QMainWindow):
     def open_sync_menu(self):
         self.sync_menu.exec(self.sync_button.mapToGlobal(self.sync_button.rect().bottomLeft()))
 
-    def operate_mode(self, mode, paths=None, batch_target=None):
+    def operate_mode(self, mode, paths=None, batch_target=None, repo_states=None, preview_errors=None):
         if mode not in MODE_PREVIEW_TITLES:
             raise Stop(f"不支持的操作模式 · {mode}")
         self.operate(MODE_PREVIEW_TITLES[mode], PREVIEW_ACTIONS[mode], paths=paths,
-                     result_mode=mode, batch_target=batch_target)
+                     result_mode=mode, batch_target=batch_target,
+                     repo_states=repo_states, preview_errors=preview_errors)
+
+    def _retry_state_error(self, path):
+        if path in self.ignored:
+            return Stop("仓库已被忽略，无法重试；请先在「已忽略」中恢复显示并重新扫描")
+        if not path.exists():
+            return Stop("仓库目录不存在，可能已被移动或删除")
+        if not path.is_dir():
+            return Stop("仓库路径不是目录，无法重试")
+        if path not in self.rows:
+            return Stop("仓库已不在当前列表，无法重试；请重新扫描工作区后再操作")
+        return None
+
+    def _retry_busy(self):
+        if self.worker or self.download_worker or self.confirming:
+            self.warn("任务仍在执行或等待确认，请完成后再重试")
+            return True
+        return False
+
+    def _retry_root_ready(self, batch):
+        if not self.root:
+            self.warn("请先选择并重新扫描工作目录")
+            return False
+        if batch.root is not None and batch.root != self.root:
+            self.warn("工作目录已切换，请重新扫描后再重试")
+            return False
+        return True
+
+    def _retry_items(self, items, mode, batch):
+        paths = []
+        repo_states = {}
+        preview_errors = {}
+        for item in items:
+            path = item.path
+            if path in paths:
+                continue
+            paths.append(path)
+            problem = self._retry_state_error(path)
+            if problem is not None:
+                preview_errors[path] = problem
+                continue
+            try:
+                repo_states[path] = inspect(path)
+            except (MergeConflict, MergePending) as exc:
+                preview_errors[path] = exc
+            except Exception as exc:
+                preview_errors[path] = Stop(f"无法读取仓库状态 · {exc}")
+        self.operate_mode(mode, paths=paths, batch_target=batch,
+                          repo_states=repo_states, preview_errors=preview_errors)
+
+    def retry_failed_batches(self):
+        if self._retry_busy():
+            return
+        batch = self.batch_result
+        if batch is None:
+            return self.warn("当前没有可重试的批量结果")
+        if not self._retry_root_ready(batch):
+            return
+        if batch.mode not in MODE_PREVIEW_TITLES:
+            return self.warn("该结果缺少可重试的操作模式，请重新发起预览")
+        items = []
+        seen = set()
+        for item in batch.items:
+            if item.category == RESULT_FAILED and item.path not in seen:
+                seen.add(item.path)
+                items.append(item)
+        if not items:
+            conflict_count = batch.counts.get(RESULT_CONFLICT, 0)
+            if conflict_count:
+                return self.warn(
+                    f"当前没有失败仓库可重试；{conflict_count} 个冲突仓库需先人工解决，再重新预览和确认")
+            return self.warn("当前没有失败仓库可重试")
+        self._retry_items(items, batch.mode, batch)
+
+    def retry_failed_item(self, path):
+        if self._retry_busy():
+            return
+        batch = self.batch_result
+        if batch is None:
+            return self.warn("当前没有可重试的批量结果")
+        if not self._retry_root_ready(batch):
+            return
+        item = batch.get_item(Path(path))
+        if item is None:
+            return self.warn("未找到对应的结果项，请刷新后重试")
+        if item.category == RESULT_CONFLICT:
+            return self.warn(
+                "该仓库存在未解决的合并冲突，请先人工解决后再重新预览，不会自动重试未解决的冲突")
+        if item.category != RESULT_FAILED:
+            return self.warn("仅失败仓库可以重试；成功、无需同步、跳过和冲突仓库不可自动重试")
+        mode = batch.mode if batch.mode in MODE_PREVIEW_TITLES else item.mode
+        if mode not in MODE_PREVIEW_TITLES:
+            return self.warn("该结果缺少可重试的操作模式，请重新发起预览")
+        self._retry_items([item], mode, batch)
 
     def snapshot_only(self):
         self.operate_mode("snapshot")
@@ -2205,6 +2418,13 @@ class Window(QMainWindow):
                 tier = 3
             return tier, path
 
+        def ask(*args, **kwargs):
+            self._set_confirming(True)
+            try:
+                return confirm(*args, **kwargs)
+            finally:
+                self._set_confirming(False)
+
         ordered = sorted(self.events.items(), key=preview_order)
         plans = {}
         lines = []
@@ -2231,9 +2451,9 @@ class Window(QMainWindow):
                 return
             hint = ("请核对新增、修改与删除。常见产物目录、Git 忽略项和受保护文件不会提交，预览中列为跳过项。"
                     "确认后仅提交到本地当前分支，不拉取也不推送。取消不会生成提交。")
-            message = confirm(self, f"确认保存快照 {len(plans)} 个仓库", hint,
-                              "\n".join(lines), "确认保存快照", True,
-                              default_message=datetime.now().strftime("本地快照 %Y-%m-%d %H:%M"))
+            message = ask(self, f"确认保存快照 {len(plans)} 个仓库", hint,
+                          "\n".join(lines), "确认保存快照", True,
+                          default_message=datetime.now().strftime("本地快照 %Y-%m-%d %H:%M"))
             if message:
                 self.operate("保存快照", lambda r, c, k: save_snapshot(plans[r.path], c, k, message),
                              list(plans), identities, preview_events=dict(self.events),
@@ -2289,7 +2509,7 @@ class Window(QMainWindow):
             hint = "确认后逐仓提交本地改动、合并远端并按需推送。冲突仓库暂停，其他仓库继续。已有提交会随历史推送。"
         else:
             hint = "请核对新增、修改与删除。常见产物目录和 Git 忽略项不会提交，预览中列为跳过项。已有提交将原样推送，包含其中已提交的大文件。取消不会提交或推送。"
-        message = confirm(self, f"确认{operation} {len(plans)} 个仓库", hint,
+        message = ask(self, f"确认{operation} {len(plans)} 个仓库", hint,
             "\n".join(lines), "确认同步" if sync else "确认提交并推送", any(p.changes for p in plans.values()))
         if message:
             self.operate(operation, lambda r, c, k: publish(plans[r.path], c, k, message, sync=sync, take_snapshot=take_snapshot),

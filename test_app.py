@@ -1,4 +1,5 @@
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -81,6 +82,15 @@ class Desktop(unittest.TestCase):
             if result is not None and result.path == path:
                 return top.child(0).text(0) if top.childCount() else ""
         return ""
+
+    def result_item(self, path):
+        tree = self.w.result_center.tree
+        for index in range(tree.topLevelItemCount()):
+            top = tree.topLevelItem(index)
+            result = top.data(0, Qt.UserRole)
+            if result is not None and result.path == path:
+                return top
+        return None
 
     def test_desktop(self):
         self.assertEqual(self.w.selected(), [self.p])
@@ -2311,3 +2321,598 @@ class Desktop(unittest.TestCase):
             "保存快照 · 未选择可操作的仓库，未执行 · 成功 0 个 · 无需同步 0 个 · 跳过 0 个"
             " · 冲突 0 个 · 失败 0 个 · 共 0 个仓库 · 预览失败 0 个 · 执行失败 0 个",
         )
+
+    def test_retry_mixed_batch_only_retries_failed(self):
+        case = self.base / "retry-mixed-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        bad = self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        fail = self.batch_repo(case, root, "执行失败 仓")
+        (fail / "change.txt").write_text("v1", encoding="utf-8")
+        ok = self.batch_repo(case, root, "正常 仓")
+        (ok / "ok.txt").write_text("ok", encoding="utf-8")
+        noop = self.batch_repo(case, root, "已最新 仓")
+        (noop / "done.txt").write_text("done", encoding="utf-8")
+        run(noop, "add", "done.txt")
+        run(noop, "commit", "-m", "base")
+        run(noop, "push", "origin", "main")
+        conflict = self.batch_repo(case, root, "冲突 仓")
+        (conflict / "base.txt").write_text("base", encoding="utf-8")
+        run(conflict, "add", "base.txt")
+        run(conflict, "commit", "-m", "base")
+        run(conflict, "push", "origin", "main")
+        peer = case / "冲突-peer"
+        run(case, "clone", "冲突 仓.git", str(peer))
+        run(peer, "config", "user.name", "测试")
+        run(peer, "config", "user.email", "gui@example.invalid")
+        (peer / "base.txt").write_text("remote", encoding="utf-8")
+        run(peer, "commit", "-am", "remote")
+        run(peer, "push", "origin", "main")
+        (conflict / "base.txt").write_text("local", encoding="utf-8")
+        run(conflict, "commit", "-am", "local")
+        self.open_workspace(root)
+
+        def mutate():
+            (fail / "change.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate, "确认同步") as dlg:
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+            dlg.assert_called_once()
+        conflict_dlg = self.gui.activeModalWidget()
+        self.assertIsInstance(conflict_dlg, QDialog)
+        conflict_dlg.accept()
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.status), ("sync_snapshot", "completed"))
+        self.assertEqual(batch.total, 5)
+        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 1, "跳过": 0, "冲突": 1, "失败": 2})
+        self.assertEqual((batch.preview_failed, batch.execution_failed), (1, 2))
+        self.assertEqual((batch.get_item(bad).category, batch.get_item(bad).stage), ("失败", "预览阶段"))
+        self.assertEqual((batch.get_item(fail).category, batch.get_item(fail).stage), ("失败", "执行阶段"))
+        self.assertEqual(batch.get_item(conflict).category, "冲突")
+        self.assertTrue((conflict / ".git" / "MERGE_HEAD").exists())
+
+        tree = self.w.result_center.tree
+        self.assertEqual(tree.columnCount(), 6)
+        self.assertEqual([tree.headerItem().text(i) for i in range(6)],
+                         ["仓库", "分类", "阶段", "原因", "建议", "操作"])
+        retry_button = self.w.result_center.retry_failed_button
+        self.assertEqual(retry_button.text(), "仅重试失败仓库")
+        self.assertTrue(retry_button.isEnabled())
+        self.assertIn("可重试失败仓库 2 个", self.w.result_center.retry_hint_label.text())
+        fail_top = self.result_item(fail)
+        fail_retry = tree.itemWidget(fail_top, 5)
+        self.assertIsNotNone(fail_retry)
+        self.assertEqual(fail_retry.text(), "重试")
+        self.assertTrue(fail_retry.isEnabled())
+        self.assertIsNotNone(tree.itemWidget(self.result_item(bad), 5))
+        conflict_top = self.result_item(conflict)
+        self.assertIsNone(tree.itemWidget(conflict_top, 5))
+        self.assertEqual(conflict_top.text(5), "需人工处理冲突")
+        self.assertIn("不会自动重试", conflict_top.toolTip(5))
+        ok_top = self.result_item(ok)
+        self.assertIsNone(tree.itemWidget(ok_top, 5))
+        self.assertEqual(ok_top.text(5), "")
+        self.assertEqual(self.result_item(noop).text(5), "")
+
+        ok_head, ok_remote = run(ok, "rev-parse", "HEAD"), run(case / "正常 仓.git", "rev-parse", "main")
+        noop_head = run(noop, "rev-parse", "HEAD")
+        noop_remote = run(case / "已最新 仓.git", "rev-parse", "main")
+        conflict_head = run(conflict, "rev-parse", "HEAD")
+        conflict_remote = run(case / "冲突 仓.git", "rev-parse", "main")
+
+        run(case, "init", "--bare", "-b", "main", "预览失败 仓-missing.git")
+        (bad / "fixed.txt").write_text("fixed", encoding="utf-8")
+        self.w.select(False)
+        with self.accept_preview_with(lambda: None, "确认同步") as dlg:
+            retry_button.click()
+            self.wait()
+            dlg.assert_called_once()
+        preview_text = dlg.call_args.args[3]
+        self.assertIn("预览失败 仓", preview_text)
+        self.assertIn("执行失败 仓", preview_text)
+        self.assertNotIn("正常 仓", preview_text)
+        self.assertNotIn("已最新 仓", preview_text)
+        self.assertNotIn("冲突 仓", preview_text)
+        self.assertIs(self.w.batch_result, batch)
+        self.assertEqual(batch.total, 5)
+        self.assertEqual(batch.counts, {"成功": 3, "无需同步": 1, "跳过": 0, "冲突": 1, "失败": 0})
+        self.assertEqual((batch.preview_failed, batch.execution_failed), (0, 1))
+        self.assertEqual(
+            self.w.result_center.summary_label.text(),
+            "一键提交本地快照并同步 · 成功 3 个 · 无需同步 1 个 · 跳过 0 个 · 冲突 1 个 · 失败 0 个"
+            " · 共 5 个仓库 · 预览失败 0 个 · 执行失败 1 个",
+        )
+        self.assertEqual(batch.get_item(bad).category, "成功")
+        self.assertEqual(batch.get_item(fail).category, "成功")
+        self.assertIn("已同步并核对", batch.get_item(fail).reason)
+        self.assertEqual(run(case / "预览失败 仓-missing.git", "show", "main:fixed.txt"), "fixed")
+        self.assertEqual(run(case / "执行失败 仓.git", "show", "main:change.txt"), "v2")
+        self.assertEqual(run(ok, "rev-parse", "HEAD"), ok_head)
+        self.assertEqual(run(case / "正常 仓.git", "rev-parse", "main"), ok_remote)
+        self.assertEqual(run(noop, "rev-parse", "HEAD"), noop_head)
+        self.assertEqual(run(case / "已最新 仓.git", "rev-parse", "main"), noop_remote)
+        self.assertEqual(run(conflict, "rev-parse", "HEAD"), conflict_head)
+        self.assertEqual(run(case / "冲突 仓.git", "rev-parse", "main"), conflict_remote)
+        self.assertTrue((conflict / ".git" / "MERGE_HEAD").exists())
+        self.assertEqual(batch.get_item(conflict).category, "冲突")
+
+        self.assertFalse(retry_button.isEnabled())
+        self.assertIn("冲突仓库需先人工解决", self.w.result_center.retry_hint_label.text())
+        self.assertIsNone(tree.itemWidget(self.result_item(conflict), 5))
+        with patch.object(self.w, "warn") as warn:
+            self.w.retry_failed_batches()
+            self.w.retry_failed_item(conflict)
+            self.assertEqual(warn.call_count, 2)
+            self.assertIn("没有失败仓库可重试", warn.call_args_list[0].args[0])
+            self.assertIn("合并冲突", warn.call_args_list[1].args[0])
+            self.assertIsNone(self.w.worker)
+        self.assertEqual(batch.counts["冲突"], 1)
+        self.assertTrue((conflict / ".git" / "MERGE_HEAD").exists())
+
+    def test_retry_single_item_preserves_original_mode(self):
+        scenarios = {
+            "snapshot": ("确认保存快照 1 个仓库", "确认保存快照"),
+            "push": ("确认推送 1 个仓库", "确认提交并推送"),
+            "sync": ("确认同步 1 个仓库", "确认同步"),
+            "sync_snapshot": ("确认同步 1 个仓库", "确认同步"),
+        }
+        for mode, (title, action_text) in scenarios.items():
+            with self.subTest(mode=mode):
+                case = self.base / f"retry-mode-{mode}"
+                root = case / "代码"
+                root.mkdir(parents=True)
+                target = self.batch_repo(case, root, "目标 仓", missing_remote=(mode != "snapshot"))
+                other = self.batch_repo(case, root, "其他 仓")
+                if mode == "snapshot":
+                    (target / ".env").write_text("secret", encoding="utf-8")
+                    run(target, "add", ".env")
+                    (other / "change.txt").write_text("v1", encoding="utf-8")
+
+                    def mutate():
+                        (other / "change.txt").write_text("v2", encoding="utf-8")
+                elif mode == "push":
+                    (target / "target.txt").write_text("target", encoding="utf-8")
+                    (other / "change.txt").write_text("v1", encoding="utf-8")
+
+                    def mutate():
+                        (other / "change.txt").write_text("v2", encoding="utf-8")
+                elif mode == "sync":
+                    (target / "ahead.txt").write_text("ahead", encoding="utf-8")
+                    run(target, "add", "ahead.txt")
+                    run(target, "commit", "-m", "本地领先")
+                    (other / "ahead.txt").write_text("ahead", encoding="utf-8")
+                    run(other, "add", "ahead.txt")
+                    run(other, "commit", "-m", "本地领先")
+
+                    def mutate():
+                        (other / "staged.txt").write_text("staged", encoding="utf-8")
+                        run(other, "add", "staged.txt")
+                else:
+                    (target / "target.txt").write_text("target", encoding="utf-8")
+                    (other / "change.txt").write_text("v1", encoding="utf-8")
+
+                    def mutate():
+                        (other / "change.txt").write_text("v2", encoding="utf-8")
+                self.open_workspace(root)
+                with self.accept_preview_with(mutate, "确认同步") as dlg:
+                    if mode == "snapshot":
+                        self.w.snapshot_button.click()
+                    elif mode == "push":
+                        self.w.prepare()
+                    elif mode == "sync":
+                        self.w.synchronize()
+                    else:
+                        self.w.sync_snapshot_action.trigger()
+                    self.wait()
+                    dlg.assert_called_once()
+                batch = self.w.batch_result
+                self.assertEqual((batch.mode, batch.operation), (mode, app.MODE_OPERATIONS[mode]))
+                self.assertEqual(batch.counts["失败"], 2)
+                self.assertEqual(batch.get_item(target).category, "失败")
+                self.assertEqual(batch.get_item(other).category, "失败")
+                other_item = batch.get_item(other)
+                other_reason = other_item.reason
+                other_head = run(other, "rev-parse", "--verify", "-q", "HEAD", optional=True)
+                total_before = batch.total
+                target_head_before = run(target, "rev-parse", "--verify", "-q", "HEAD", optional=True)
+
+                if mode == "snapshot":
+                    run(target, "reset", "--", ".env")
+                    (target / "fixed.txt").write_text("fixed", encoding="utf-8")
+                elif mode == "push":
+                    run(case, "init", "--bare", "-b", "main", "目标 仓-missing.git")
+                elif mode == "sync":
+                    run(case, "init", "--bare", "-b", "main", "目标 仓-missing.git")
+                    (target / "unsaved.txt").write_text("unsaved", encoding="utf-8")
+                else:
+                    run(case, "init", "--bare", "-b", "main", "目标 仓-missing.git")
+
+                top = self.result_item(target)
+                retry_btn = self.w.result_center.tree.itemWidget(top, 5)
+                self.assertIsNotNone(retry_btn)
+                self.assertEqual(retry_btn.text(), "重试")
+                with self.accept_preview_with(lambda: None, "确认同步") as retry_dlg:
+                    retry_btn.click()
+                    self.wait()
+                    retry_dlg.assert_called_once()
+                self.assertEqual(retry_dlg.call_args.args[1], title)
+                self.assertEqual(retry_dlg.call_args.args[4], action_text)
+                preview_text = retry_dlg.call_args.args[3]
+                self.assertIn("目标 仓", preview_text)
+                self.assertNotIn("其他 仓", preview_text)
+                if mode == "snapshot":
+                    self.assertIn("fixed.txt", preview_text)
+                    self.assertIn(".env", preview_text)
+                    self.assertIn("待保存 1 项", preview_text)
+                elif mode == "push":
+                    self.assertIn("target.txt", preview_text)
+                    self.assertIn("已有 0 个待推提交", preview_text)
+                elif mode == "sync":
+                    self.assertIn("已有 1 个待推提交", preview_text)
+                    self.assertIn("待拉取 0 个提交", preview_text)
+                    self.assertNotIn("unsaved.txt", preview_text)
+                else:
+                    self.assertIn("target.txt", preview_text)
+                    self.assertIn("已有 0 个待推提交", preview_text)
+                    self.assertIn("待拉取 0 个提交", preview_text)
+                self.assertIs(self.w.batch_result, batch)
+                self.assertEqual((batch.mode, batch.operation), (mode, app.MODE_OPERATIONS[mode]))
+                self.assertEqual(batch.total, total_before)
+                self.assertIs(batch.get_item(other), other_item)
+                self.assertEqual(batch.get_item(other).reason, other_reason)
+                self.assertEqual(batch.get_item(other).category, "失败")
+                target_item = batch.get_item(target)
+                self.assertEqual((target_item.mode, target_item.category, target_item.stage),
+                                 (mode, "成功", app.STAGE_BOTH))
+                self.assertEqual(batch.counts["失败"], 1)
+                self.assertEqual(batch.counts["成功"], 1)
+                self.assertEqual((batch.preview_failed, batch.execution_failed), (0, 1))
+                self.assertEqual(run(other, "rev-parse", "--verify", "-q", "HEAD", optional=True), other_head)
+                self.assertFalse(run(case / "其他 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+                remote = case / ("目标 仓.git" if mode == "snapshot" else "目标 仓-missing.git")
+                if mode == "snapshot":
+                    self.assertEqual(run(target, "ls-tree", "--name-only", "HEAD"), "fixed.txt")
+                    self.assertEqual((target / "fixed.txt").read_text(encoding="utf-8"), "fixed")
+                    self.assertTrue((target / ".env").exists())
+                    self.assertFalse(run(remote, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+                    self.assertNotEqual(run(target, "rev-parse", "HEAD"), target_head_before)
+                elif mode == "push":
+                    self.assertEqual(run(remote, "show", "main:target.txt"), "target")
+                    self.assertNotEqual(run(target, "rev-parse", "HEAD"), target_head_before)
+                elif mode == "sync":
+                    self.assertEqual(run(remote, "show", "main:ahead.txt"), "ahead")
+                    self.assertEqual(run(target, "rev-parse", "HEAD"), target_head_before)
+                    self.assertNotIn("unsaved.txt", run(remote, "ls-tree", "--name-only", "main"))
+                    self.assertIn("unsaved.txt", run(target, "status", "--porcelain"))
+                else:
+                    self.assertEqual(run(remote, "show", "main:target.txt"), "target")
+                    self.assertNotEqual(run(target, "rev-parse", "HEAD"), target_head_before)
+
+    def test_retry_cancel_unavailable_and_preview_conflict(self):
+        case = self.base / "retry-cancel-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        bad1 = self.batch_repo(case, root, "消失 仓", missing_remote=True)
+        bad2 = self.batch_repo(case, root, "忽略 仓", missing_remote=True)
+        bad3 = self.batch_repo(case, root, "损坏 仓", missing_remote=True)
+        ok = self.batch_repo(case, root, "正常 仓")
+        (ok / "ok.txt").write_text("ok", encoding="utf-8")
+        self.open_workspace(root)
+        with patch("app.confirm", return_value="确认提交并推送") as dlg:
+            self.w.prepare()
+            self.wait()
+            dlg.assert_called_once()
+        batch = self.w.batch_result
+        self.assertEqual(batch.total, 4)
+        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 0, "跳过": 0, "冲突": 0, "失败": 3})
+        self.assertEqual((batch.preview_failed, batch.execution_failed), (3, 0))
+        ok_item = batch.get_item(ok)
+        ok_head = run(ok, "rev-parse", "HEAD")
+        ok_remote = run(case / "正常 仓.git", "rev-parse", "main")
+        items_before = list(batch.items)
+
+        run(case, "init", "--bare", "-b", "main", "消失 仓-missing.git")
+        (bad1 / "fixed.txt").write_text("fixed", encoding="utf-8")
+        snapshot_before = (batch.counts.copy(), batch.preview_failed, batch.execution_failed,
+                           batch.summary_text(), batch.get_item(bad1).reason)
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.retry_failed_batches()
+            self.wait()
+            dlg.assert_called_once()
+            self.assertIn("消失 仓", dlg.call_args.args[3])
+        self.assertIs(self.w.batch_result, batch)
+        self.assertEqual(list(batch.items), items_before)
+        self.assertEqual((batch.counts, batch.preview_failed, batch.execution_failed,
+                          batch.summary_text(), batch.get_item(bad1).reason), snapshot_before)
+        self.assertIn("已取消提交和推送", self.w.details.toPlainText())
+        self.assertFalse(run(bad1, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(case / "消失 仓-missing.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertIs(batch.get_item(ok), ok_item)
+
+        self.w.ignore_project(bad2)
+        self.wait()
+        self.assertIn(bad2, self.w.ignored)
+        self.assertNotIn(bad2, self.w.rows)
+        shutil.rmtree(bad1)
+        shutil.rmtree(bad3 / ".git")
+        for path, expected_reason, expected_suggestion in [
+            (bad1, "不存在", "重新扫描"),
+            (bad2, "已被忽略", "恢复显示"),
+            (bad3, "无法读取仓库状态", "确认仓库路径"),
+        ]:
+            with patch("app.confirm") as dlg:
+                self.w.retry_failed_item(path)
+                self.wait()
+                dlg.assert_not_called()
+            item = batch.get_item(path)
+            self.assertEqual((item.category, item.stage), ("失败", "预览阶段"))
+            self.assertTrue(item.preview_failed)
+            self.assertFalse(item.execution_failed)
+            self.assertIn(expected_reason, item.reason)
+            self.assertIn(expected_suggestion, item.suggestion)
+            self.assertIn("预览失败 ·", item.preview_result)
+            self.assertIn("建议：", item.detail)
+        self.assertIn("子模块、关联工作树、链接或仓库已移动", batch.get_item(bad3).preview_result)
+        self.assertIs(batch.get_item(ok), ok_item)
+        self.assertEqual(batch.total, 4)
+        self.assertEqual(batch.counts["失败"], 3)
+        self.assertEqual((run(ok, "rev-parse", "HEAD"), run(case / "正常 仓.git", "rev-parse", "main")),
+                         (ok_head, ok_remote))
+        self.w.select(True)
+        self.assertIn(ok, self.w.selected())
+
+        pcase = self.base / "retry-preview-conflict-case"
+        proot = pcase / "代码"
+        proot.mkdir(parents=True)
+        conflict = self.batch_repo(pcase, proot, "待解决 仓", missing_remote=True)
+        good = self.batch_repo(pcase, proot, "正常 仓")
+        (good / "ok.txt").write_text("ok", encoding="utf-8")
+        self.open_workspace(proot)
+        with patch("app.confirm", return_value="确认提交并推送") as dlg:
+            self.w.prepare()
+            self.wait()
+            dlg.assert_called_once()
+        conflict_batch = self.w.batch_result
+        self.assertEqual(conflict_batch.get_item(conflict).category, "失败")
+        good_item = conflict_batch.get_item(good)
+        (conflict / "base.txt").write_text("base", encoding="utf-8")
+        run(conflict, "add", "base.txt")
+        run(conflict, "commit", "-m", "base")
+        run(conflict, "checkout", "-b", "other")
+        (conflict / "base.txt").write_text("other", encoding="utf-8")
+        run(conflict, "commit", "-am", "other")
+        run(conflict, "checkout", "main")
+        (conflict / "base.txt").write_text("local", encoding="utf-8")
+        run(conflict, "commit", "-am", "local")
+        run(conflict, "merge", "other", optional=True)
+        self.assertTrue((conflict / ".git" / "MERGE_HEAD").exists())
+        conflict_head = run(conflict, "rev-parse", "HEAD")
+        with patch("app.confirm") as dlg:
+            self.w.retry_failed_item(conflict)
+            self.wait()
+            dlg.assert_not_called()
+        item = conflict_batch.get_item(conflict)
+        self.assertEqual((item.category, item.stage), ("冲突", "预览阶段"))
+        self.assertFalse(item.preview_failed)
+        self.assertTrue(item.execution_failed)
+        self.assertTrue("合并冲突" in item.reason or "合并待提交" in item.reason)
+        self.assertIn("人工解决合并冲突", item.suggestion)
+        self.assertIn("不会自动重试", item.suggestion)
+        self.assertIn("冲突 ·", item.preview_result)
+        self.assertIn("预览阶段", item.detail)
+        self.assertTrue((conflict / ".git" / "MERGE_HEAD").exists())
+        self.assertEqual(run(conflict, "rev-parse", "HEAD"), conflict_head)
+        self.assertIs(conflict_batch.get_item(good), good_item)
+        top = self.result_item(conflict)
+        self.assertIsNone(self.w.result_center.tree.itemWidget(top, 5))
+        self.assertEqual(top.text(5), "需人工处理冲突")
+        self.assertFalse(self.w.result_center.retry_failed_button.isEnabled())
+        self.assertIn("冲突仓库需先人工解决", self.w.result_center.retry_hint_label.text())
+        with patch.object(self.w, "warn") as warn:
+            self.w.retry_failed_item(conflict)
+            self.assertIn("合并冲突", warn.call_args.args[0])
+
+        scase = self.base / "retry-skip-case"
+        sroot = scase / "代码"
+        sroot.mkdir(parents=True)
+        skipped_fail = self.batch_repo(scase, sroot, "失败 仓", missing_remote=True)
+        planned = self.batch_repo(scase, sroot, "计划 仓")
+        (planned / "p.txt").write_text("p", encoding="utf-8")
+        self.open_workspace(sroot)
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+            dlg.assert_called_once()
+        skip_batch = self.w.batch_result
+        self.assertEqual(skip_batch.counts,
+                         {"成功": 0, "无需同步": 0, "跳过": 1, "冲突": 0, "失败": 1})
+        skip_top = self.result_item(planned)
+        self.assertEqual(skip_top.text(1), "跳过")
+        self.assertIsNone(self.w.result_center.tree.itemWidget(skip_top, 5))
+        with patch.object(self.w, "warn") as warn:
+            self.w.retry_failed_item(planned)
+            self.assertIn("仅失败仓库可以重试", warn.call_args.args[0])
+            self.assertIsNone(self.w.worker)
+        run(scase, "init", "--bare", "-b", "main", "失败 仓-missing.git")
+        (skipped_fail / "fixed.txt").write_text("fixed", encoding="utf-8")
+        with self.accept_preview_with(lambda: None, "确认同步") as dlg:
+            self.w.retry_failed_batches()
+            self.wait()
+            dlg.assert_called_once()
+        self.assertIn("失败 仓", dlg.call_args.args[3])
+        self.assertNotIn("计划 仓", dlg.call_args.args[3])
+        self.assertEqual(skip_batch.get_item(skipped_fail).category, "成功")
+        self.assertEqual(skip_batch.get_item(planned).category, "跳过")
+        self.assertEqual(skip_batch.counts,
+                         {"成功": 1, "无需同步": 0, "跳过": 1, "冲突": 0, "失败": 0})
+        self.assertEqual((planned / "p.txt").read_text(encoding="utf-8"), "p")
+        self.assertFalse(run(planned, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(scase / "计划 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+
+    def test_retry_ui_states_and_reentry(self):
+        rc = self.w.result_center
+        self.assertEqual(rc.tree.columnCount(), 6)
+        self.assertFalse(rc.retry_failed_button.isEnabled())
+        self.assertIn("批量操作结束后", rc.retry_hint_label.text())
+        with patch.object(self.w, "warn") as warn:
+            self.w.retry_failed_batches()
+            warn.assert_called_once_with("当前没有可重试的批量结果")
+            self.assertIsNone(self.w.worker)
+        self.w.select(False)
+        with patch.object(self.w, "warn"):
+            self.w.prepare()
+        self.assertEqual(self.w.batch_result.status, "empty")
+        self.assertFalse(rc.retry_failed_button.isEnabled())
+        self.assertEqual(rc.retry_hint_label.text(), "当前批次没有可重试的仓库")
+        self.w.select(True)
+        with patch("app.confirm", return_value="推送"):
+            self.w.prepare()
+            self.wait()
+        self.assertEqual(self.w.batch_result.counts,
+                         {"成功": 1, "无需同步": 0, "跳过": 0, "冲突": 0, "失败": 0})
+        self.assertFalse(rc.retry_failed_button.isEnabled())
+        self.assertEqual(rc.retry_hint_label.text(), "当前没有失败仓库可重试")
+        self.assertIsNone(rc.tree.itemWidget(self.result_item(self.p), 5))
+        with patch.object(self.w, "warn") as warn:
+            self.w.retry_failed_batches()
+            self.assertEqual(warn.call_args.args[0], "当前没有失败仓库可重试")
+            self.w.retry_failed_item(self.p)
+            self.assertIn("仅失败仓库可以重试", warn.call_args.args[0])
+            self.assertIsNone(self.w.worker)
+
+        case = self.base / "retry-reentry-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        bad1 = self.batch_repo(case, root, "失败 一", missing_remote=True)
+        bad2 = self.batch_repo(case, root, "失败 二", missing_remote=True)
+        good = self.batch_repo(case, root, "正常 仓")
+        (good / "ok.txt").write_text("ok", encoding="utf-8")
+        self.open_workspace(root)
+        with patch("app.confirm", return_value="确认提交并推送"):
+            self.w.prepare()
+            self.wait()
+        batch = self.w.batch_result
+        self.assertEqual(batch.counts["失败"], 2)
+        self.assertTrue(rc.retry_failed_button.isEnabled())
+        self.assertIn("可重试失败仓库 2 个", rc.retry_hint_label.text())
+        run(case, "init", "--bare", "-b", "main", "失败 一-missing.git")
+        (bad1 / "fixed.txt").write_text("fixed", encoding="utf-8")
+        run(case, "init", "--bare", "-b", "main", "失败 二-missing.git")
+        (bad2 / "fixed2.txt").write_text("fixed2", encoding="utf-8")
+        with patch.object(self.w, "warn") as warn:
+            self.w.download_worker = object()
+            try:
+                self.w.retry_failed_batches()
+                self.w.retry_failed_item(bad1)
+            finally:
+                self.w.download_worker = None
+            self.assertEqual(warn.call_count, 2)
+            self.assertIsNone(self.w.worker)
+        self.assertEqual(batch.counts["失败"], 2)
+
+        def confirm_and_reenter(*args, **kwargs):
+            self.assertTrue(self.w.confirming)
+            self.assertFalse(rc.retry_failed_button.isEnabled())
+            self.assertIn("任务正在执行或等待确认", rc.retry_hint_label.text())
+            with patch.object(self.w, "warn") as inner:
+                self.w.retry_failed_batches()
+                self.w.retry_failed_item(bad2)
+                self.assertEqual(inner.call_count, 2)
+                self.assertIn("任务仍在执行或等待确认", inner.call_args.args[0])
+            return "确认提交并推送"
+
+        bad1_btn = rc.tree.itemWidget(self.result_item(bad1), 5)
+        with patch("app.confirm", side_effect=confirm_and_reenter) as dlg:
+            bad1_btn.click()
+            self.wait()
+            dlg.assert_called_once()
+        self.assertEqual(batch.get_item(bad1).category, "成功")
+        self.assertEqual(batch.get_item(bad2).category, "失败")
+        self.assertEqual(batch.counts["失败"], 1)
+
+        bad2_btn = rc.tree.itemWidget(self.result_item(bad2), 5)
+        with patch("app.confirm", return_value="确认提交并推送") as dlg:
+            bad2_btn.click()
+            self.assertIsNotNone(self.w.worker)
+            self.assertFalse(rc.retry_failed_button.isEnabled())
+            self.assertFalse(bad2_btn.isEnabled())
+            with patch.object(self.w, "warn") as warn:
+                self.w.retry_failed_batches()
+                self.w.retry_failed_item(bad2)
+                self.assertEqual(warn.call_count, 2)
+                self.assertIn("任务仍在执行或等待确认", warn.call_args.args[0])
+            self.assertEqual(dlg.call_count, 0)
+            self.wait()
+            dlg.assert_called_once()
+        self.assertEqual(batch.counts["失败"], 0)
+        self.assertEqual(batch.counts["成功"], 3)
+        self.assertFalse(rc.retry_failed_button.isEnabled())
+        self.assertEqual(rc.retry_hint_label.text(), "当前没有失败仓库可重试")
+
+    def test_retry_idempotent_when_already_committed_or_pushed(self):
+        case = self.base / "retry-idempotent-snapshot"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        snap = self.batch_repo(case, root, "快照 仓")
+        (snap / "s.txt").write_text("v1", encoding="utf-8")
+        self.open_workspace(root)
+
+        def mutate_snap():
+            (snap / "s.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate_snap, "确认") as dlg:
+            self.w.snapshot_button.click()
+            self.wait()
+            dlg.assert_called_once()
+        snap_batch = self.w.batch_result
+        self.assertEqual(snap_batch.counts["失败"], 1)
+        run(snap, "add", "s.txt")
+        run(snap, "commit", "-m", "手动提交")
+        snap_head = run(snap, "rev-parse", "HEAD")
+        snap_count = run(snap, "rev-list", "--count", "HEAD")
+        with patch("app.confirm") as dlg:
+            self.w.retry_failed_item(snap)
+            self.wait()
+            dlg.assert_not_called()
+        item = snap_batch.get_item(snap)
+        self.assertEqual((item.category, item.stage), ("无需同步", "预览阶段"))
+        self.assertIn("无本地改动", item.reason)
+        self.assertIn("没有可保存的本地改动", self.w.details.toPlainText())
+        self.assertEqual(run(snap, "rev-parse", "HEAD"), snap_head)
+        self.assertEqual(run(snap, "rev-list", "--count", "HEAD"), snap_count)
+        self.assertFalse(run(case / "快照 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+
+        case2 = self.base / "retry-idempotent-push"
+        root2 = case2 / "代码"
+        root2.mkdir(parents=True)
+        push = self.batch_repo(case2, root2, "推送 仓")
+        (push / "p.txt").write_text("v1", encoding="utf-8")
+        self.open_workspace(root2)
+
+        def mutate_push():
+            (push / "p.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate_push, "确认推送") as dlg:
+            self.w.prepare()
+            self.wait()
+            dlg.assert_called_once()
+        push_batch = self.w.batch_result
+        self.assertEqual(push_batch.counts["失败"], 1)
+        run(push, "add", "p.txt")
+        run(push, "commit", "-m", "手动提交")
+        run(push, "push", "origin", "main")
+        push_head = run(push, "rev-parse", "HEAD")
+        push_count = run(push, "rev-list", "--count", "HEAD")
+        push_remote = run(case2 / "推送 仓.git", "rev-parse", "main")
+        with patch("app.confirm") as dlg:
+            self.w.retry_failed_item(push)
+            self.wait()
+            dlg.assert_not_called()
+        item = push_batch.get_item(push)
+        self.assertEqual((item.category, item.stage), ("无需同步", "预览阶段"))
+        self.assertIn("无待提交内容", item.reason)
+        self.assertIn("没有可推送的内容", self.w.details.toPlainText())
+        self.assertEqual(run(push, "rev-parse", "HEAD"), push_head)
+        self.assertEqual(run(push, "rev-list", "--count", "HEAD"), push_count)
+        self.assertEqual(run(case2 / "推送 仓.git", "rev-parse", "main"), push_remote)
