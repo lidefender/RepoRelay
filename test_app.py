@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 import app
 import rules
@@ -44,6 +44,43 @@ class Desktop(unittest.TestCase):
             time.sleep(.01)
             self.assertLess(time.monotonic(), deadline)
         self.gui.processEvents()
+
+    def batch_repo(self, case_base, root, name, *, ahead=False, missing_remote=False):
+        path = root / name
+        if missing_remote:
+            run(case_base, "init", "-b", "main", str(path))
+            run(path, "config", "user.name", "测试")
+            run(path, "config", "user.email", "gui@example.invalid")
+            run(path, "remote", "add", "origin", str(case_base / (name + "-missing.git")))
+            return path
+        run(case_base, "init", "--bare", "-b", "main", name + ".git")
+        run(case_base, "clone", name + ".git", str(path))
+        run(path, "config", "user.name", "测试")
+        run(path, "config", "user.email", "gui@example.invalid")
+        if ahead:
+            (path / "ahead.txt").write_text("ahead", encoding="utf-8")
+            run(path, "add", "ahead.txt")
+            run(path, "commit", "-m", "本地领先")
+        return path
+
+    def open_workspace(self, root):
+        self.w.open_folder(root)
+        self.wait()
+
+    def accept_preview_with(self, mutate, message="确认"):
+        def side_effect(*args, **kwargs):
+            mutate()
+            return message
+        return patch("app.confirm", side_effect=side_effect)
+
+    def _tree_detail(self, path):
+        tree = self.w.result_center.tree
+        for index in range(tree.topLevelItemCount()):
+            top = tree.topLevelItem(index)
+            result = top.data(0, Qt.UserRole)
+            if result is not None and result.path == path:
+                return top.child(0).text(0) if top.childCount() else ""
+        return ""
 
     def test_desktop(self):
         self.assertEqual(self.w.selected(), [self.p])
@@ -106,6 +143,13 @@ class Desktop(unittest.TestCase):
             self.wait()
             dlg.assert_not_called()
         self.assertIn("未自动提交", self.w.details.toPlainText())
+        self.assertEqual(self.w.batch_result.message,
+                         "没有可同步的已提交内容（工作区有未保存改动，未自动提交）")
+        dirty_noop = self.w.batch_result.get_item(self.p)
+        self.assertEqual((dirty_noop.category, dirty_noop.stage), ("无需同步", "预览阶段"))
+        self.assertIn("未保存改动", dirty_noop.reason)
+        self.assertIn("不自动提交", dirty_noop.reason)
+        self.assertIn("保存当前快照", dirty_noop.suggestion)
         self.assertFalse(run(self.p, "ls-files"))
         self.assertFalse(run(self.base / "remote", "rev-parse", "--verify", "-q", "HEAD", optional=True))
         with patch("app.confirm", return_value=None) as dlg:
@@ -143,7 +187,9 @@ class Desktop(unittest.TestCase):
             self.w.synchronize_with_snapshot()
             self.wait()
             self.assertIn("【无远端项目】跳过", dlg.call_args.args[3])
-        self.assertIn("本次同步共 1 个仓库未完成", self.w.details.toPlainText())
+        details = self.w.details.toPlainText()
+        self.assertIn("本次同步共 1 个仓库未完成", details)
+        self.assertIn("同步结束 · 共 2 个仓库，未完成 1 个（预览失败 1 个，执行失败 0 个）", details)
         self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
 
     def test_pull_conflict_summary(self):
@@ -177,6 +223,35 @@ class Desktop(unittest.TestCase):
             self.wait()
         self.assertEqual((good / "source").read_text(), "remote")
         self.assertEqual(self.w.selected(), [good])
+        details = self.w.details.toPlainText()
+        if sync:
+            self.assertIn("同步结束 · 共 2 个仓库，未完成 1 个（预览失败 0 个，执行失败 1 个）", details)
+            self.assertIn("本次同步共 1 个仓库未完成（预览失败 0 个，执行失败 1 个）", details)
+            batch = self.w.batch_result
+            self.assertEqual((batch.mode, batch.operation, batch.status),
+                             ("sync_snapshot", "一键提交本地快照并同步", "completed"))
+            self.assertEqual(batch.counts, {"成功": 1, "无需同步": 0, "跳过": 0, "冲突": 1, "失败": 0})
+            self.assertEqual((batch.total, batch.preview_failed, batch.execution_failed), (2, 0, 1))
+            self.assertEqual(
+                self.w.result_center.summary_label.text(),
+                "一键提交本地快照并同步 · 成功 1 个 · 无需同步 0 个 · 跳过 0 个 · 冲突 1 个 · 失败 0 个"
+                " · 共 2 个仓库 · 预览失败 0 个 · 执行失败 1 个",
+            )
+            conflict_item = batch.get_item(self.p)
+            self.assertEqual((conflict_item.category, conflict_item.stage), ("冲突", "执行阶段"))
+            self.assertFalse(conflict_item.preview_failed)
+            self.assertTrue(conflict_item.execution_failed)
+            self.assertIn("合并冲突", conflict_item.reason)
+            self.assertIn("解决合并冲突", conflict_item.suggestion)
+            self.assertIn("冲突文件：source", conflict_item.detail)
+            good_item = batch.get_item(good)
+            self.assertEqual((good_item.category, good_item.stage), ("成功", "预览阶段 → 执行阶段"))
+            self.assertIn("快进", good_item.reason)
+        else:
+            self.assertIn("拉取结束 · 共 2 个仓库，未完成 1 个", details)
+            self.assertNotIn("预览失败", details)
+            self.assertIsNone(self.w.batch_result)
+            self.assertEqual(self.w.result_center.summary_label.text(), "尚未执行批量操作")
         dlg = self.gui.activeModalWidget()
         self.assertIsInstance(dlg, QDialog)
         text = dlg.findChild(QTextEdit).toPlainText()
@@ -331,11 +406,21 @@ class Desktop(unittest.TestCase):
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QTableWidget
         import catalog
+        before_status = run(self.p, "status", "--porcelain")
+        before_tree = run(self.p, "write-tree")
+        before_ls = run(self.p, "ls-files")
+        before_disk = sorted(str(p.relative_to(self.p)) for p in self.p.rglob("*"))
+        self.assertFalse((self.p / ".gitignore").exists())
         self.trigger_row_action(self.w.rows[self.p], "忽略")
         self.wait()
         self.assertNotIn(self.p, self.w.rows)
         self.assertIn(self.p, self.w.boundaries)
         self.assertNotIn(self.p, self.w.selected())
+        self.assertEqual(run(self.p, "status", "--porcelain"), before_status)
+        self.assertEqual(run(self.p, "write-tree"), before_tree)
+        self.assertEqual(run(self.p, "ls-files"), before_ls)
+        self.assertEqual(sorted(str(p.relative_to(self.p)) for p in self.p.rglob("*")), before_disk)
+        self.assertFalse((self.p / ".gitignore").exists())
         run(self.p, "remote", "set-url", "origin", "git@github.com:alice/test.git")
         file = self.root / catalog.FILENAME
         file.write_text('{"alice":{"repositories":{"missing":"https://github.com/alice/second"}}}')
@@ -373,6 +458,10 @@ class Desktop(unittest.TestCase):
         self.assertFalse(missing.exists())
         self.assertIn("已按本地远端配置登记", self.w.details.toPlainText())
         self.assertEqual(len(catalog.load(file).entries), 2)
+        self.assertEqual(run(self.p, "status", "--porcelain"), before_status)
+        self.assertEqual(run(self.p, "ls-files"), before_ls)
+        self.assertFalse((self.p / ".gitignore").exists())
+        self.assertEqual((self.p / "source").read_text(), "source")
 
     def test_ignore_keeps_other_projects_unchecked(self):
         self.w.select(False)
@@ -1354,6 +1443,10 @@ class Desktop(unittest.TestCase):
         self.assertFalse(run(p2, "ls-files"))
         self.assertNotIn(self.p, self.w.selected())
         self.assertIn(p2, self.w.selected())
+        self.assertEqual((self.w.batch_result.mode, self.w.batch_result.total,
+                          self.w.batch_result.get_item(self.p).category),
+                         ("snapshot", 1, "成功"))
+        self.assertIsNone(self.w.batch_result.get_item(p2))
 
         # 4) 无本地改动时单仓保存快照：不弹确认框
         with patch("app.confirm") as dlg:
@@ -1361,6 +1454,11 @@ class Desktop(unittest.TestCase):
             self.wait()
             dlg.assert_not_called()
         self.assertIn("没有可保存的本地改动", self.w.details.toPlainText())
+        self.assertEqual((self.w.batch_result.status, self.w.batch_result.message),
+                         ("completed", "没有可保存的本地改动"))
+        noop = self.w.batch_result.get_item(self.p)
+        self.assertEqual((noop.category, noop.stage), ("无需同步", "预览阶段"))
+        self.assertIn("无本地改动", noop.reason)
 
         # 5) 单仓保存快照并同步：仅项目一提交并推送，项目二与勾选状态不变
         (self.p / "second.txt").write_text("second", encoding="utf-8")
@@ -1373,6 +1471,9 @@ class Desktop(unittest.TestCase):
         self.assertFalse(run(self.base / "remote2", "rev-parse", "--verify", "-q", "HEAD", optional=True))
         self.assertNotIn(self.p, self.w.selected())
         self.assertIn(p2, self.w.selected())
+        self.assertEqual((self.w.batch_result.mode, self.w.batch_result.total,
+                          self.w.batch_result.get_item(self.p).category),
+                         ("sync_snapshot", 1, "成功"))
 
         # 6) 已最新且无改动时单仓保存快照并同步：不弹确认框
         with patch("app.confirm") as dlg:
@@ -1380,6 +1481,9 @@ class Desktop(unittest.TestCase):
             self.wait()
             dlg.assert_not_called()
         self.assertIn("没有可同步的内容", self.w.details.toPlainText())
+        self.assertEqual((self.w.batch_result.status, self.w.batch_result.message),
+                         ("completed", "没有可同步的内容"))
+        self.assertEqual(self.w.batch_result.get_item(self.p).category, "无需同步")
 
         # 7) 仅远端领先（本地无改动）单仓保存快照并同步：无提交说明输入框，快进成功且不影响项目二
         other = self.base / "other_clone"
@@ -1413,6 +1517,11 @@ class Desktop(unittest.TestCase):
         dlg = self.gui.activeModalWidget()
         if isinstance(dlg, QDialog):
             dlg.accept()
+        conflict = self.w.batch_result.get_item(self.p)
+        self.assertEqual((conflict.category, conflict.stage), ("冲突", "执行阶段"))
+        self.assertIn("合并冲突", conflict.reason)
+        self.assertIn("冲突文件：source", conflict.detail)
+        self.assertEqual(self.w.batch_result.counts["冲突"], 1)
         self.assertNotIn(self.p, self.w.repos)
         self.assertIn(p2, self.w.selected())
         self.assertFalse(run(p2, "ls-files"))
@@ -1430,6 +1539,7 @@ class Desktop(unittest.TestCase):
         m_rec.deleteLater()
 
         # 9) 重入与未就绪防御提示
+        retained = self.w.batch_result
         with patch.object(self.w, "warn") as mock_warn:
             self.w.download_worker = object()
             try:
@@ -1444,3 +1554,760 @@ class Desktop(unittest.TestCase):
             self.w.sync_with_snapshot_single(no_remote)
             self.assertEqual(mock_warn.call_count, 2)
             self.assertIsNone(self.w.worker)
+        self.assertIs(self.w.batch_result, retained)
+        self.assertEqual(retained.get_item(self.p).category, "冲突")
+
+    def test_batch_summary_push_failure(self):
+        case = self.base / "push-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        bad = self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        (bad / ".env").write_text("secret", encoding="utf-8")
+        run(bad, "add", ".env")
+        fail = self.batch_repo(case, root, "执行失败 仓")
+        (fail / "change.txt").write_text("v1", encoding="utf-8")
+        ok = self.batch_repo(case, root, "正常 仓")
+        (ok / "ok.txt").write_text("ok", encoding="utf-8")
+        self.open_workspace(root)
+        self.assertEqual(set(self.w.selected()), {bad, fail, ok})
+
+        def mutate():
+            (fail / "change.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate, "提交推送") as dlg:
+            self.w.prepare()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            self.assertIn("【预览失败 仓】跳过", dlg.call_args.args[3])
+        details = self.w.details.toPlainText()
+        self.assertIn("推送结束 · 共 3 个仓库，未完成 2 个（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("【预览失败 仓】未完成 ·", details)
+        self.assertIn("【执行失败 仓】未完成 · 预览后文件或暂存区变化，请重新预览", details)
+        self.assertIn("【正常 仓】已推送并核对", details)
+        self.assertIn("未完成 ·", self.w.table.item(self.w.rows[bad], 4).text())
+        self.assertIn("预览后文件或暂存区变化", self.w.table.item(self.w.rows[fail], 4).text())
+        self.assertIn("已推送并核对", self.w.table.item(self.w.rows[ok], 4).text())
+        self.assertEqual(run(case / "正常 仓.git", "show", "main:ok.txt"), "ok")
+        self.assertFalse(run(case / "执行失败 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(fail, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertEqual((fail / "change.txt").read_text(encoding="utf-8"), "v2")
+        self.assertFalse((case / "预览失败 仓-missing.git").exists())
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.operation, batch.status), ("push", "预览并推送", "completed"))
+        self.assertEqual(batch.total, 3)
+        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 0, "跳过": 0, "冲突": 0, "失败": 2})
+        self.assertEqual((batch.preview_failed, batch.execution_failed), (1, 1))
+        self.assertEqual(
+            self.w.result_center.summary_label.text(),
+            "预览并推送 · 成功 1 个 · 无需同步 0 个 · 跳过 0 个 · 冲突 0 个 · 失败 2 个"
+            " · 共 3 个仓库 · 预览失败 1 个 · 执行失败 1 个",
+        )
+        bad_item = batch.get_item(bad)
+        self.assertEqual((bad_item.category, bad_item.stage), ("失败", "预览阶段"))
+        self.assertTrue(bad_item.preview_failed)
+        self.assertFalse(bad_item.execution_failed)
+        self.assertIn("Git fetch 失败", bad_item.reason)
+        self.assertIn("检查远端", bad_item.suggestion)
+        self.assertIn("预览失败 ·", bad_item.preview_result)
+        self.assertEqual(bad_item.execution_result, "未执行（预览阶段失败）")
+        self.assertIn("详情", self._tree_detail(bad))
+        fail_item = batch.get_item(fail)
+        self.assertEqual((fail_item.category, fail_item.stage), ("失败", "执行阶段"))
+        self.assertFalse(fail_item.preview_failed)
+        self.assertTrue(fail_item.execution_failed)
+        self.assertIn("预览后文件或暂存区变化", fail_item.reason)
+        self.assertIn("重新预览", fail_item.suggestion)
+        self.assertIn("执行阶段", fail_item.detail)
+        ok_item = batch.get_item(ok)
+        self.assertEqual((ok_item.category, ok_item.stage), ("成功", "预览阶段 → 执行阶段"))
+        self.assertFalse(ok_item.preview_failed)
+        self.assertFalse(ok_item.execution_failed)
+        self.assertIn("已推送并核对", ok_item.reason)
+        self.assertTrue(ok_item.commit and ok_item.commit in ok_item.reason)
+        self.assertIn("待提交 1 项", ok_item.reason)
+        self.assertIn("新增   'ok.txt'", ok_item.detail)
+        self.assertIn(f"提交哈希：{ok_item.commit}", ok_item.detail)
+        self.assertEqual(ok_item.suggestion, "无需操作")
+        tree = self.w.result_center.tree
+        self.assertEqual([tree.topLevelItem(i).text(1) for i in range(tree.topLevelItemCount())],
+                         ["成功", "失败", "失败"])
+        for index in range(tree.topLevelItemCount()):
+            top = tree.topLevelItem(index)
+            self.assertEqual(top.childCount(), 1)
+            self.assertTrue(top.child(0).text(0).startswith("详情："))
+            self.assertEqual(top.isExpanded(), top.text(1) not in ("成功", "无需同步"))
+
+    def test_batch_summary_snapshot_failure(self):
+        case = self.base / "snapshot-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        bad = self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        (bad / ".env").write_text("secret", encoding="utf-8")
+        run(bad, "add", ".env")
+        fail = self.batch_repo(case, root, "执行失败 仓")
+        (fail / "change.txt").write_text("v1", encoding="utf-8")
+        ok = self.batch_repo(case, root, "正常 仓")
+        (ok / "ok.txt").write_text("ok", encoding="utf-8")
+        self.open_workspace(root)
+
+        def mutate():
+            (fail / "change.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate, "保存快照") as dlg:
+            self.w.snapshot_button.click()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            self.assertIn("【预览失败 仓】跳过 · 已暂存的排除项", dlg.call_args.args[3])
+        details = self.w.details.toPlainText()
+        self.assertIn("保存快照结束 · 共 3 个仓库，未完成 2 个（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("【预览失败 仓】未完成 · 已暂存的排除项", details)
+        self.assertIn("【执行失败 仓】未完成 · 预览后文件或暂存区变化，请重新预览", details)
+        self.assertIn("【正常 仓】已保存快照", details)
+        self.assertIn("未完成 · 已暂存的排除项", self.w.table.item(self.w.rows[bad], 4).text())
+        self.assertIn("预览后文件或暂存区变化", self.w.table.item(self.w.rows[fail], 4).text())
+        self.assertIn("已保存快照", self.w.table.item(self.w.rows[ok], 4).text())
+        self.assertEqual(run(ok, "show", "HEAD:ok.txt"), "ok")
+        self.assertFalse(run(case / "正常 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(fail, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertEqual(run(bad, "ls-files"), ".env")
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.operation), ("snapshot", "保存快照"))
+        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 0, "跳过": 0, "冲突": 0, "失败": 2})
+        self.assertEqual((batch.total, batch.preview_failed, batch.execution_failed), (3, 1, 1))
+        self.assertEqual(
+            self.w.result_center.summary_label.text(),
+            "保存快照 · 成功 1 个 · 无需同步 0 个 · 跳过 0 个 · 冲突 0 个 · 失败 2 个"
+            " · 共 3 个仓库 · 预览失败 1 个 · 执行失败 1 个",
+        )
+        bad_item, fail_item, ok_item = batch.get_item(bad), batch.get_item(fail), batch.get_item(ok)
+        self.assertEqual((bad_item.category, bad_item.stage), ("失败", "预览阶段"))
+        self.assertIn("已暂存的排除项", bad_item.reason)
+        self.assertIn("移出暂存区", bad_item.suggestion)
+        self.assertEqual((fail_item.category, fail_item.stage), ("失败", "执行阶段"))
+        self.assertIn("预览后文件或暂存区变化", fail_item.reason)
+        self.assertEqual((ok_item.category, ok_item.stage), ("成功", "预览阶段 → 执行阶段"))
+        self.assertIn("已保存快照", ok_item.reason)
+        self.assertIn("待保存 1 项", ok_item.reason)
+        self.assertTrue(ok_item.commit and ok_item.commit in ok_item.reason)
+        self.assertIn("新增   'ok.txt'", ok_item.detail)
+
+    def test_batch_summary_sync_snapshot_failure(self):
+        case = self.base / "sync-snapshot-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        fail = self.batch_repo(case, root, "执行失败 仓")
+        (fail / "change.txt").write_text("v1", encoding="utf-8")
+        ok = self.batch_repo(case, root, "正常 仓")
+        (ok / "ok.txt").write_text("ok", encoding="utf-8")
+        self.open_workspace(root)
+
+        def mutate():
+            (fail / "change.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate, "确认同步") as dlg:
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            self.assertIn("【预览失败 仓】跳过", dlg.call_args.args[3])
+        details = self.w.details.toPlainText()
+        self.assertIn("同步结束 · 共 3 个仓库，未完成 2 个（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("本次同步共 2 个仓库未完成（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("【执行失败 仓】未完成 · 预览后文件或暂存区变化，请重新预览", details)
+        self.assertIn("【正常 仓】本地快照", details)
+        self.assertIn("已同步并核对", details)
+        self.assertIn("预览后文件或暂存区变化", self.w.table.item(self.w.rows[fail], 4).text())
+        self.assertIn("已同步并核对", self.w.table.item(self.w.rows[ok], 4).text())
+        self.assertEqual(run(case / "正常 仓.git", "show", "main:ok.txt"), "ok")
+        self.assertFalse(run(case / "执行失败 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(fail, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.operation), ("sync_snapshot", "一键提交本地快照并同步"))
+        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 0, "跳过": 0, "冲突": 0, "失败": 2})
+        self.assertEqual((batch.total, batch.preview_failed, batch.execution_failed), (3, 1, 1))
+        self.assertEqual(
+            self.w.result_center.summary_label.text(),
+            "一键提交本地快照并同步 · 成功 1 个 · 无需同步 0 个 · 跳过 0 个 · 冲突 0 个 · 失败 2 个"
+            " · 共 3 个仓库 · 预览失败 1 个 · 执行失败 1 个",
+        )
+        ok_item = batch.get_item(ok)
+        self.assertEqual((ok_item.category, ok_item.stage), ("成功", "预览阶段 → 执行阶段"))
+        self.assertIn("本地快照", ok_item.reason)
+        self.assertIn("已同步并核对", ok_item.reason)
+        self.assertIn("待提交 1 项", ok_item.reason)
+        self.assertIn("待拉 0 个提交", ok_item.reason)
+        self.assertTrue(ok_item.commit and ok_item.commit in ok_item.reason)
+        self.assertIn("待提交 1 项 · 待推 0 个提交 · 待拉 0 个提交 · 排除 0 项", ok_item.preview_result)
+        self.assertIn("新增   'ok.txt'", ok_item.detail)
+
+    def test_batch_summary_plain_sync_failure(self):
+        case = self.base / "plain-sync-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        fail = self.batch_repo(case, root, "执行失败 仓", ahead=True)
+        ok = self.batch_repo(case, root, "正常 仓", ahead=True)
+        self.open_workspace(root)
+
+        def mutate():
+            (fail / "staged.txt").write_text("staged", encoding="utf-8")
+            run(fail, "add", "staged.txt")
+
+        with self.accept_preview_with(mutate, "确认同步") as dlg:
+            self.w.synchronize()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            self.assertIn("【预览失败 仓】跳过", dlg.call_args.args[3])
+        details = self.w.details.toPlainText()
+        self.assertIn("同步结束 · 共 3 个仓库，未完成 2 个（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("本次同步共 2 个仓库未完成（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("【执行失败 仓】未完成 · 预览后暂存区变化，请重新预览", details)
+        self.assertIn("【正常 仓】已同步并核对", details)
+        self.assertIn("预览后暂存区变化", self.w.table.item(self.w.rows[fail], 4).text())
+        self.assertIn("已同步并核对", self.w.table.item(self.w.rows[ok], 4).text())
+        self.assertEqual(run(case / "正常 仓.git", "show", "main:ahead.txt"), "ahead")
+        self.assertFalse(run(case / "执行失败 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertIn("staged.txt", run(fail, "ls-files"))
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.operation), ("sync", "一键同步"))
+        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 0, "跳过": 0, "冲突": 0, "失败": 2})
+        self.assertEqual((batch.total, batch.preview_failed, batch.execution_failed), (3, 1, 1))
+        self.assertEqual(
+            self.w.result_center.summary_label.text(),
+            "一键同步 · 成功 1 个 · 无需同步 0 个 · 跳过 0 个 · 冲突 0 个 · 失败 2 个"
+            " · 共 3 个仓库 · 预览失败 1 个 · 执行失败 1 个",
+        )
+        fail_item = batch.get_item(fail)
+        self.assertEqual((fail_item.category, fail_item.stage), ("失败", "执行阶段"))
+        self.assertIn("预览后暂存区变化", fail_item.reason)
+        self.assertIn("暂存区", fail_item.suggestion)
+        ok_item = batch.get_item(ok)
+        self.assertEqual((ok_item.category, ok_item.stage), ("成功", "预览阶段 → 执行阶段"))
+        self.assertIn("已同步并核对", ok_item.reason)
+        self.assertIn("待推 1 个提交", ok_item.reason)
+        self.assertTrue(ok_item.commit and ok_item.commit in ok_item.reason)
+
+    def test_batch_summary_success_no_plan_and_cancel(self):
+        case = self.base / "success-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        one = self.batch_repo(case, root, "成功 一")
+        (one / "one.txt").write_text("1", encoding="utf-8")
+        two = self.batch_repo(case, root, "成功 二")
+        (two / "two.txt").write_text("2", encoding="utf-8")
+        self.open_workspace(root)
+        with patch("app.confirm", return_value="推送") as dlg:
+            self.w.prepare()
+            self.wait()
+            dlg.assert_called_once()
+        details = self.w.details.toPlainText()
+        self.assertIn("推送结束 · 共 2 个仓库，未完成 0 个", details)
+        self.assertNotIn("未完成 0 个（预览失败", details)
+        self.assertIn("【成功 一】已推送并核对", details)
+        self.assertIn("【成功 二】已推送并核对", details)
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.operation, batch.status), ("push", "预览并推送", "completed"))
+        self.assertEqual(batch.counts, {"成功": 2, "无需同步": 0, "跳过": 0, "冲突": 0, "失败": 0})
+        self.assertEqual((batch.total, batch.preview_failed, batch.execution_failed), (2, 0, 0))
+        self.assertEqual(
+            self.w.result_center.summary_label.text(),
+            "预览并推送 · 成功 2 个 · 无需同步 0 个 · 跳过 0 个 · 冲突 0 个 · 失败 0 个"
+            " · 共 2 个仓库 · 预览失败 0 个 · 执行失败 0 个",
+        )
+        for repo, name in ((one, "成功 一"), (two, "成功 二")):
+            item = batch.get_item(repo)
+            self.assertEqual((item.category, item.stage), ("成功", "预览阶段 → 执行阶段"))
+            self.assertEqual(item.suggestion, "无需操作")
+            self.assertIn("已推送并核对", item.reason)
+            self.assertTrue(item.commit and item.commit in item.reason)
+            self.assertIn("待提交 1 项", item.reason)
+            self.assertIn("提交哈希：", item.detail)
+            self.assertIn(f"详情：", self._tree_detail(repo))
+        tree = self.w.result_center.tree
+        self.assertEqual(tree.topLevelItemCount(), 2)
+        self.assertTrue(all(not tree.topLevelItem(i).isExpanded() for i in range(2)))
+
+        case2 = self.base / "allfail-case"
+        root2 = case2 / "代码"
+        root2.mkdir(parents=True)
+        self.batch_repo(case2, root2, "全部失败 仓", missing_remote=True)
+        uptodate = self.batch_repo(case2, root2, "已最新 仓")
+        (uptodate / "done.txt").write_text("done", encoding="utf-8")
+        run(uptodate, "add", "done.txt")
+        run(uptodate, "commit", "-m", "base")
+        run(uptodate, "push", "origin", "main")
+        self.open_workspace(root2)
+        with patch("app.confirm") as dlg:
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+            dlg.assert_not_called()
+        details = self.w.details.toPlainText()
+        self.assertIn("同步快照预览结束 · 共 2 个仓库，未完成 1 个", details)
+        self.assertIn("没有可同步的内容。", details)
+        self.assertIn("本次同步共 1 个仓库未完成（预览失败 1 个，执行失败 0 个）", details)
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.status, batch.message), ("sync_snapshot", "completed", "没有可同步的内容"))
+        self.assertEqual(batch.counts, {"成功": 0, "无需同步": 1, "跳过": 0, "冲突": 0, "失败": 1})
+        self.assertEqual((batch.total, batch.preview_failed, batch.execution_failed), (2, 1, 0))
+        self.assertEqual(
+            self.w.result_center.summary_label.text(),
+            "一键提交本地快照并同步 · 没有可同步的内容 · 成功 0 个 · 无需同步 1 个"
+            " · 跳过 0 个 · 冲突 0 个 · 失败 1 个 · 共 2 个仓库 · 预览失败 1 个 · 执行失败 0 个",
+        )
+        failed_item = next(i for i in batch.items if i.name == "全部失败 仓")
+        self.assertEqual((failed_item.category, failed_item.stage), ("失败", "预览阶段"))
+        self.assertTrue(failed_item.preview_failed)
+        self.assertFalse(failed_item.execution_failed)
+        noop_item = batch.get_item(uptodate)
+        self.assertEqual((noop_item.category, noop_item.stage), ("无需同步", "预览阶段"))
+        self.assertEqual(noop_item.reason, "已是最新，无需同步")
+        self.assertEqual(noop_item.execution_result, "未执行（无需同步）")
+        self.assertEqual(noop_item.suggestion, "无需操作")
+
+        case3 = self.base / "cancel-case"
+        root3 = case3 / "代码"
+        root3.mkdir(parents=True)
+        cancel = self.batch_repo(case3, root3, "取消 仓")
+        (cancel / "cancel.txt").write_text("cancel", encoding="utf-8")
+        self.open_workspace(root3)
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.snapshot_button.click()
+            self.wait()
+            dlg.assert_called_once()
+        self.assertIn("已取消保存快照，未生成本地提交", self.w.details.toPlainText())
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.status), ("snapshot", "cancelled"))
+        self.assertEqual(batch.message, "已取消保存快照，未生成本地提交")
+        self.assertEqual(batch.counts, {"成功": 0, "无需同步": 0, "跳过": 1, "冲突": 0, "失败": 0})
+        self.assertEqual((batch.total, batch.preview_failed, batch.execution_failed), (1, 0, 0))
+        self.assertEqual(
+            self.w.result_center.summary_label.text(),
+            "保存快照 · 已取消保存快照，未生成本地提交 · 成功 0 个 · 无需同步 0 个"
+            " · 跳过 1 个 · 冲突 0 个 · 失败 0 个 · 共 1 个仓库 · 预览失败 0 个 · 执行失败 0 个",
+        )
+        cancel_item = batch.get_item(cancel)
+        self.assertEqual((cancel_item.category, cancel_item.stage), ("跳过", "预览阶段"))
+        self.assertEqual(cancel_item.reason, "已取消预览，未执行")
+        self.assertEqual(cancel_item.execution_result, "未执行（已取消预览）")
+        self.assertIn("预览成功 · 待保存 1 项 · 排除 0 项", cancel_item.detail)
+        self.assertIn("说明：已取消保存快照，未生成本地提交", cancel_item.detail)
+        with patch("app.confirm", return_value=None):
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+        self.assertIn("已取消同步，未提交、合并或推送", self.w.details.toPlainText())
+        self.assertEqual((self.w.batch_result.mode, self.w.batch_result.status,
+                          self.w.batch_result.message),
+                         ("sync_snapshot", "cancelled", "已取消同步，未提交、合并或推送"))
+        self.assertEqual(self.w.batch_result.get_item(cancel).category, "跳过")
+        with patch("app.confirm", return_value=None):
+            self.w.prepare()
+            self.wait()
+        self.assertIn("已取消提交和推送", self.w.details.toPlainText())
+        self.assertEqual((self.w.batch_result.mode, self.w.batch_result.status,
+                          self.w.batch_result.message),
+                         ("push", "cancelled", "已取消提交和推送"))
+        self.assertEqual(self.w.batch_result.get_item(cancel).category, "跳过")
+        self.assertFalse(run(cancel, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(case3 / "取消 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+
+    def test_push_preview_lists_changes_exclusions_and_cancel(self):
+        case = self.base / "preview-listing-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        repo = root / "中文 仓库"
+        run(case, "init", "--bare", "-b", "main", "remote.git")
+        run(case, "clone", "remote.git", str(repo))
+        run(repo, "config", "user.name", "测试")
+        run(repo, "config", "user.email", "gui@example.invalid")
+        (repo / "modify.txt").write_text("old", encoding="utf-8")
+        (repo / "delete.txt").write_text("del", encoding="utf-8")
+        run(repo, "add", ".")
+        run(repo, "commit", "-m", "base")
+        run(repo, "push", "origin", "main")
+        (repo / "ahead.txt").write_text("ahead", encoding="utf-8")
+        run(repo, "add", "ahead.txt")
+        run(repo, "commit", "-m", "ahead")
+        (repo / "modify.txt").write_text("new", encoding="utf-8")
+        (repo / "delete.txt").unlink()
+        (repo / "added.txt").write_text("added", encoding="utf-8")
+        (repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        (repo / "ignored.txt").write_text("ignored", encoding="utf-8")
+        (repo / ".env").write_text("secret", encoding="utf-8")
+        with (repo / "large.bin").open("wb") as stream:
+            stream.write(b"a" * 8192)
+            stream.truncate(10 * 1024 * 1024 + 1)
+        (repo / "app.dll").write_bytes(b"dll")
+        (repo / "blob.dat").write_bytes(b"x\0y")
+        (repo / "build").mkdir()
+        (repo / "build" / "out.txt").write_text("out", encoding="utf-8")
+        used_link = False
+        if os.name != "nt":
+            (repo / "link.txt").symlink_to("added.txt")
+            used_link = True
+        self.open_workspace(root)
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.prepare()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            text = dlg.call_args.args[3]
+        for part in [
+            "【中文 仓库】", "已有 1 个待推提交", "修改   'modify.txt'", "删除   'delete.txt'",
+            "新增   'added.txt'", "跳过   'ignored.txt' · Git 忽略",
+            "跳过   '.env' · 可能含密码或密钥", "跳过   'large.bin' · 超过 10 MiB",
+            "跳过   'blob.dat' · 疑似二进制", "跳过   'app.dll' · 构建产物或压缩包",
+            "跳过   'build/' · 构建产物或压缩包",
+        ]:
+            self.assertIn(part, text)
+        if used_link:
+            self.assertIn("跳过   'link.txt' · 链接或目录", text)
+        self.assertIn("已取消提交和推送", self.w.details.toPlainText())
+        self.assertEqual(run(repo, "show", "HEAD:modify.txt"), "old")
+        self.assertEqual(run(repo, "show", "HEAD:delete.txt"), "del")
+        self.assertNotIn("ahead.txt", run(case / "remote.git", "ls-tree", "-r", "--name-only", "main"))
+        self.assertEqual((repo / "modify.txt").read_text(encoding="utf-8"), "new")
+        self.assertEqual((repo / "added.txt").read_text(encoding="utf-8"), "added")
+        self.assertFalse((repo / "delete.txt").exists())
+
+    def test_ignored_not_in_manifest_export_and_match_code(self):
+        import json
+        case = self.base / "ignore-export-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        keep = self.batch_repo(case, root, "保留 仓")
+        (keep / "k.txt").write_text("k", encoding="utf-8")
+        run(keep, "remote", "set-url", "origin", "git@github.com:alice/keep.git")
+        gone = self.batch_repo(case, root, "忽略 仓")
+        (gone / "g.txt").write_text("g", encoding="utf-8")
+        (root / "github" / "orca").mkdir(parents=True)
+        self.open_workspace(root)
+        self.w.ignore_project(gone)
+        self.wait()
+        self.w.ignore_project(root / "github" / "orca")
+        self.wait()
+        self.assertNotIn(gone, self.w.rows)
+        self.assertNotIn(gone, self.w.repos)
+        self.assertNotIn(gone, self.w.selected())
+        self.assertEqual(self.w.selected(), [keep])
+
+        target = self.base / "repos-export.json"
+        with patch("app.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+            self.w.save_manifest()
+        exported = [e["path"] for e in json.loads(target.read_text(encoding="utf-8"))]
+        self.assertEqual(exported, ["保留 仓"])
+
+        choices = {"Orca": ("git@github.com:lidefender/Orca.git", "main")}
+        target2 = self.base / "code-mapping.json"
+        with patch("github_projects.list_projects", return_value=choices), patch(
+                "app.QFileDialog.getSaveFileName", return_value=(str(target2), "")):
+            self.dialog_click("确认并导出清单")
+            self.w.match_code()
+            self.wait()
+        entries = json.loads(target2.read_text(encoding="utf-8"))
+        self.assertEqual([e["path"] for e in entries], ["."])
+
+    def test_ignored_child_remains_parent_boundary(self):
+        case = self.base / "boundary-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        run(case, "init", "--bare", "-b", "main", "parent.git")
+        parent = root / "父仓"
+        run(case, "clone", "parent.git", str(parent))
+        run(parent, "config", "user.name", "测试")
+        run(parent, "config", "user.email", "gui@example.invalid")
+        (parent / ".gitignore").write_text("子仓/\n", encoding="utf-8")
+        run(parent, "add", ".gitignore")
+        run(parent, "commit", "-m", "base")
+        run(parent, "push", "origin", "main")
+        child = parent / "子仓"
+        run(case, "init", "--bare", "-b", "main", "child.git")
+        run(case, "clone", "child.git", str(child))
+        run(child, "config", "user.name", "测试")
+        run(child, "config", "user.email", "gui@example.invalid")
+        (child / "keep.txt").write_text("keep", encoding="utf-8")
+        run(child, "add", "keep.txt")
+        run(child, "commit", "-m", "child")
+        run(child, "push", "origin", "main")
+        peer = case / "peer"
+        run(case, "clone", "parent.git", str(peer))
+        run(peer, "config", "user.name", "远端")
+        run(peer, "config", "user.email", "peer@example.invalid")
+        (peer / "子仓").mkdir()
+        (peer / "子仓" / "remote.txt").write_text("remote", encoding="utf-8")
+        run(peer, "add", "-f", "子仓/remote.txt")
+        run(peer, "commit", "-m", "remote child path")
+        run(peer, "push", "origin", "main")
+        self.open_workspace(root)
+        self.assertIn(parent, self.w.rows)
+        self.assertIn(child, self.w.rows)
+        self.w.ignore_project(child)
+        self.wait()
+        self.assertNotIn(child, self.w.rows)
+        self.assertIn(child, self.w.boundaries)
+        self.w.select(True)
+        self.assertEqual(self.w.selected(), [parent])
+        before_head = run(parent, "rev-parse", "HEAD")
+        self.w.download()
+        self.wait()
+        details = self.w.details.toPlainText()
+        self.assertIn("子仓/remote.txt", details)
+        self.assertIn("重叠", details)
+        self.assertIn("拉取结束 · 共 1 个仓库，未完成 1 个", details)
+        self.assertEqual(run(parent, "rev-parse", "HEAD"), before_head)
+        self.assertFalse((parent / "子仓" / "remote.txt").exists())
+        self.assertEqual((child / "keep.txt").read_text(encoding="utf-8"), "keep")
+
+    def test_result_center_mixed_update_and_retry_interface(self):
+        case = self.base / "result-mixed-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        bad = self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        fail = self.batch_repo(case, root, "执行失败 仓")
+        (fail / "change.txt").write_text("v1", encoding="utf-8")
+        ok = self.batch_repo(case, root, "正常 仓")
+        (ok / "ok.txt").write_text("ok", encoding="utf-8")
+        noop = self.batch_repo(case, root, "已最新 仓")
+        (noop / "done.txt").write_text("done", encoding="utf-8")
+        run(noop, "add", "done.txt")
+        run(noop, "commit", "-m", "base")
+        run(noop, "push", "origin", "main")
+        self.open_workspace(root)
+
+        def mutate():
+            (fail / "change.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate, "确认同步") as dlg:
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+            dlg.assert_called_once()
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.operation, batch.status),
+                         ("sync_snapshot", "一键提交本地快照并同步", "completed"))
+        self.assertEqual(batch.total, 4)
+        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 1, "跳过": 0, "冲突": 0, "失败": 2})
+        self.assertEqual((batch.preview_failed, batch.execution_failed), (1, 1))
+        self.assertEqual(
+            self.w.result_center.summary_label.text(),
+            "一键提交本地快照并同步 · 成功 1 个 · 无需同步 1 个 · 跳过 0 个 · 冲突 0 个 · 失败 2 个"
+            " · 共 4 个仓库 · 预览失败 1 个 · 执行失败 1 个",
+        )
+        self.assertEqual((batch.get_item(bad).category, batch.get_item(bad).stage), ("失败", "预览阶段"))
+        self.assertEqual((batch.get_item(fail).category, batch.get_item(fail).stage), ("失败", "执行阶段"))
+        self.assertEqual(batch.get_item(ok).category, "成功")
+        noop_item = batch.get_item(noop)
+        self.assertEqual((noop_item.category, noop_item.stage), ("无需同步", "预览阶段"))
+        self.assertEqual(noop_item.reason, "已是最新，无需同步")
+        tree = self.w.result_center.tree
+        self.assertEqual([tree.topLevelItem(i).text(1) for i in range(tree.topLevelItemCount())],
+                         ["成功", "无需同步", "失败", "失败"])
+        for index in range(tree.topLevelItemCount()):
+            top = tree.topLevelItem(index)
+            self.assertEqual(top.childCount(), 1)
+            self.assertTrue(top.child(0).text(0).startswith("详情："))
+            self.assertEqual(top.isExpanded(), top.text(1) in ("失败", "冲突", "跳过"))
+
+        old = batch.get_item(fail)
+        replacement = app.RepoResult(
+            path=old.path, name=old.name, mode=old.mode, operation=old.operation,
+            stage=app.STAGE_BOTH, category=app.RESULT_SUCCESS, reason="已同步并核对 deadbeef",
+            suggestion="无需操作", detail="重试结果详情", preview_result="预览成功 · 待提交 1 项",
+            execution_result="已同步并核对 deadbeef", commit="deadbeef")
+        updated = self.w.update_batch_item(replacement)
+        self.assertIs(updated, batch)
+        self.assertEqual(batch.counts, {"成功": 2, "无需同步": 1, "跳过": 0, "冲突": 0, "失败": 1})
+        self.assertEqual((batch.preview_failed, batch.execution_failed), (1, 0))
+        summary = self.w.result_center.summary_label.text()
+        self.assertIn("成功 2 个", summary)
+        self.assertIn("失败 1 个", summary)
+        self.assertIn("执行失败 0 个", summary)
+        self.assertEqual(self._tree_detail(fail), "详情：重试结果详情")
+
+        ok_head = run(ok, "rev-parse", "HEAD")
+        (ok / "cancel-me.txt").write_text("cancel", encoding="utf-8")
+        before_counts = batch.counts.copy()
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.operate_mode("sync_snapshot", paths=[ok], batch_target=batch)
+            self.wait()
+            dlg.assert_called_once()
+        self.assertIs(self.w.batch_result, batch)
+        self.assertEqual(batch.counts, before_counts)
+        self.assertEqual(batch.get_item(ok).category, "成功")
+        self.assertEqual(run(ok, "rev-parse", "HEAD"), ok_head)
+        self.assertNotIn("cancel-me.txt", run(ok, "ls-files"))
+        self.assertIn("已取消同步，未提交、合并或推送", self.w.details.toPlainText())
+
+        (bad / "fixed.txt").write_text("fixed", encoding="utf-8")
+        run(case, "init", "--bare", "-b", "main", "预览失败 仓-missing.git")
+        with self.accept_preview_with(lambda: None, "确认同步") as dlg:
+            self.w.operate_mode("sync_snapshot", paths=[bad], batch_target=batch)
+            self.wait()
+            dlg.assert_called_once()
+        self.assertIs(self.w.batch_result, batch)
+        self.assertEqual(batch.total, 4)
+        self.assertEqual(batch.counts, {"成功": 3, "无需同步": 1, "跳过": 0, "冲突": 0, "失败": 0})
+        self.assertEqual((batch.preview_failed, batch.execution_failed), (0, 0))
+        self.assertEqual(batch.get_item(bad).category, "成功")
+        self.assertEqual(run(case / "预览失败 仓-missing.git", "show", "main:fixed.txt"), "fixed")
+
+    def test_result_center_empty_cancel_failure_rescan_and_pull(self):
+        for invoke, mode, operation in [
+            (lambda: self.w.prepare(), "push", "预览并推送"),
+            (lambda: self.w.snapshot_only(), "snapshot", "保存快照"),
+            (lambda: self.w.synchronize(), "sync", "一键同步"),
+            (lambda: self.w.synchronize_with_snapshot(), "sync_snapshot", "一键提交本地快照并同步"),
+        ]:
+            self.w.select(False)
+            with patch.object(self.w, "warn") as warn:
+                invoke()
+                warn.assert_called_once_with("请扫描目录并勾选可操作的仓库")
+            batch = self.w.batch_result
+            self.assertEqual((batch.mode, batch.operation, batch.status), (mode, operation, "empty"))
+            self.assertEqual(batch.total, 0)
+            self.assertEqual(batch.counts, {"成功": 0, "无需同步": 0, "跳过": 0, "冲突": 0, "失败": 0})
+            self.assertEqual((batch.preview_failed, batch.execution_failed), (0, 0))
+            self.assertEqual(
+                self.w.result_center.summary_label.text(),
+                f"{operation} · 未选择可操作的仓库，未执行 · 成功 0 个 · 无需同步 0 个"
+                " · 跳过 0 个 · 冲突 0 个 · 失败 0 个 · 共 0 个仓库 · 预览失败 0 个 · 执行失败 0 个",
+            )
+            tree = self.w.result_center.tree
+            self.assertEqual(tree.topLevelItemCount(), 1)
+            self.assertIn("（空批次）", tree.topLevelItem(0).text(0))
+
+        case = self.base / "cancel-fail-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        bad = self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        planned = self.batch_repo(case, root, "计划 仓")
+        (planned / "p.txt").write_text("p", encoding="utf-8")
+        noop = self.batch_repo(case, root, "已最新 仓")
+        (noop / "n.txt").write_text("n", encoding="utf-8")
+        run(noop, "add", "n.txt")
+        run(noop, "commit", "-m", "base")
+        run(noop, "push", "origin", "main")
+        self.open_workspace(root)
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+            dlg.assert_called_once()
+        batch = self.w.batch_result
+        self.assertEqual((batch.mode, batch.status, batch.message),
+                         ("sync_snapshot", "cancelled", "已取消同步，未提交、合并或推送"))
+        self.assertEqual(batch.counts, {"成功": 0, "无需同步": 1, "跳过": 1, "冲突": 0, "失败": 1})
+        self.assertEqual((batch.total, batch.preview_failed, batch.execution_failed), (3, 1, 0))
+        bad_item = batch.get_item(bad)
+        planned_item = batch.get_item(planned)
+        noop_item = batch.get_item(noop)
+        self.assertEqual((bad_item.category, bad_item.stage), ("失败", "预览阶段"))
+        self.assertTrue(bad_item.preview_failed)
+        self.assertEqual((planned_item.category, planned_item.stage), ("跳过", "预览阶段"))
+        self.assertFalse(planned_item.preview_failed)
+        self.assertEqual(planned_item.reason, "已取消预览，未执行")
+        self.assertIn("说明：已取消同步，未提交、合并或推送", planned_item.detail)
+        self.assertEqual((noop_item.category, noop_item.stage), ("无需同步", "预览阶段"))
+        self.assertEqual(noop_item.execution_result, "未执行（无需同步）")
+
+        self.w.rescan()
+        self.wait()
+        self.assertIs(self.w.batch_result, batch)
+        self.assertIn("已取消同步，未提交、合并或推送", self.w.result_center.summary_label.text())
+        self.w.select(False)
+        self.w.table.item(self.w.rows[noop], 0).setCheckState(Qt.Checked)
+        self.w.download()
+        self.wait()
+        self.assertIs(self.w.batch_result, batch)
+        self.assertIn("已取消同步，未提交、合并或推送", self.w.result_center.summary_label.text())
+
+        other_case = self.base / "other-root-case"
+        other_root = other_case / "代码"
+        other_root.mkdir(parents=True)
+        self.open_workspace(other_root)
+        self.assertIsNone(self.w.batch_result)
+        self.assertEqual(self.w.result_center.summary_label.text(), "尚未执行批量操作")
+
+    def test_result_center_pure_mapping_and_interfaces(self):
+        from types import SimpleNamespace
+        from relay import MergeConflict, MergePending, Plan, Repo, Stop
+
+        def plan_at(path, *, ahead=1, behind=2, changes=(("a.txt", "修改"),),
+                    skipped=(("b.env", "可能含密码或密钥"),), head="abcdef1234"):
+            repo = Repo(path, "main", "origin", "main", "git@github.com:u/r.git", head)
+            return Plan(repo, "upstream", ahead, "staged", "tree", changes, skipped, behind=behind)
+
+        p_success = self.root / "a_成功"
+        p_noop = self.root / "b_最新"
+        p_preview = self.root / "c_预览失败"
+        p_conflict = self.root / "d_冲突"
+        p_pending = self.root / "e_待提交合并"
+        p_failed = self.root / "f_执行失败"
+        preview_events = {
+            p_success: plan_at(p_success),
+            p_noop: plan_at(p_noop, ahead=0, behind=0, changes=(), skipped=()),
+            p_preview: Stop("Git fetch 失败 · 远端不可用"),
+            p_conflict: plan_at(p_conflict),
+            p_pending: plan_at(p_pending),
+            p_failed: plan_at(p_failed),
+        }
+        execution_events = {
+            p_success: "已同步并核对 abcdef1234 · 排除 1 项",
+            p_conflict: MergeConflict("合并冲突 · a.txt、b.txt"),
+            p_pending: MergePending("合并待提交，请核对后执行 git merge --continue"),
+            p_failed: Stop("预览后文件或暂存区变化，请重新预览"),
+        }
+        batch = self.w._build_batch_result("sync_snapshot", preview_events, execution_events)
+        self.assertEqual(batch.total, 6)
+        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 1, "跳过": 0, "冲突": 2, "失败": 2})
+        self.assertEqual((batch.preview_failed, batch.execution_failed), (1, 3))
+        self.assertEqual(sum(batch.counts.values()), batch.total)
+        self.assertEqual(batch.execution_failed, batch.counts["冲突"] + sum(
+            1 for item in batch.items if item.category == "失败" and item.stage == "执行阶段"))
+        self.assertEqual(batch.preview_failed, sum(
+            1 for item in batch.items if item.category == "失败" and item.stage == "预览阶段"))
+        preview_item = batch.get_item(p_preview)
+        self.assertEqual((preview_item.category, preview_item.stage), ("失败", "预览阶段"))
+        self.assertTrue(preview_item.preview_failed)
+        self.assertIn("检查远端", preview_item.suggestion)
+        conflict_item = batch.get_item(p_conflict)
+        self.assertEqual((conflict_item.category, conflict_item.stage), ("冲突", "执行阶段"))
+        self.assertIn("冲突文件：a.txt、b.txt", conflict_item.detail)
+        pending_item = batch.get_item(p_pending)
+        self.assertEqual((pending_item.category, pending_item.stage), ("冲突", "执行阶段"))
+        self.assertIn("完成合并", pending_item.suggestion)
+        self.assertIn("不会自动重试", pending_item.suggestion)
+        noop_item = batch.get_item(p_noop)
+        self.assertEqual((noop_item.category, noop_item.stage), ("无需同步", "预览阶段"))
+        self.assertEqual(noop_item.execution_result, "未执行（无需同步）")
+        self.assertIn("待提交 1 项", batch.get_item(p_success).detail)
+
+        pause = SimpleNamespace(
+            category="失败", stage="预览阶段",
+            reason="大文件检查暂停：提交 abc 中大文件 x 超过 10 MiB",
+            suggestion="核对并确认大文件后再预览", detail="提交 abc 文件 x 12 MiB",
+            preview_failed=True, execution_failed=False)
+        ext = self.w._build_batch_result("push", {self.root / "g_大文件": pause}, {})
+        item = ext.get_item(self.root / "g_大文件")
+        self.assertEqual((item.category, item.stage), ("失败", "预览阶段"))
+        self.assertIn("大文件检查暂停", item.reason)
+        self.assertIn("大文件", item.suggestion)
+        self.assertTrue(item.preview_failed)
+
+        self.assertIsNone(self.w.batch_result)
+        self.assertIsNone(batch.get_item(self.root / "missing"))
+        new_item = app.RepoResult(
+            path=self.root / "x", name="x", mode="push", operation="预览并推送",
+            stage=app.STAGE_PREVIEW, category=app.RESULT_SUCCESS, reason="ok",
+            suggestion="无需操作", detail="d")
+        self.assertIsNone(batch.replace_item(new_item))
+        self.assertEqual(batch.total, 7)
+        self.assertEqual(batch.get_item(self.root / "x"), new_item)
+        created = self.w.update_batch_item(new_item)
+        self.assertIs(self.w.batch_result, created)
+        self.assertEqual(created.total, 1)
+        self.assertEqual(created.counts, {"成功": 1, "无需同步": 0, "跳过": 0, "冲突": 0, "失败": 0})
+        self.assertIn("预览并推送 · 成功 1 个", self.w.result_center.summary_label.text())
+        empty = app.BatchResult(
+            operation="保存快照", mode="snapshot", status="empty", message="未选择可操作的仓库，未执行")
+        self.assertEqual(
+            empty.summary_text(),
+            "保存快照 · 未选择可操作的仓库，未执行 · 成功 0 个 · 无需同步 0 个 · 跳过 0 个"
+            " · 冲突 0 个 · 失败 0 个 · 共 0 个仓库 · 预览失败 0 个 · 执行失败 0 个",
+        )

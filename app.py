@@ -6,6 +6,7 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QTableWidget, QTableWidgetItem, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import catalog
@@ -39,6 +40,7 @@ CSS = """
 QWidget {background:#f4f6fa;color:#182d45;font-size:14px;}
 QLabel#title {font-size:26px;font-weight:700;}
 QLabel#hint {color:#52677f;font-size:13px;}
+QLabel#section {font-size:16px;font-weight:700;}
 QPushButton {padding:8px 14px;background:white;border:1px solid #ced9e6;border-radius:6px;}
 QPushButton:hover {background:#e5eefb;}
 QPushButton#row_btn {padding:3px 8px;font-size:13px;border-radius:5px;}
@@ -55,12 +57,438 @@ QMenuBar {background:white;border-bottom:1px solid #d6dfe9;padding:2px 8px;}
 QMenuBar::item {padding:6px 12px;border-radius:4px;background:transparent;}
 QMenuBar::item:selected {background:#e5eefb;color:#182d45;}
 QMenuBar::item:disabled {color:#8491a6;}
-QLineEdit, QTextEdit, QTableWidget {background:white;border:1px solid #d6dfe9;border-radius:7px;padding:6px;selection-background-color:#cfe3ff;selection-color:#12385a;}
-QTableWidget {alternate-background-color:#f7faff;}
+QLineEdit, QTextEdit, QTableWidget, QTreeWidget {background:white;border:1px solid #d6dfe9;border-radius:7px;padding:6px;selection-background-color:#cfe3ff;selection-color:#12385a;}
+QTableWidget, QTreeWidget {alternate-background-color:#f7faff;}
 QHeaderView::section {background:#eaf0f7;color:#48607c;border:0;padding:9px;font-weight:600;}
 QProgressBar {border:0;background:#dbe3ed;}
 QProgressBar::chunk {background:#10836c;}
 """
+
+RESULT_SUCCESS = "成功"
+RESULT_NOOP = "无需同步"
+RESULT_SKIPPED = "跳过"
+RESULT_CONFLICT = "冲突"
+RESULT_FAILED = "失败"
+RESULT_CATEGORIES = (RESULT_SUCCESS, RESULT_NOOP, RESULT_SKIPPED, RESULT_CONFLICT, RESULT_FAILED)
+STAGE_PREVIEW = "预览阶段"
+STAGE_EXECUTE = "执行阶段"
+STAGE_BOTH = "预览阶段 → 执行阶段"
+MODE_OPERATIONS = {
+    "snapshot": "保存快照",
+    "push": "预览并推送",
+    "sync": "一键同步",
+    "sync_snapshot": "一键提交本地快照并同步",
+}
+MODE_PREVIEW_TITLES = {
+    "snapshot": "快照预览",
+    "push": "预览",
+    "sync": "同步预览",
+    "sync_snapshot": "同步快照预览",
+}
+PREVIEW_MODES = {title: mode for mode, title in MODE_PREVIEW_TITLES.items()}
+PREVIEW_ACTIONS = {
+    "snapshot": lambda r, c, k: preview_snapshot(r, c, k),
+    "push": lambda r, c, k: preview(r, c, k),
+    "sync": lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=False),
+    "sync_snapshot": lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=True),
+}
+
+
+@dataclass
+class RepoResult:
+    path: Path
+    name: str
+    mode: str
+    operation: str
+    stage: str
+    category: str
+    reason: str
+    suggestion: str
+    detail: str
+    preview_result: str = ""
+    execution_result: str = ""
+    preview_failed: bool = False
+    execution_failed: bool = False
+    commit: str = ""
+
+
+@dataclass
+class BatchResult:
+    operation: str
+    mode: str
+    status: str = "completed"
+    message: str = ""
+    items: list = field(default_factory=list)
+    root: Path | None = None
+
+    @property
+    def total(self):
+        return len(self.items)
+
+    @property
+    def counts(self):
+        counts = {category: 0 for category in RESULT_CATEGORIES}
+        for item in self.items:
+            counts[item.category] = counts.get(item.category, 0) + 1
+        return counts
+
+    @property
+    def preview_failed(self):
+        return sum(1 for item in self.items if item.preview_failed)
+
+    @property
+    def execution_failed(self):
+        return sum(1 for item in self.items if item.execution_failed)
+
+    def get_item(self, path):
+        target = Path(path)
+        for item in self.items:
+            if item.path == target:
+                return item
+        return None
+
+    def replace_item(self, item):
+        for index, old in enumerate(self.items):
+            if old.path == item.path:
+                self.items[index] = item
+                return
+        self.items.append(item)
+
+    def summary_text(self):
+        counts = self.counts
+        body = (
+            f"成功 {counts[RESULT_SUCCESS]} 个 · 无需同步 {counts[RESULT_NOOP]} 个"
+            f" · 跳过 {counts[RESULT_SKIPPED]} 个 · 冲突 {counts[RESULT_CONFLICT]} 个"
+            f" · 失败 {counts[RESULT_FAILED]} 个 · 共 {self.total} 个仓库"
+            f" · 预览失败 {self.preview_failed} 个 · 执行失败 {self.execution_failed} 个"
+        )
+        if self.status == "empty":
+            return f"{self.operation} · {self.message or '未选择可操作的仓库，未执行'} · {body}"
+        if self.message:
+            return f"{self.operation} · {self.message} · {body}"
+        return f"{self.operation} · {body}"
+
+
+def _first_line(text):
+    for line in str(text).splitlines():
+        line = line.strip()
+        if line:
+            return line
+    return ""
+
+
+def _plan_parts(plan):
+    return (
+        tuple(getattr(plan, "changes", ()) or ()),
+        tuple(getattr(plan, "skipped", ()) or ()),
+        int(getattr(plan, "ahead", 0) or 0),
+        int(getattr(plan, "behind", 0) or 0),
+        bool(getattr(plan, "dirty", False)),
+    )
+
+
+def _plan_summary(mode, plan):
+    changes, skipped, ahead, behind, dirty = _plan_parts(plan)
+    if mode == "snapshot":
+        head = f"待保存 {len(changes)} 项" if changes else "无本地改动"
+        return f"{head} · 排除 {len(skipped)} 项"
+    if mode == "push":
+        return f"待提交 {len(changes)} 项 · 待推 {ahead} 个提交 · 排除 {len(skipped)} 项"
+    if mode == "sync":
+        return f"待推 {ahead} 个提交 · 待拉 {behind} 个提交" + (" · 有未保存改动" if dirty else "")
+    return (f"待提交 {len(changes)} 项 · 待推 {ahead} 个提交 · 待拉 {behind} 个提交"
+            f" · 排除 {len(skipped)} 项" + (" · 有未保存改动" if dirty else ""))
+
+
+def _plan_detail_lines(mode, plan):
+    changes, skipped, _, _, _ = _plan_parts(plan)
+    lines = []
+    for name, op in changes:
+        lines.append(f"  {op}   {name!r}")
+    for name, why in skipped:
+        lines.append(f"  跳过   {name!r} · {why}")
+    return lines
+
+
+def _noop_reason(mode, plan):
+    changes, skipped, ahead, behind, dirty = _plan_parts(plan)
+    repo = getattr(plan, "repo", None)
+    head = getattr(repo, "head", None)
+    if mode == "snapshot":
+        reason = "无本地改动，无需保存快照"
+        if skipped:
+            reason += f"（排除 {len(skipped)} 项）"
+        return reason
+    if mode == "push":
+        reason = "无待提交内容，无需推送" if not changes and not ahead else "已是最新，无需推送"
+        if skipped:
+            reason += f"（排除 {len(skipped)} 项）"
+        return reason
+    if mode == "sync" and dirty:
+        prefix = "空仓库" if not head else "已是最新"
+        return f"{prefix}，工作区有未保存改动，一键同步不自动提交"
+    if not head:
+        return "空仓库，无需同步"
+    if skipped and not changes and not ahead and not behind:
+        return f"无合规改动，无需同步（排除 {len(skipped)} 项）"
+    return "已是最新，无需同步"
+
+
+def _is_noop_execution(text):
+    return text in {"已是最新", "空仓库，无需同步"} or text.startswith("无需")
+
+
+def _commit_from_result(text):
+    match = re.search(r"(?<![0-9a-f])([0-9a-f]{7,40})(?![0-9a-f])", text)
+    return match.group(1) if match else ""
+
+
+def _suggestion_for(category, stage, mode, operation, reason):
+    text = reason or ""
+    if category == RESULT_CONFLICT:
+        if "合并待提交" in text or "MERGE_HEAD" in text:
+            return "请先完成合并（提交）或放弃合并（保留改动），再重新预览；不会自动重试未解决的合并状态"
+        return "请先人工解决合并冲突并完成合并（提交），或放弃合并（保留改动），再重新预览；不会自动重试未解决的冲突"
+    if category == RESULT_SKIPPED:
+        return "如需处理该仓库，请重新发起预览并确认"
+    if category == RESULT_FAILED:
+        if any(key in text for key in ("私钥", "凭证", "认证", "权限")):
+            return "检查账号凭证、私钥配置与远端权限后重新扫描并预览"
+        if any(key in text for key in ("Git fetch 失败", "网络", "超时", "连接", "远端地址")):
+            return "检查远端地址、网络连接和账号凭证后重新扫描并预览"
+        if "已暂存的排除项" in text:
+            return "先将已暂存的排除项移出暂存区（如 git reset -- <路径>）或手动处理后再重新预览"
+        if "部分暂存" in text or "暂存区" in text or "暂存" in text:
+            return "整理暂存区，使改动完整暂存或取消暂存后重新预览"
+        if any(key in text for key in ("预览后", "已变化", "已更新", "状态变化")):
+            return "重新预览以核对最新分支、暂存区和远端状态后再确认"
+        if "未整合" in text:
+            return "先使用「一键拉取」或「一键同步」整合远端提交后重新预览"
+        if any(key in text for key in ("未提交的已跟踪改动", "保存当前快照")):
+            return "先保存当前快照，或改用「一键提交本地快照并同步」"
+        if "新顶层目录" in text:
+            return "使用「项目建仓」独立管理新顶层目录，或处理暂存内容后重新预览"
+        if any(key in text for key in ("重叠", "关联工作树", "父仓库")):
+            return "先处理父仓库、子仓库或关联工作树的路径重叠后再重新预览"
+        if "没有共同历史" in text:
+            return "核对远端分支与共同历史，解决后再重新预览"
+        if "钩子" in text or "索引" in text:
+            return "检查仓库钩子与暂存区后重新预览"
+        if "已保留" in text:
+            return "本地提交已保留，排查远端拒绝原因后重新预览推送"
+        if any(key in text for key in ("远端", "拒绝", "校验", "push")):
+            return "检查远端状态、分支保护、账号权限或网络后重新预览"
+        return f"查看详情并处理该仓库问题后，重新发起「{operation}」预览"
+    if category == RESULT_NOOP:
+        if any(key in text for key in ("未保存", "未自动提交")):
+            return "如需同步未保存的本地改动，请先保存当前快照，或使用「一键提交本地快照并同步」"
+        if "排除" in text:
+            return "无需操作；已排除项不会提交，可在详情中核对原因"
+        return "无需操作"
+    return "无需操作"
+
+
+def _external_fields(value):
+    if value is None or isinstance(value, Exception):
+        return None
+    category = getattr(value, "category", None)
+    if category not in RESULT_CATEGORIES:
+        return None
+    stage = getattr(value, "stage", STAGE_PREVIEW) or STAGE_PREVIEW
+    default_preview_failed = category == RESULT_FAILED and stage == STAGE_PREVIEW
+    default_execution_failed = category in (RESULT_CONFLICT, RESULT_FAILED) and stage != STAGE_PREVIEW
+    return {
+        "category": category,
+        "stage": stage,
+        "reason": str(getattr(value, "reason", "") or value).strip(),
+        "suggestion": str(getattr(value, "suggestion", "") or "").strip(),
+        "detail": str(getattr(value, "detail", "") or "").strip(),
+        "preview_result": str(getattr(value, "preview_result", "") or "").strip(),
+        "execution_result": str(getattr(value, "execution_result", "") or "").strip(),
+        "preview_failed": bool(getattr(value, "preview_failed", default_preview_failed)),
+        "execution_failed": bool(getattr(value, "execution_failed", default_execution_failed)),
+        "commit": str(getattr(value, "commit", "") or "").strip(),
+    }
+
+
+def _make_repo_result(name, path, mode, preview=None, *, has_preview=True, execution=None,
+                      has_execution=False, status="completed", message="", planned=False):
+    path = Path(path)
+    operation = MODE_OPERATIONS.get(mode, mode)
+
+    def build(stage, category, reason, suggestion, detail, **extra):
+        return RepoResult(path=path, name=name, mode=mode, operation=operation, stage=stage,
+                          category=category, reason=reason, suggestion=suggestion, detail=detail, **extra)
+
+    if has_preview and isinstance(preview, Exception):
+        text = str(preview).strip()
+        reason = _first_line(text) or text or "预览阶段失败"
+        suggestion = _suggestion_for(RESULT_FAILED, STAGE_PREVIEW, mode, operation, reason)
+        preview_result = f"预览失败 · {text}" if text else "预览失败"
+        execution_result = "未执行（已取消预览）" if status == "cancelled" else "未执行（预览阶段失败）"
+        detail = "\n".join([
+            f"结果：{RESULT_FAILED}（{STAGE_PREVIEW}）",
+            f"预览阶段：{preview_result}",
+            f"执行阶段：{execution_result}",
+            f"建议：{suggestion}",
+        ])
+        return build(STAGE_PREVIEW, RESULT_FAILED, reason, suggestion, detail,
+                     preview_result=preview_result, execution_result=execution_result,
+                     preview_failed=True, execution_failed=False)
+
+    plan = preview if has_preview else None
+    ext_preview = _external_fields(plan) if has_preview and plan is not None else None
+    preview_plan = has_preview and plan is not None and ext_preview is None
+    preview_result = f"预览成功 · {_plan_summary(mode, plan)}" if preview_plan else ""
+    plan_lines = _plan_detail_lines(mode, plan) if preview_plan else []
+    if ext_preview:
+        preview_result = ext_preview["preview_result"] or f"{ext_preview['stage']}结果 · {ext_preview['reason']}"
+        if ext_preview["detail"]:
+            plan_lines.append(ext_preview["detail"])
+        if not has_execution:
+            reason = ext_preview["reason"] or _first_line(str(plan)) or "预览阶段未完成"
+            suggestion = ext_preview["suggestion"] or _suggestion_for(
+                ext_preview["category"], ext_preview["stage"], mode, operation, reason)
+            detail = "\n".join([
+                f"结果：{ext_preview['category']}（{ext_preview['stage']}）",
+                f"预览阶段：{preview_result}",
+                f"执行阶段：{ext_preview['execution_result'] or '未执行（预览阶段未完成）'}",
+                f"建议：{suggestion}",
+            ])
+            return build(ext_preview["stage"], ext_preview["category"], reason, suggestion, detail,
+                         preview_result=preview_result,
+                         execution_result=ext_preview["execution_result"] or "未执行（预览阶段未完成）",
+                         preview_failed=ext_preview["preview_failed"],
+                         execution_failed=ext_preview["execution_failed"],
+                         commit=ext_preview["commit"])
+
+    if has_execution and execution is not None:
+        if isinstance(execution, Exception):
+            text = str(execution).strip()
+            category = RESULT_CONFLICT if isinstance(execution, (MergeConflict, MergePending)) else RESULT_FAILED
+            stage = STAGE_EXECUTE
+            reason = _first_line(text) or text or ("合并冲突" if category == RESULT_CONFLICT else "执行阶段失败")
+            suggestion = _suggestion_for(category, stage, mode, operation, reason)
+            if not preview_result:
+                preview_result = f"预览成功 · {_plan_summary(mode, plan)}" if preview_plan else "预览成功"
+            execution_result = f"{category} · {text}" if text else category
+            conflict_files = ""
+            if category == RESULT_CONFLICT and "合并冲突 · " in text:
+                conflict_files = text.split("合并冲突 · ", 1)[1]
+            lines = [f"结果：{category}（{stage}）", f"预览阶段：{preview_result}", f"执行阶段：{execution_result}"]
+            lines.extend(plan_lines)
+            if conflict_files:
+                lines.append(f"冲突文件：{conflict_files}")
+            lines.append(f"建议：{suggestion}")
+            return build(stage, category, reason, suggestion, "\n".join(lines),
+                         preview_result=preview_result, execution_result=execution_result,
+                         preview_failed=False, execution_failed=True)
+
+        ext_exec = _external_fields(execution)
+        if ext_exec:
+            stage = ext_exec["stage"]
+            category = ext_exec["category"]
+            reason = ext_exec["reason"] or _first_line(str(execution)) or "执行阶段未完成"
+            suggestion = ext_exec["suggestion"] or _suggestion_for(category, stage, mode, operation, reason)
+            if not preview_result:
+                preview_result = f"预览成功 · {_plan_summary(mode, plan)}" if preview_plan else "预览成功"
+            execution_result = ext_exec["execution_result"] or f"{category} · {reason}"
+            lines = [f"结果：{category}（{stage}）", f"预览阶段：{preview_result}", f"执行阶段：{execution_result}"]
+            lines.extend(plan_lines)
+            if ext_exec["detail"]:
+                lines.append(ext_exec["detail"])
+            if ext_exec["commit"]:
+                lines.append(f"提交哈希：{ext_exec['commit']}")
+            lines.append(f"建议：{suggestion}")
+            return build(stage, category, reason, suggestion, "\n".join(lines),
+                         preview_result=preview_result, execution_result=execution_result,
+                         preview_failed=ext_exec["preview_failed"] or (ext_preview or {}).get("preview_failed", False),
+                         execution_failed=ext_exec["execution_failed"], commit=ext_exec["commit"])
+
+        text = str(execution).strip()
+        if not preview_result:
+            preview_result = f"预览成功 · {_plan_summary(mode, plan)}" if preview_plan else "预览成功"
+        if _is_noop_execution(text):
+            category = RESULT_NOOP
+            stage = STAGE_BOTH
+            reason = text or "无需同步"
+            suggestion = _suggestion_for(category, stage, mode, operation, reason)
+            execution_result = text or "无需同步"
+            lines = [f"结果：{category}（{stage}）", f"预览阶段：{preview_result}", f"执行阶段：{execution_result}"]
+            lines.extend(plan_lines)
+            lines.append(f"建议：{suggestion}")
+            return build(stage, category, reason, suggestion, "\n".join(lines),
+                         preview_result=preview_result, execution_result=execution_result)
+        category = RESULT_SUCCESS
+        stage = STAGE_BOTH
+        commit = _commit_from_result(text)
+        reason = text or "执行成功"
+        if preview_plan:
+            info = _plan_summary(mode, plan)
+            if info and info not in reason:
+                reason = f"{reason} · 预览：{info}"
+        suggestion = "无需操作"
+        execution_result = text or "执行成功"
+        lines = [f"结果：{category}（{stage}）", f"预览阶段：{preview_result}", f"执行阶段：{execution_result}"]
+        lines.extend(plan_lines)
+        if commit:
+            lines.append(f"提交哈希：{commit}")
+        lines.append(f"建议：{suggestion}")
+        return build(stage, category, reason, suggestion, "\n".join(lines),
+                     preview_result=preview_result, execution_result=execution_result, commit=commit)
+
+    if has_preview:
+        if ext_preview:
+            reason = ext_preview["reason"] or "预览阶段未完成"
+            suggestion = ext_preview["suggestion"] or _suggestion_for(
+                ext_preview["category"], ext_preview["stage"], mode, operation, reason)
+            detail = ext_preview["detail"] or "\n".join([
+                f"结果：{ext_preview['category']}（{ext_preview['stage']}）",
+                f"预览阶段：{preview_result}",
+                f"执行阶段：未执行",
+                f"建议：{suggestion}",
+            ])
+            return build(ext_preview["stage"], ext_preview["category"], reason, suggestion, detail,
+                         preview_result=preview_result, execution_result="未执行（预览阶段未完成）",
+                         preview_failed=ext_preview["preview_failed"],
+                         execution_failed=ext_preview["execution_failed"],
+                         commit=ext_preview["commit"])
+        summary = _plan_summary(mode, plan) if preview_plan else "预览成功"
+        preview_result = f"预览成功 · {summary}" if preview_plan else "预览成功"
+        if status == "cancelled" and planned:
+            category = RESULT_SKIPPED
+            stage = STAGE_PREVIEW
+            reason = "已取消预览，未执行"
+            suggestion = _suggestion_for(category, stage, mode, operation, message or reason)
+            execution_result = "未执行（已取消预览）"
+            lines = [f"结果：{category}（{stage}）", f"预览阶段：{preview_result}", f"执行阶段：{execution_result}"]
+            lines.extend(plan_lines)
+            if message:
+                lines.append(f"说明：{message}")
+            lines.append(f"建议：{suggestion}")
+            return build(stage, category, reason, suggestion, "\n".join(lines),
+                         preview_result=preview_result, execution_result=execution_result)
+        category = RESULT_NOOP
+        stage = STAGE_PREVIEW
+        reason = _noop_reason(mode, plan) if preview_plan else "无需同步"
+        suggestion = _suggestion_for(category, stage, mode, operation, reason)
+        execution_result = "未执行（无需同步）"
+        lines = [f"结果：{category}（{stage}）", f"预览阶段：{preview_result}", f"执行阶段：{execution_result}"]
+        lines.extend(plan_lines)
+        if status == "cancelled" and message:
+            lines.append(f"说明：{message}")
+        lines.append(f"建议：{suggestion}")
+        return build(stage, category, reason, suggestion, "\n".join(lines),
+                     preview_result=preview_result, execution_result=execution_result)
+
+    reason = "无可展示的预览或执行结果"
+    suggestion = f"查看详情并重新发起「{operation}」"
+    detail = "\n".join([
+        f"结果：{RESULT_NOOP}（{STAGE_PREVIEW}）",
+        f"说明：{reason}",
+        f"建议：{suggestion}",
+    ])
+    return build(STAGE_PREVIEW, RESULT_NOOP, reason, suggestion, detail)
 
 
 def button(label, callback, primary=False):
@@ -86,6 +514,88 @@ def label(text, style="hint"):
     w.setTextFormat(Qt.PlainText)
     w.setObjectName(style)
     return w
+
+
+class SyncResultCenter(QWidget):
+    """主窗口内的同步结果中心：按仓库展示分类、阶段、原因/建议与可展开详情。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.batch = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 6, 0, 0)
+        layout.setSpacing(6)
+        header = QHBoxLayout()
+        self.title_label = label("同步结果中心", "section")
+        self.summary_label = label("尚未执行批量操作")
+        self.summary_label.setWordWrap(True)
+        header.addWidget(self.title_label)
+        header.addWidget(self.summary_label, 1)
+        layout.addLayout(header)
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(5)
+        self.tree.setHeaderLabels(["仓库", "分类", "阶段", "原因", "建议"])
+        self.tree.setRootIsDecorated(True)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tree.setWordWrap(True)
+        header_view = self.tree.header()
+        header_view.setSectionResizeMode(0, QHeaderView.Interactive)
+        self.tree.setColumnWidth(0, 170)
+        header_view.setSectionResizeMode(1, QHeaderView.Interactive)
+        self.tree.setColumnWidth(1, 78)
+        header_view.setSectionResizeMode(2, QHeaderView.Interactive)
+        self.tree.setColumnWidth(2, 132)
+        header_view.setSectionResizeMode(3, QHeaderView.Stretch)
+        header_view.setSectionResizeMode(4, QHeaderView.Interactive)
+        self.tree.setColumnWidth(4, 200)
+        self.tree.setMinimumHeight(96)
+        self.tree.setMaximumHeight(230)
+        layout.addWidget(self.tree)
+        self.set_batch(None)
+
+    def _add_placeholder(self, title, hint):
+        item = QTreeWidgetItem([title, "", "", hint, ""])
+        item.setToolTip(3, hint)
+        self.tree.addTopLevelItem(item)
+
+    def set_batch(self, batch):
+        self.batch = batch
+        self.tree.clear()
+        if batch is None:
+            self.summary_label.setText("尚未执行批量操作")
+            self._add_placeholder("暂无同步结果", "批量操作结束后将在此按仓库展示成功、无需同步、跳过、冲突与失败结果")
+            return
+        self.summary_label.setText(batch.summary_text())
+        if not batch.items:
+            self._add_placeholder("（空批次）", batch.message or "本批没有仓库")
+            return
+        colors = {
+            RESULT_SUCCESS: Qt.darkGreen,
+            RESULT_SKIPPED: Qt.darkYellow,
+            RESULT_CONFLICT: Qt.darkRed,
+            RESULT_FAILED: Qt.darkRed,
+            RESULT_NOOP: Qt.darkGray,
+        }
+        for result in batch.items:
+            item = QTreeWidgetItem([
+                result.name, result.category, result.stage, result.reason, result.suggestion,
+            ])
+            item.setData(0, Qt.UserRole, result)
+            item.setToolTip(0, str(result.path))
+            item.setToolTip(3, result.reason)
+            item.setToolTip(4, result.suggestion)
+            color = colors.get(result.category)
+            if color is not None:
+                item.setForeground(1, color)
+            detail_text = result.detail or "无"
+            detail = QTreeWidgetItem([f"详情：{detail_text}", "", "", "", ""])
+            detail.setToolTip(0, detail_text)
+            detail.setFirstColumnSpanned(True)
+            item.addChild(detail)
+            self.tree.addTopLevelItem(item)
+            item.setExpanded(result.category not in (RESULT_SUCCESS, RESULT_NOOP))
 
 
 class Worker(QThread):
@@ -154,6 +664,10 @@ class Window(QMainWindow):
         self.catalog_overrides = {}
         self.row_states = {}
         self.events = {}
+        self.preview_events = {}
+        self.result_mode = None
+        self.batch_target = None
+        self.batch_result = None
         self.panel = QWidget()
         self.setCentralWidget(self.panel)
         layout = QVBoxLayout(self.panel)
@@ -240,6 +754,8 @@ class Window(QMainWindow):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_row_context_menu)
         layout.addWidget(self.table, 3)
+        self.result_center = SyncResultCenter()
+        layout.addWidget(self.result_center)
         self.details = QTextEdit()
         self.details.setReadOnly(True)
         layout.addWidget(label("保存当前快照仅在本地提交；一键同步仅整合已提交内容与远端并推送，展开右侧可一键提交本地快照并同步。一键拉取只在本地提交快照和合并。"))
@@ -897,9 +1413,13 @@ class Window(QMainWindow):
         self.details.insertPlainText(text + "\n")
         self.details.ensureCursorVisible()
 
-    def start(self, title, task, total=0, after=None):
+    def start(self, title, task, total=0, after=None, preview_events=None,
+              result_mode=None, batch_target=None):
         self.title = title
         self.events = {}
+        self.preview_events = dict(preview_events or {})
+        self.result_mode = result_mode
+        self.batch_target = batch_target
         self.after = after
         self.summary.setText(title + "…")
         self.set_busy(True)
@@ -1002,6 +1522,58 @@ class Window(QMainWindow):
         self.progress.setValue(len(self.events))
         self.summary.setText(f"{self.title} · 已处理 {len(self.events)} 个")
 
+    def batch_counts(self):
+        preview_failed = sum(isinstance(v, Exception) for v in self.preview_events.values())
+        execution_failed = sum(isinstance(v, Exception) for v in self.events.values())
+        total = len(set(self.events) | set(self.preview_events)) if self.preview_events else len(self.events)
+        return total, preview_failed, execution_failed
+
+    def _publish_batch_result(self, batch):
+        self.batch_result = batch
+        self.result_center.set_batch(batch)
+
+    def update_batch_item(self, item):
+        if self.batch_result is None:
+            batch = BatchResult(operation=item.operation, mode=item.mode, root=self.root)
+            batch.replace_item(item)
+            self._publish_batch_result(batch)
+            return batch
+        self.batch_result.replace_item(item)
+        self.result_center.set_batch(self.batch_result)
+        return self.batch_result
+
+    def _build_batch_result(self, mode, preview_events=None, execution_events=None, *,
+                            status="completed", message="", planned_paths=None):
+        preview_events = dict(preview_events or {})
+        execution_events = dict(execution_events or {})
+        planned = set(planned_paths or ())
+        paths = list(dict.fromkeys([*preview_events, *execution_events]))
+        items = []
+        for path in paths:
+            items.append(_make_repo_result(
+                self.name(path), path, mode,
+                preview_events.get(path), has_preview=path in preview_events,
+                execution=execution_events.get(path), has_execution=path in execution_events,
+                status=status, message=message, planned=path in planned))
+        items.sort(key=lambda item: (
+            RESULT_CATEGORIES.index(item.category) if item.category in RESULT_CATEGORIES else 99,
+            item.name, str(item.path)))
+        return BatchResult(operation=MODE_OPERATIONS.get(mode, mode), mode=mode,
+                           status=status, message=message, items=items, root=self.root)
+
+    def _finish_preview_only_result(self, mode, batch_target, *, status, message, planned_paths=None):
+        batch = self._build_batch_result(
+            mode, dict(self.events), {}, status=status, message=message, planned_paths=planned_paths)
+        if batch_target is not None:
+            if status == "cancelled":
+                return
+            for item in batch.items:
+                batch_target.replace_item(item)
+            self.batch_result = batch_target
+            self.result_center.set_batch(batch_target)
+            return
+        self._publish_batch_result(batch)
+
     def finish(self):
         error = self.worker.error
         self.worker.deleteLater()
@@ -1014,9 +1586,22 @@ class Window(QMainWindow):
             self.log(f"{self.title}未完成 · {error}")
             self.warn(error)
             return
-        failed = sum(isinstance(v, Exception) for v in self.events.values())
-        if self.events or self.title == "扫描":
-            self.log(f"{self.title}结束 · 共 {len(self.events)} 个仓库，未完成 {failed} 个")
+        total, preview_failed, execution_failed = self.batch_counts()
+        failed = preview_failed + execution_failed
+        if self.events or self.preview_events or self.title == "扫描":
+            note = (f"（预览失败 {preview_failed} 个，执行失败 {execution_failed} 个）"
+                    if self.preview_events and failed else "")
+            self.log(f"{self.title}结束 · 共 {total} 个仓库，未完成 {failed} 个{note}")
+        if self.result_mode and self.title not in PREVIEW_MODES:
+            batch = self._build_batch_result(
+                self.result_mode, self.preview_events, self.events, status="completed")
+            if self.batch_target is not None:
+                for item in batch.items:
+                    self.batch_target.replace_item(item)
+                self.batch_result = self.batch_target
+                self.result_center.set_batch(self.batch_target)
+            else:
+                self._publish_batch_result(batch)
         if self.after:
             self.after()
 
@@ -1030,6 +1615,9 @@ class Window(QMainWindow):
             return
         self.root = Path(raw).resolve()
         self.settings.setValue("root", str(self.root))
+        if self.batch_result is not None and self.batch_result.root != self.root:
+            self.batch_result = None
+            self.result_center.set_batch(None)
         self.ignored = {Path(p) for p in json.loads(self.settings.value(self.ignored_key(), "[]"))}
         self.extras = {Path(p) for p in json.loads(self.settings.value(self.extra_key(), "[]"))
                        if not Path(p).is_relative_to(self.root) and not self.root.is_relative_to(Path(p))}
@@ -1281,24 +1869,25 @@ class Window(QMainWindow):
         self.start("恢复", lambda emit: catalog.restore(self.root, book, keys, emit, target_overrides=target_overrides),
                    len(keys), restored)
 
-    def operate(self, title, fn, paths=None, identities=None):
+    def operate(self, title, fn, paths=None, identities=None, preview_events=None,
+                result_mode=None, batch_target=None):
         paths = self.selected() if paths is None else paths
+        if result_mode is None:
+            result_mode = PREVIEW_MODES.get(title)
         if not paths:
+            if result_mode in MODE_OPERATIONS and batch_target is None:
+                self._publish_batch_result(BatchResult(
+                    operation=MODE_OPERATIONS[result_mode], mode=result_mode, status="empty",
+                    message="未选择可操作的仓库，未执行", root=self.root))
             self.warn("请扫描目录并勾选可操作的仓库")
             return
         children = [*self.boundaries, *self.worktrees]
         repos = self.repos.copy()
         if identities is None:
             identities = {p: self.accounts.identity(p, repos[p].url) for p in paths}
-        preview_modes = {
-            "快照预览": "snapshot",
-            "预览": "push",
-            "同步预览": "sync",
-            "同步快照预览": "sync_snapshot",
-        }
-        is_preview = title in preview_modes
+        is_preview = title in PREVIEW_MODES
         local_only = title in ("快照预览", "保存快照")
-        preview_failures = sum(isinstance(v, Exception) for v in self.events.values()) if title == "同步" else 0
+        preview_events = dict(preview_events or {})
         unchanged = {"已是最新", "空仓库，无需同步"}
 
         def refresh_repo(path):
@@ -1330,14 +1919,17 @@ class Window(QMainWindow):
         def done():
             self.repos.update(repos)
             if is_preview:
-                self.approve(identities, mode=preview_modes[title])
+                self.approve(identities, mode=PREVIEW_MODES[title], batch_target=batch_target)
             elif title in ("拉取", "同步"):
-                if preview_failures:
-                    failed = sum(isinstance(v, Exception) for v in self.events.values())
-                    self.log(f"本次同步共 {preview_failures + failed} 个仓库未完成"
-                             f"（预览失败 {preview_failures} 个，执行失败 {failed} 个）")
+                if title == "同步":
+                    _, preview_failed, execution_failed = self.batch_counts()
+                    total_failed = preview_failed + execution_failed
+                    if total_failed:
+                        self.log(f"本次同步共 {total_failed} 个仓库未完成"
+                                 f"（预览失败 {preview_failed} 个，执行失败 {execution_failed} 个）")
                 self.report_conflicts()
-        self.start(title, task, len(paths), done)
+        self.start(title, task, len(paths), done, preview_events=preview_events,
+                   result_mode=result_mode, batch_target=batch_target)
 
     def report_conflicts(self):
         conflicts = []
@@ -1437,38 +2029,40 @@ class Window(QMainWindow):
     def open_sync_menu(self):
         self.sync_menu.exec(self.sync_button.mapToGlobal(self.sync_button.rect().bottomLeft()))
 
+    def operate_mode(self, mode, paths=None, batch_target=None):
+        if mode not in MODE_PREVIEW_TITLES:
+            raise Stop(f"不支持的操作模式 · {mode}")
+        self.operate(MODE_PREVIEW_TITLES[mode], PREVIEW_ACTIONS[mode], paths=paths,
+                     result_mode=mode, batch_target=batch_target)
+
     def snapshot_only(self):
-        self.operate("快照预览", preview_snapshot)
+        self.operate_mode("snapshot")
 
     def snapshot_single(self, path):
         if self.worker or self.download_worker:
             return self.warn("任务仍在执行，请等待结束后再操作")
         if not self.root or path not in self.repos:
             return self.warn("该仓库当前未就绪，请先处理状态或重新扫描")
-        self.operate("快照预览", preview_snapshot, paths=[path])
+        self.operate_mode("snapshot", paths=[path])
 
     def download(self):
         self.operate("拉取", pull)
 
     def prepare(self):
-        self.operate("预览", preview)
+        self.operate_mode("push")
 
     def synchronize(self):
-        self.operate("同步预览", lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=False))
+        self.operate_mode("sync")
 
     def synchronize_with_snapshot(self):
-        self.operate("同步快照预览", lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=True))
+        self.operate_mode("sync_snapshot")
 
     def sync_with_snapshot_single(self, path):
         if self.worker or self.download_worker:
             return self.warn("任务仍在执行，请等待结束后再操作")
         if not self.root or path not in self.repos:
             return self.warn("该仓库当前未就绪，请先处理状态或重新扫描")
-        self.operate(
-            "同步快照预览",
-            lambda r, c, k: preview(r, c, k, sync=True, take_snapshot=True),
-            paths=[path],
-        )
+        self.operate_mode("sync_snapshot", paths=[path])
 
     def rule_targets(self):
         if not self.root:
@@ -1598,7 +2192,7 @@ class Window(QMainWindow):
 
         self.single("规则同步预览", prepare_plan, on_preview)
 
-    def approve(self, identities, *, mode="push"):
+    def approve(self, identities, *, mode="push", batch_target=None):
         def preview_order(item):
             path, plan = item
             if isinstance(plan, Exception):
@@ -1628,17 +2222,27 @@ class Window(QMainWindow):
                     plans[path] = plan
             if not plans:
                 self.log("没有可保存的本地改动。\n" + "\n".join(lines))
+                preview_failed = sum(isinstance(v, Exception) for v in self.events.values())
+                if preview_failed:
+                    self.log(f"本批共 {len(self.events)} 个仓库，未完成 {preview_failed} 个"
+                             f"（预览失败 {preview_failed} 个，执行失败 0 个）")
+                self._finish_preview_only_result(
+                    "snapshot", batch_target, status="completed", message="没有可保存的本地改动")
                 return
-            hint = ("请核对新增、修改与删除。常见产物目录、Git 忽略项和受保护文件默认不列出。"
+            hint = ("请核对新增、修改与删除。常见产物目录、Git 忽略项和受保护文件不会提交，预览中列为跳过项。"
                     "确认后仅提交到本地当前分支，不拉取也不推送。取消不会生成提交。")
             message = confirm(self, f"确认保存快照 {len(plans)} 个仓库", hint,
                               "\n".join(lines), "确认保存快照", True,
                               default_message=datetime.now().strftime("本地快照 %Y-%m-%d %H:%M"))
             if message:
                 self.operate("保存快照", lambda r, c, k: save_snapshot(plans[r.path], c, k, message),
-                             list(plans), identities)
+                             list(plans), identities, preview_events=dict(self.events),
+                             result_mode="snapshot", batch_target=batch_target)
             else:
                 self.log("已取消保存快照，未生成本地提交")
+                self._finish_preview_only_result(
+                    "snapshot", batch_target, status="cancelled",
+                    message="已取消保存快照，未生成本地提交", planned_paths=set(plans))
             return
         sync = mode in ("sync", "sync_snapshot")
         take_snapshot = mode != "sync"
@@ -1664,22 +2268,39 @@ class Window(QMainWindow):
         if not plans:
             if mode == "sync" and any(not isinstance(p, Exception) and p.dirty for p in self.events.values()):
                 self.log("没有可同步的已提交内容（工作区有未保存改动，未自动提交）。\n" + "\n".join(lines))
+                message = "没有可同步的已提交内容（工作区有未保存改动，未自动提交）"
             else:
                 self.log(f"没有可{operation}的内容。\n" + "\n".join(lines))
+                message = f"没有可{operation}的内容"
+            preview_failed = sum(isinstance(v, Exception) for v in self.events.values())
+            if preview_failed:
+                if sync:
+                    self.log(f"本次同步共 {preview_failed} 个仓库未完成"
+                             f"（预览失败 {preview_failed} 个，执行失败 0 个）")
+                else:
+                    self.log(f"本批共 {len(self.events)} 个仓库，未完成 {preview_failed} 个"
+                             f"（预览失败 {preview_failed} 个，执行失败 0 个）")
+            self._finish_preview_only_result(
+                mode, batch_target, status="completed", message=message)
             return
         if mode == "sync":
             hint = "确认后按需合并远端并推送已有提交，不自动提交未保存的本地改动。冲突仓库暂停，其他仓库继续。"
         elif mode == "sync_snapshot":
             hint = "确认后逐仓提交本地改动、合并远端并按需推送。冲突仓库暂停，其他仓库继续。已有提交会随历史推送。"
         else:
-            hint = "请核对新增、修改与删除。常见产物目录和 Git 忽略项默认不列出。已有提交将原样推送，包含其中已提交的大文件。取消不会提交或推送。"
+            hint = "请核对新增、修改与删除。常见产物目录和 Git 忽略项不会提交，预览中列为跳过项。已有提交将原样推送，包含其中已提交的大文件。取消不会提交或推送。"
         message = confirm(self, f"确认{operation} {len(plans)} 个仓库", hint,
             "\n".join(lines), "确认同步" if sync else "确认提交并推送", any(p.changes for p in plans.values()))
         if message:
             self.operate(operation, lambda r, c, k: publish(plans[r.path], c, k, message, sync=sync, take_snapshot=take_snapshot),
-                         list(plans), identities)
+                         list(plans), identities, preview_events=dict(self.events),
+                         result_mode=mode, batch_target=batch_target)
         else:
-            self.log("已取消同步，未提交、合并或推送" if sync else "已取消提交和推送")
+            cancel_message = "已取消同步，未提交、合并或推送" if sync else "已取消提交和推送"
+            self.log(cancel_message)
+            self._finish_preview_only_result(
+                mode, batch_target, status="cancelled",
+                message=cancel_message, planned_paths=set(plans))
 
     def single(self, title, fn, done):
         values = []

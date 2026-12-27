@@ -281,7 +281,10 @@ class Local(unittest.TestCase):
         self.send(p / "child")
         plan = preview(inspect(p), repos)
         self.assertEqual({n for n, _ in plan.changes}, {".gitignore", "a.txt", "-[x]' 空格"})
-        self.assertEqual(len(plan.skipped), 7)
+        skipped = dict(plan.skipped)
+        self.assertEqual(len(skipped), 9)
+        self.assertEqual(skipped["ignore"], "Git 忽略")
+        self.assertEqual(skipped["bin/"], "构建产物或压缩包")
         self.assertFalse(run(p, "ls-files"))
         publish(plan, repos, "", "第一次")
         self.assertEqual(run(p, "ls-files", "-z").count("\0"), 3)
@@ -309,7 +312,8 @@ class Local(unittest.TestCase):
         (self.a / "secret.png").write_bytes(png + b"-----BEGIN OPENSSH PRIVATE KEY-----")
         plan = preview(inspect(self.a), [])
         self.assertEqual(dict(plan.changes), {name: "新增", "landing.WEBP": "新增"})
-        self.assertEqual(dict(plan.skipped), {"font.otf": "疑似二进制", "secret.png": "私钥内容"})
+        self.assertEqual(dict(plan.skipped), {
+            "font.otf": "疑似二进制", "secret.png": "私钥内容", "ignored.png": "Git 忽略"})
         publish(plan, [], "", "图片资源")
         run(self.base, "clone", "origin.git", str(self.b))
         self.assertEqual((self.b / name).read_bytes(), png)
@@ -332,6 +336,78 @@ class Local(unittest.TestCase):
             stream.write(b"x")
         self.assertEqual(reason(self.a, image.name, False, ""), "超过 10 MiB")
 
+    def test_size_limit_and_image_filters(self):
+        from relay import reason
+        limit = 10 * 1024 * 1024
+        exact = self.a / "exact.txt"
+        with exact.open("wb") as stream:
+            stream.write(b"a" * 8192)
+            stream.truncate(limit)
+        self.assertEqual(reason(self.a, exact.name, False, ""), "")
+        with exact.open("ab") as stream:
+            stream.write(b"x")
+        self.assertEqual(reason(self.a, exact.name, False, ""), "超过 10 MiB")
+        exact.unlink()
+
+        binary_png = self.a / "二进制.PNG"
+        binary_png.write_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+        self.assertEqual(reason(self.a, binary_png.name, False, ""), "")
+        self.assertIn("密钥", reason(self.a, binary_png.name, False, str(binary_png)))
+        binary_png.write_bytes(binary_png.read_bytes() + b"-----BEGIN OPENSSH PRIVATE KEY-----")
+        self.assertEqual(reason(self.a, binary_png.name, False, ""), "私钥内容")
+        binary_png.unlink()
+
+        build_png = self.a / "build" / "图标.webp"
+        build_png.parent.mkdir()
+        build_png.write_bytes(b"RIFF\0\0\0\0WEBP")
+        self.assertEqual(reason(self.a, "build/图标.webp", False, ""), "构建产物或压缩包")
+        run(self.a, "add", "build/图标.webp")
+        staged_tree = run(self.a, "write-tree")
+        with self.assertRaisesRegex(Stop, "排除项"):
+            preview_snapshot(inspect(self.a), [])
+        self.assertEqual(run(self.a, "write-tree"), staged_tree)
+        self.assertEqual(run(self.a, "rev-parse", ":build/图标.webp"),
+                         run(self.a, "hash-object", "build/图标.webp"))
+        run(self.a, "reset", "--", "build/图标.webp")
+
+        (self.a / "a.txt").write_text("v2")
+        self.send(self.a)
+        before = inspect(self.a).head
+        (self.a / "a.txt").write_text("partial")
+        run(self.a, "add", "a.txt")
+        (self.a / "a.txt").write_text("partial-more")
+        staged_tree = run(self.a, "write-tree")
+        with self.assertRaisesRegex(Stop, "部分暂存"):
+            preview_snapshot(inspect(self.a), [])
+        with self.assertRaisesRegex(Stop, "部分暂存"):
+            preview(inspect(self.a), [])
+        self.assertEqual(run(self.a, "write-tree"), staged_tree)
+        self.assertEqual(inspect(self.a).head, before)
+        self.assertEqual(run(self.a, "show", ":a.txt"), "partial")
+
+    def test_preview_lists_omitted_ignored_and_build_paths(self):
+        self.pair()
+        (self.a / "docs").mkdir()
+        (self.a / "docs" / "base.txt").write_text("base")
+        self.send(self.a)
+        (self.a / ".gitignore").write_text("ignored.txt\nlogs/\nchild/\n")
+        (self.a / "ignored.txt").write_text("secret")
+        (self.a / "logs").mkdir()
+        (self.a / "logs" / "a.log").write_text("log")
+        (self.a / "build").mkdir()
+        (self.a / "build" / "out.txt").write_text("out")
+        (self.a / "new.txt").write_text("normal")
+        (self.a / "docs" / "new.txt").write_text("normal")
+        self.init(self.a / "child", "child.git")
+        plan = preview(inspect(self.a), scan(self.a)[0])
+        skipped = dict(plan.skipped)
+        self.assertIn(("ignored.txt", "Git 忽略"), plan.skipped)
+        self.assertIn(("logs/", "Git 忽略"), plan.skipped)
+        self.assertIn(("build/", "构建产物或压缩包"), plan.skipped)
+        self.assertNotIn("child/", skipped)
+        self.assertEqual(set(dict(plan.changes)), {".gitignore", "new.txt", "docs/new.txt"})
+        self.assertEqual(plan.changes, tuple(sorted(plan.changes)))
+
     def test_code_new_top_level_directories(self):
         self.pair()
         (self.b / "已有 [a]").mkdir()
@@ -353,6 +429,15 @@ class Local(unittest.TestCase):
             plan = preview(original, [])
             self.assertEqual(set(dict(plan.changes)), {"已有 [a]/new", "note"})
             self.assertIn("新项目/", dict(plan.skipped))
+            (self.b / "新忽略").mkdir()
+            (self.b / "新忽略" / "inside.txt").write_text("ignored")
+            (self.b / "build").mkdir()
+            (self.b / "build" / "out.txt").write_text("build")
+            (self.b / ".git/info/exclude").write_text("新忽略/\n")
+            plan = preview(original, [])
+            self.assertIn(("新忽略/", "Git 忽略"), plan.skipped)
+            self.assertIn(("build/", "构建产物或压缩包"), plan.skipped)
+            self.assertNotIn(("新忽略/inside.txt", "Git 忽略"), plan.skipped)
             publish(plan, [], "", "root")
             self.assertFalse(run(self.base / "origin.git", "ls-tree", "main", "新项目"))
             repo = inspect(self.b)
