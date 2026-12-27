@@ -1245,6 +1245,11 @@ def commit_snapshot(plan, index, message):
     return head
 
 
+def large_file_details(report):
+    return "\n".join([str(report.repo_path), *(
+        f"提交 {item.commit} · {item.path!r} · {item.size_text}" for item in report.items)])
+
+
 def publish(plan, children, key, message, *, sync=False, take_snapshot=True):
     repo = plan.repo
     path = repo.path
@@ -1285,6 +1290,10 @@ def publish(plan, children, key, message, *, sync=False, take_snapshot=True):
     try:
         ref = "refs/heads/" + repo.target
         if head != plan.upstream:
+            from large_files import check_committed_large_files
+            report = check_committed_large_files(replace(repo, head=head), plan.upstream)
+            if report.has_issues:
+                raise Stop(f"推送前复核发现超过 10 MiB 的文件，未推送\n{large_file_details(report)}\n{report.advice}")
             run(path, "push", "--no-follow-tags", "--recurse-submodules=no",
                 repo.remote, f"{head}:{ref}", key=key)
         tip = run(path, "ls-remote", "--refs", repo.remote, ref, key=key).split()

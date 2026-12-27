@@ -2322,6 +2322,108 @@ class Desktop(unittest.TestCase):
             " · 冲突 0 个 · 失败 0 个 · 共 0 个仓库 · 预览失败 0 个 · 执行失败 0 个",
         )
 
+    def commit_large(self, path, name, size=10485761):
+        (path / name).write_bytes(b"x" * size)
+        run(path, "add", name)
+        run(path, "commit", "-m", name)
+        return run(path, "rev-parse", "HEAD")
+
+    def test_large_history_pause_and_cancel(self):
+        first = self.commit_large(self.p, "中文 文件.bin")
+        second = self.commit_large(self.p, "图片.png")
+        run(self.p, "rm", "中文 文件.bin", "图片.png")
+        run(self.p, "commit", "-m", "删除")
+        head = run(self.p, "rev-parse", "HEAD")
+        ok = self.batch_repo(self.base, self.root, "正常")
+        (ok / "file").write_text("ok")
+        self.w.rescan()
+        self.wait()
+        for answer in (None, "确认"):
+            with patch("app.confirm", return_value=answer) as dlg:
+                self.w.operate_mode("push", [self.p, ok])
+                self.wait()
+            self.assertIn("确认推送 1 个仓库", dlg.call_args.args[1])
+            self.assertIn("不会自动改写历史", dlg.call_args.args[2])
+            for text in (dlg.call_args.args[3], self._tree_detail(self.p), self.w.details.toPlainText()):
+                for token in ("项目一", first, second, "中文 文件.bin", "图片.png", "10,485,761 字节", "Git LFS"):
+                    self.assertIn(token, text)
+            batch = self.w.batch_result
+            self.assertEqual((batch.get_item(self.p).category, batch.get_item(self.p).stage), ("跳过", "预览阶段"))
+            self.assertEqual((batch.preview_failed, batch.execution_failed), (0, 0))
+            self.assertEqual(run(self.p, "rev-parse", "HEAD"), head)
+            self.assertFalse(run(self.p, "ls-remote", "origin", "refs/heads/main"))
+            if not answer:
+                self.assertEqual(batch.status, "cancelled")
+                self.assertFalse(app.inspect(ok).head)
+        self.assertEqual(batch.get_item(ok).category, "成功")
+        self.assertEqual(run(self.base / "正常.git", "show", "main:file"), "ok")
+
+    def test_large_increment_modes_and_snapshot(self):
+        self.commit_large(self.p, "已有.bin")
+        run(self.p, "push", "origin", "main")
+        exact = self.commit_large(self.p, "边界.bin", 10485760)
+        self.w.rescan()
+        self.wait()
+        with patch("app.confirm", return_value="确认"):
+            self.w.operate_mode("sync", [self.p])
+            self.wait()
+        self.assertEqual(run(self.base / "remote", "rev-parse", "main"), exact)
+        head = self.commit_large(self.p, "边界.bin")
+        self.w.rescan()
+        self.wait()
+        for mode in ("push", "sync", "sync_snapshot"):
+            with patch("app.confirm") as dlg:
+                self.w.operate_mode(mode, [self.p])
+                self.wait()
+                dlg.assert_not_called()
+            self.assertEqual(self.w.batch_result.counts["跳过"], 1)
+            self.assertIn(head, self._tree_detail(self.p))
+            self.assertNotIn("已有.bin", self._tree_detail(self.p))
+            self.assertEqual(app.inspect(self.p).head, head)
+        (self.p / "未提交.bin").write_bytes(b"x" * 10485761)
+        with patch("large_files.check_committed_large_files") as check, patch("app.confirm", return_value="保存"):
+            self.w.operate_mode("snapshot", [self.p])
+            self.wait()
+            check.assert_not_called()
+        self.assertEqual(run(self.p, "show", "HEAD:source"), "source")
+        self.assertFalse(run(self.p, "ls-tree", "HEAD", "未提交.bin"))
+        self.assertEqual(run(self.base / "remote", "rev-parse", "main"), exact)
+
+    def test_large_check_failure_retry_pauses(self):
+        head = self.commit_large(self.p, "超限.bin")
+        self.w.rescan()
+        self.wait()
+        with patch("large_files.check_committed_large_files", side_effect=app.Stop("已提交大文件检查失败")):
+            self.w.operate_mode("push", [self.p])
+            self.wait()
+        batch = self.w.batch_result
+        self.assertEqual(batch.preview_failed, 1)
+        with patch("app.confirm") as dlg:
+            self.w.retry_failed_item(self.p)
+            self.wait()
+            dlg.assert_not_called()
+        self.assertEqual(batch.counts["跳过"], 1)
+        self.assertIn(head, self._tree_detail(self.p))
+        self.assertFalse(self.w.result_center.retry_failed_button.isEnabled())
+        self.assertFalse(run(self.p, "ls-remote", "origin", "refs/heads/main"))
+
+    def test_large_recheck_after_snapshot(self):
+        def check(repo, upstream):
+            self.assertEqual(upstream, "")
+            items = () if not repo.head else (
+                app.large_files.LargeFile(repo.path, repo.head, "新文件.bin", 10485761),)
+            return app.large_files.LargeFileReport(repo.path, items)
+
+        with patch("large_files.check_committed_large_files", side_effect=check), patch("app.confirm", return_value="提交"):
+            self.w.operate_mode("sync_snapshot", [self.p])
+            self.wait()
+        head = run(self.p, "rev-parse", "HEAD")
+        result = self.w.batch_result.get_item(self.p)
+        self.assertEqual((result.category, result.stage), ("失败", "执行阶段"))
+        for token in (head, "已保留", "新文件.bin", "10,485,761 字节", "Git LFS"):
+            self.assertIn(token, self._tree_detail(self.p))
+        self.assertFalse(run(self.p, "ls-remote", "origin", "refs/heads/main"))
+
     def test_retry_mixed_batch_only_retries_failed(self):
         case = self.base / "retry-mixed-case"
         root = case / "代码"
@@ -2350,6 +2452,8 @@ class Desktop(unittest.TestCase):
         run(peer, "push", "origin", "main")
         (conflict / "base.txt").write_text("local", encoding="utf-8")
         run(conflict, "commit", "-am", "local")
+        paused = self.batch_repo(case, root, "暂停 仓")
+        self.commit_large(paused, "历史.bin")
         self.open_workspace(root)
 
         def mutate():
@@ -2364,8 +2468,10 @@ class Desktop(unittest.TestCase):
         conflict_dlg.accept()
         batch = self.w.batch_result
         self.assertEqual((batch.mode, batch.status), ("sync_snapshot", "completed"))
-        self.assertEqual(batch.total, 5)
-        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 1, "跳过": 0, "冲突": 1, "失败": 2})
+        self.assertEqual(batch.total, 6)
+        self.assertIn("本次同步共 4 个仓库未完成（预览失败 1 个，执行失败 2 个）（大文件暂停 1 个）",
+                      self.w.details.toPlainText())
+        self.assertEqual(batch.counts, {"成功": 1, "无需同步": 1, "跳过": 1, "冲突": 1, "失败": 2})
         self.assertEqual((batch.preview_failed, batch.execution_failed), (1, 2))
         self.assertEqual((batch.get_item(bad).category, batch.get_item(bad).stage), ("失败", "预览阶段"))
         self.assertEqual((batch.get_item(fail).category, batch.get_item(fail).stage), ("失败", "执行阶段"))
@@ -2411,17 +2517,19 @@ class Desktop(unittest.TestCase):
         preview_text = dlg.call_args.args[3]
         self.assertIn("预览失败 仓", preview_text)
         self.assertIn("执行失败 仓", preview_text)
+        self.assertNotIn("暂停 仓", preview_text)
+        self.assertIsNone(tree.itemWidget(self.result_item(paused), 5))
         self.assertNotIn("正常 仓", preview_text)
         self.assertNotIn("已最新 仓", preview_text)
         self.assertNotIn("冲突 仓", preview_text)
         self.assertIs(self.w.batch_result, batch)
-        self.assertEqual(batch.total, 5)
-        self.assertEqual(batch.counts, {"成功": 3, "无需同步": 1, "跳过": 0, "冲突": 1, "失败": 0})
+        self.assertEqual(batch.total, 6)
+        self.assertEqual(batch.counts, {"成功": 3, "无需同步": 1, "跳过": 1, "冲突": 1, "失败": 0})
         self.assertEqual((batch.preview_failed, batch.execution_failed), (0, 1))
         self.assertEqual(
             self.w.result_center.summary_label.text(),
-            "一键提交本地快照并同步 · 成功 3 个 · 无需同步 1 个 · 跳过 0 个 · 冲突 1 个 · 失败 0 个"
-            " · 共 5 个仓库 · 预览失败 0 个 · 执行失败 1 个",
+            "一键提交本地快照并同步 · 成功 3 个 · 无需同步 1 个 · 跳过 1 个 · 冲突 1 个 · 失败 0 个"
+            " · 共 6 个仓库 · 预览失败 0 个 · 执行失败 1 个",
         )
         self.assertEqual(batch.get_item(bad).category, "成功")
         self.assertEqual(batch.get_item(fail).category, "成功")
