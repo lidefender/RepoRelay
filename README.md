@@ -6,6 +6,7 @@
 
 - **Windows 免安装绿色包**：在 GitHub Releases 下载 `RepoRelay-win64.zip`，解压到可写目录后双击 `syntecRepoRelay.exe`（仍需本机已安装 Git 与 OpenSSH；`0.13.1` 及更早版本因主程序改名需手动下载解压一次）。软件启动时自动后台检查更新，也可通过菜单栏 **帮助 → 检查更新…** 一键下载校验并自动替换重启；检测到新版本时顶部也会出现更新入口。
 - **源码运行**：需要 Git、OpenSSH 和 64 位 Python 3.10～3.14。Windows 安装 Python 时保留 `py` 启动器。macOS 使用自行安装的 Python 3。首次启动联网安装 PySide6 Essentials，虚拟环境位于用户目录的 `.venvs/reporelay`，不写入工作区。
+- **macOS 更新方式**：macOS 当前仅运行源码，无需打包或在线更新；更新源码请使用 Git。Windows 绿色包继续保留启动时检查及菜单内在线更新能力。
 
 - Windows 解压后双击 [启动.cmd](启动.cmd)，或在命令提示符运行 `启动.cmd "D:\code"`。
 - macOS 双击 [启动.command](启动.command)，或在终端运行 `zsh 启动.command "$HOME/Documents/code"`。如果系统的 python3 过旧，请先用新版 Python 创建上述虚拟环境。
@@ -52,6 +53,7 @@
 - 点某一行的 **忽略**，该项目从主列表隐藏，不参与批量同步、清单导出、缺失仓库恢复或扫描补录。点 **已忽略**，勾选项目后点 **恢复显示**。已存在的仓库重新列出，缺失项目恢复到待克隆列表，不会自动克隆。
 - 通过菜单栏 **仓库 → 新增其他目录项目…** 可把主工作目录之外的独立仓库或普通项目目录加入当前列表一起同步；外部项目按本机工作目录记忆，列表右侧提供 **移除**（仅从列表移除，保留磁盘文件和 Git 历史）。若工作区已启用 `github-仓库地址.json` 且该外部项目为标准 GitHub 仓库，扫描或发布时会自动以 `locations: "external"` 登记到清单；与工作目录**同盘符**时自动记录相对路径（如 `../myagent`），跨盘符时仅登记仓库。在另一台电脑首次恢复缺失的外部项目时，可选**遵循相对位置**或**手动指定位置**。导出旧版分支清单 `repos.json` 时仍仅导出工作目录内的仓库。
 - 忽略按本机工作目录和项目位置记忆，重启后仍生效。操作保留文件、Git 跟踪状态、`.gitignore` 和已有地址记录。隐藏一个项目不影响其他独立子仓库，父仓仍会检查与隐藏仓库的路径重叠。
+- **0.24.0 P0 目标行为（并行开发中，最终以集成实现为准）**：同步结果中心按仓库区分成功、无需同步、跳过、冲突和失败，区分预览与执行，提供中文原因、建议、详情及准确总数；支持单仓重试和仅重试失败仓库，保留原操作模式，重试前重新读取状态、预览并确认，只处理所选失败仓库，不重复处理成功/无需同步仓库，不自动重试未解决冲突，并防止重复提交或推送；推送前检查将推送的提交历史（含中途添加后删除的大文件及首次推送），超过 10 MiB 时提示仓库、提交、文件路径、大小与建议，确认前暂停该仓、其他仓库继续，不自动改写历史，并保留自动提交保护。最终实现细节如有调整，由主协调者后续修订本文。
 
 ## 拉取前快照与冲突处理
 
@@ -117,4 +119,4 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md)、[规则编辑与预览规格](.scratch/reporelay-sync/rules-editor.md)、[规则相对路径自动计算规格](.scratch/reporelay-sync/rules-repo-paths.md)、[DSH 配置分包规格](.scratch/reporelay-sync/dsh-pack.md)、[合并冲突操作规格](.scratch/reporelay-sync/conflict-actions.md)、[每行操作优化规格](.scratch/reporelay-sync/row-actions.md)、[右键操作菜单规格](.scratch/reporelay-sync/context-menu.md)、[清理过期工作树规格](.scratch/reporelay-sync/worktree-cleanup.md)、[单项目保存快照与同步规格](.scratch/reporelay-sync/row-snapshot-sync.md) 和 [多账号双授权规格](.scratch/reporelay-sync/gh-account-auth.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md)、[规则编辑与预览规格](.scratch/reporelay-sync/rules-editor.md)、[规则相对路径自动计算规格](.scratch/reporelay-sync/rules-repo-paths.md)、[DSH 配置分包规格](.scratch/reporelay-sync/dsh-pack.md)、[合并冲突操作规格](.scratch/reporelay-sync/conflict-actions.md)、[每行操作优化规格](.scratch/reporelay-sync/row-actions.md)、[右键操作菜单规格](.scratch/reporelay-sync/context-menu.md)、[清理过期工作树规格](.scratch/reporelay-sync/worktree-cleanup.md)、[单项目保存快照与同步规格](.scratch/reporelay-sync/row-snapshot-sync.md)、[失败重试规格](.scratch/reporelay-sync/retry-failures.md)、[已提交大文件检查规格](.scratch/reporelay-sync/committed-large-files.md) 和 [多账号双授权规格](.scratch/reporelay-sync/gh-account-auth.md)。
