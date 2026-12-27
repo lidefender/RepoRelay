@@ -1,6 +1,7 @@
 """RepoRelay 的 Git 操作。每次调用使用独立的子进程环境。"""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
@@ -407,7 +408,9 @@ def inside_worktree(path):
     return any(is_worktree(p) for p in (path, *path.parents))
 
 
-def scan(root, *, worktrees=None):
+def scan(root, *, worktrees=None, cancelled=None, stamps=None, on_repo=None):
+    # 扫描时顺带记录普通工作区文件变化。嵌套仓库独立计入，父仓记录边界。
+    owners = {}
     repos, errors = [], []
     root = Path(root).resolve()
     if inside_worktree(root.parent):
@@ -416,6 +419,8 @@ def scan(root, *, worktrees=None):
     def problem(e):
         errors.append(str(e))
     for base, dirs, files in os.walk(root, onerror=problem):
+        if cancelled and cancelled():
+            break
         path = Path(base)
         if ".git" in files:
             try:
@@ -427,14 +432,41 @@ def scan(root, *, worktrees=None):
             except (Stop, OSError) as exc:
                 problem(exc)
                 dirs.clear()
-        if ".git" in dirs or ".git" in files:
+        is_repo = ".git" in dirs or ".git" in files
+        if is_repo:
             repos.append(path)
+        parent = owners.pop(path, None)
+        owner = path if is_repo else parent
+        if stamps is not None and owner:
+            if parent and is_repo:
+                stamps[parent].update(os.fsencode(path) + b"\0nested")
+            if is_repo:
+                stamps[path] = hashlib.blake2b(digest_size=16)
+            digest = stamps[owner]
+            for name in sorted(dirs + files):
+                if cancelled and cancelled():
+                    return repos, errors
+                if name == ".git":
+                    continue
+                filename = os.path.join(base, name)
+                try:
+                    info = os.lstat(filename)
+                    digest.update(os.fsencode(filename) + b"\0")
+                    digest.update(str((info.st_mode, info.st_ino, info.st_size,
+                                       info.st_mtime_ns, info.st_ctime_ns)).encode())
+                except OSError:
+                    digest.update(os.urandom(16))
+        if on_repo and is_repo:
+            on_repo(path)
         dirs[:] = sorted(d for d in dirs if d.lower() not in OUTPUT | {".git"}
                          and not linked(path / d))
+        if stamps is not None and owner:
+            for name in dirs:
+                owners[path / name] = owner
     return repos, errors
 
 
-def batch(paths, action, notify, *, reverse=False, workers=MAX_WORKERS):
+def batch(paths, action, notify, *, reverse=False, workers=MAX_WORKERS, cancelled=None, independent=False):
     # 仅在存在真实父子包含关系的仓库间串行，其余同级、深层及外部仓库全部并行。
     ordered = list(dict.fromkeys(paths))
     if not ordered:
@@ -443,7 +475,7 @@ def batch(paths, action, notify, *, reverse=False, workers=MAX_WORKERS):
     remaining = {}
     dependents = {p: [] for p in ordered}
     for p in ordered:
-        ancestors = [a for a in p.parents if a in path_set]
+        ancestors = [] if independent else [a for a in p.parents if a in path_set]
         if reverse:
             remaining.setdefault(p, 0)
             for a in ancestors:
@@ -454,8 +486,14 @@ def batch(paths, action, notify, *, reverse=False, workers=MAX_WORKERS):
             for a in ancestors:
                 dependents[a].append(p)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = {pool.submit(action, p): p for p in ordered if remaining[p] == 0}
-        while pending:
+        ready = [p for p in reversed(ordered) if remaining[p] == 0]
+        pending = {}
+        while ready or pending:
+            if cancelled and cancelled():
+                return
+            while ready and len(pending) < workers:
+                p = ready.pop()
+                pending[pool.submit(action, p)] = p
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for job in done:
                 p = pending.pop(job)
@@ -467,7 +505,7 @@ def batch(paths, action, notify, *, reverse=False, workers=MAX_WORKERS):
                 for child in dependents[p]:
                     remaining[child] -= 1
                     if remaining[child] == 0:
-                        pending[pool.submit(action, child)] = child
+                        ready.append(child)
 
 
 def resource_path(name):
@@ -708,8 +746,23 @@ def _read_ref_hash(meta, ref):
     return ""
 
 
-def _inspect_fast(path, meta, *, pending_url=""):
-    if (meta / "commondir").exists() or _global_config_has_rewrites():
+class ScanCache:
+    """每次扫描独享。只缓存普通配置，引用内容、操作标记与工作区每轮核对。"""
+
+    def __init__(self, previous):
+        self.previous = previous
+        self.entries = {}
+        self.stamps = {}
+        self.rewrites = _global_config_has_rewrites()
+
+    def snapshot(self):
+        # 首行可能早于子目录遍历结束，统一在遍历完成后保存工作区摘要。
+        return {path: (key, repo, self.stamps[path].digest())
+                for path, (key, repo) in self.entries.items()}
+
+
+def _inspect_fast(path, meta, *, pending_url="", cache=None):
+    if (meta / "commondir").exists() or (cache.rewrites if cache else _global_config_has_rewrites()):
         return None
     head_file = meta / "HEAD"
     cfg_file = meta / "config"
@@ -729,6 +782,20 @@ def _inspect_fast(path, meta, *, pending_url=""):
         raise Stop("游离 HEAD，请先切换到本地分支")
     else:
         return None
+    if cache is not None:
+        try:
+            index = (meta / "index").stat()
+            index_key = (index.st_ino, index.st_size, index.st_mtime_ns, index.st_ctime_ns)
+        except FileNotFoundError:
+            index_key = None
+        except OSError:
+            return None
+        key = (meta.stat().st_ino, head_text, cfg_text, index_key)
+        old = cache.previous.get(path)
+        if (old and old[0] == key and old[2] == cache.stamps[path].digest()
+                and _read_ref_hash(meta, ref) == old[1].head):
+            cache.entries[path] = (key, old[1])
+            return old[1]
     cfg = _parse_git_config(cfg_text)
     if cfg is None:
         return None
@@ -767,22 +834,27 @@ def _inspect_fast(path, meta, *, pending_url=""):
     urls = remote_cfg.get("url", [])
     if len(urls) != 1 or not urls[0]:
         return None
-    return Repo(path, branch, remote, merge[11:], urls[0], head)
+    repo = Repo(path, branch, remote, merge[11:], urls[0], head)
+    if cache is not None:
+        cache.entries[path] = (key, repo)
+    return repo
 
 
-def inspect(path, *, pending_url=""):
+def inspect(path, *, pending_url="", scan_cache=None):
     meta = path / ".git"
     if linked(path) or path.resolve() != path or linked(meta) or not meta.is_dir():
         raise Stop("子模块、关联工作树、链接或仓库已移动")
     if inside_worktree(path.parent):
         raise Stop("仓库位于关联工作树内，已忽略")
+    # 扫描时批量读取标志，避免每个标志一次系统调用。
+    markers = {n.casefold() for n in os.listdir(meta)} if scan_cache is not None else None
     for name in ("MERGE_HEAD", "rebase-apply", "rebase-merge", "CHERRY_PICK_HEAD",
                  "BISECT_START", "REVERT_HEAD", "sequencer", "index.lock"):
-        if (meta / name).exists():
+        if (markers is None or name.casefold() in markers) and (meta / name).exists():
             if name == "MERGE_HEAD":
                 raise merge_issue(path)
             raise Stop(f"Git 操作未结束 · {name}")
-    fast = _inspect_fast(path, meta, pending_url=pending_url)
+    fast = _inspect_fast(path, meta, pending_url=pending_url, cache=scan_cache)
     if fast is not None:
         return fast
     # 同一次查询中读取根目录前缀和 HEAD。尚无提交时 -q 返回 1，单独核对前缀。
