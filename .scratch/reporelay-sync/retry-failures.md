@@ -1,6 +1,6 @@
 # RepoRelay · 失败仓库重试规格
 
-2026-12-27 · 目标版本 0.24.0 · 状态：已实现并通过离线回归，待提交/PR 与集成验证
+2026-12-27 · 目标版本 0.24.0 · 状态：已实现并合并（PR #4），与 P0③ 大文件检查接入协同通过全量离线回归
 
 ## 1. 用户需求
 
@@ -17,9 +17,9 @@
 - 重试结果逐仓回写同步结果中心，并更新对应状态、原因、建议、详情和批次总数；文案使用简体中文，原因应说明失败点，建议说明下一步，详情保留可诊断信息。
 - 执行中应避免对同一仓库重复发起并行重试；完成、失败或冲突后显示准确结果，不将局部成功显示为整批成功。
 
-## 3. 边界与协作
+## 3. 实现阶段边界与协作
 
-- 不实际操作用户真实仓库，不迁移规则，不发布、不推送分支、不创建 tag 或 Release。
+- P0② 实现阶段不实际操作用户真实仓库、不迁移规则、不发布、不推送分支、不创建 tag 或 Release；本规格现记录后续合并与集成状态，具体仓库操作依后续任务授权执行。
 - 与 P0① 同步结果中心配合：复用逐仓结果与批次总数的数据结构，并让重试后的结果更新原批次对应仓库。
 - 与 P0③ 已提交大文件检查共存：每次重试均重新执行适用的推送前检查；被大文件检查暂停的仓库不能绕过确认或检查直接重放。
 - 测试使用隔离临时 Git 仓库与 Qt 离屏环境，覆盖部分失败后的单仓/批量失败重试、成功仓不重复处理、状态变化、冲突拦截及结果总数更新。
@@ -44,7 +44,7 @@
 ### 4.2 原模式与状态流
 
 - 原模式以 `BatchResult.mode` 为准（`snapshot` / `push` / `sync` / `sync_snapshot`）；若 `batch.mode` 不是合法预览模式，单仓入口才回退到该结果项合法的 `item.mode`；仍无效则中文警告返回。批量入口要求 `batch.mode` 合法。
-- 重试统一调用 `operate_mode(mode, paths=选中失败路径, batch_target=batch, repo_states=..., preview_errors=...)`，经现有 `MODE_PREVIEW_TITLES`、`PREVIEW_ACTIONS`、`operate → start → approve → confirm → 执行` 完整流程，不直接重放旧 Plan，也不直接调用 `publish`/`save_snapshot`；每次重试都会重新执行完整的 `preview_snapshot`/`preview`（snapshot 模式按原有约定不 fetch），未来 P0③ 检查接入预览后自然执行。`_external_fields` 扩展分类点保持不变。
+- 重试统一调用 `operate_mode(mode, paths=选中失败路径, batch_target=batch, repo_states=..., preview_errors=...)`，经现有 `MODE_PREVIEW_TITLES`、`PREVIEW_ACTIONS`、`operate → start → approve → confirm → 执行` 完整流程，不直接重放旧 Plan，也不直接调用 `publish`/`save_snapshot`；每次重试都会重新执行完整的 `preview_snapshot`/`preview`（snapshot 模式按原有约定不 fetch），推送模式会再次检查待推送历史中的大文件。`_external_fields` 扩展分类点保持不变。
 - 重试前在主线程对每个选中路径重新读取状态（不沿用失败时的旧 `Repo`/旧预览）：
   1. 路径在 `self.ignored`：中文失败原因（仓库已被忽略，请先在「已忽略」中恢复显示并重新扫描），建议恢复显示并重扫。
   2. 目录不存在 / 不是目录：中文失败原因（仓库目录不存在或路径不是目录），建议确认路径后重扫。
@@ -83,7 +83,7 @@
   6. 重试入口拒绝 `self.root` 为空/批次根不一致以及不在 `self.rows` 的仓库，避免破坏主表不变量；`_finish_preview_only_result` 取消分支提前返回。
   7. 增加 `confirming` 锁与 `SyncResultCenter.set_busy`，确认等待期间禁用重试控件并阻止程序化重入；保留原模态确认框行为。
   8. 路径不额外 `resolve()`，沿用扫描得到/结果项保存的原始 Path；重复失败路径在重试入口去重；主线程预检 `inspect` 数量有限，接受（如需可后续移入 worker）。
-  9. P0③ 大文件检查尚未接入，重试已保证每次完整走预览/确认链路，不绕过检查；实际大文件暂停与确认绑定留待集成阶段验证并在记录中标明。
+  9. P0③ 接入后，大文件命中通过 `LargeFilePause` 归类为「跳过 · 预览阶段」，不进入「仅重试失败仓库」；失败仓库重试会再次检查待推送历史，若仍命中则再次暂停，不绕过确认或检查。
 - 未决冲突：无。
 
 ## 6. 实际验证记录（P0②）
@@ -101,8 +101,9 @@
   - `~/.venvs/reporelay/bin/python -m py_compile *.py`：通过。
   - `git -c core.whitespace=cr-at-eol diff --check`：通过。
   - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`：全量 159 项，158 通过、1 项跳过（Windows 原地替换脚本实测），耗时 141.179 秒，OK。
+- P0③ 集成回归：全量 164 项，163 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换实测），耗时 156.619 秒，OK；完整预览检查、推送前实际 head 复核及与失败重试协同均已通过离屏测试。
+- 文档收尾分支复跑：全量 164 项，163 项通过、同一 Windows 专属用例跳过，耗时 153.038 秒，OK。
 - 已知限制/待验证：
   - 保持 P0① `replace_item` 契约，重试后原批次 `status/message/root` 不改变（例如由「没有可同步的内容」批次重试成功后摘要仍保留该旧说明）；如需清理旧说明需后续统一调整 P0① 契约。
   - 修复后原为错误状态（如 `NoRemote`）的仓库重试成功后，`self.repos` 使用最新状态且结果正确，但主表行可勾选状态/凭证菜单不额外刷新（需重新扫描或单仓重扫补全）；不影响结果中心与重试流程。
-  - P0③ 大文件检查尚未接入 `app.py`；重试始终重新走完整预览/确认/执行链路，不绕过预览；大文件暂停对象接入后的重试预览确认与 P0③ 分类联动待集成阶段验证。
   - Windows 实机、真实双账号跨设备同步仍待现场验证；本轮未打包、未发版、未触发发布工作流。
