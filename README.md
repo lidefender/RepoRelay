@@ -36,7 +36,7 @@
 1. 两端分别准备 SSH 密钥，已有密钥可以直接选。新建时在 PowerShell 或终端执行 `ssh-keygen -t ed25519`，按提示选择未占用的保存路径并设置口令。把 **.pub 公钥** 添加到对应 Git 托管账号。私钥只留在本机，勿放入代码目录或仓库清单。两台电脑可以用不同密钥。
 2. 使用默认凭证或其他托管平台时，先在终端核对主机指纹并完成一次 SSH 连接。带口令的私钥先通过 `ssh-add "私钥路径"` 加到当前 SSH 代理。软件不弹出密码提示，只记住本机目录及私钥路径。Windows 需确保 Git 调用的 ssh 与 ssh-add 使用同一代理。
 3. 选择代码目录和私钥。每个仓库使用当前分支配置的上游，无上游时使用 origin 同名分支。未设置命名账号时，HTTPS 沿用 Git 已配置的凭据。推拉地址不同、没有远端、游离 HEAD 等在列表中显示原因。
-4. 离开一台电脑前点击 **预览并推送**。先 fetch 检查远端，核对每仓增删改、排除项与待推送的已有提交数量，填写统一提交说明后确认。取消不会提交或推送。远端拒绝时保留本地提交，解决原因后重新预览。操作期间请勿在其他工具中切换分支、暂存或提交。
+4. 离开一台电脑前点击 **预览并推送**。先 fetch 检查远端，核对每仓增删改、排除项（预览逐仓列出 Git 忽略、常见构建目录等跳过项及原因）与待推送的已有提交数量，填写统一提交说明后确认。取消不会提交或推送。远端拒绝时保留本地提交，解决原因后重新预览。操作期间请勿在其他工具中切换分支、暂存或提交。
 5. 到另一台电脑后点击 **一键拉取**。每个勾选的仓库先自动提交符合规则的本地改动，再合并远端更新。关联工作树始终忽略。新增仓库、切换分支或处理完冲突后点 **重新扫描**。
 6. 首次换机可在源端勾选 SSH 或 GitHub HTTPS 仓库，在菜单栏 **仓库 → 导出清单…** 将清单保存到代码目录外。将 JSON 带到另一端，选择空目录、私钥，点击 **仓库 → 从清单恢复…** 并核对地址。已有匹配仓库保留原样，缺失仓库按相对路径克隆远端目标分支。清单只有相对路径、SSH 地址和分支，不含私钥。只打开可信的工作区和清单。
 
@@ -44,12 +44,12 @@
 
 互不嵌套的独立仓库（含不同层级和外部目录项目）支持跨层级并发，不再互相阻塞：本地扫描、清单核对与快照最多 16 路并发，网络同步与推拉最多 12 路并发；存在父子包含关系的仓库仍严格按顺序执行，同步和推送时先处理子仓库。状态刷新合并在同一工作线程内按需执行，无改动的仓库跳过重复检查，无改动的已提交仓库省去临时索引复制。实际用时受网络、磁盘和仓库大小影响。
 
-勾选要处理的仓库，可先点 **保存当前快照** 预览合规改动并仅在本地当前分支生成快照提交（不拉取也不推送）；需要同步远端时点 **一键同步**，或点击其右侧展开按钮选择 **一键提交本地快照并同步**。软件先获取各仓库远端分支的状态，在一次预览里列出已有待推提交、待拉提交（选择提交快照并同步时一并列出本地改动和排除项）。点 **确认同步** 后逐仓复核。取消预览不会提交、合并或推送。预览后本地分支、待提交内容或远端提交发生变化时，请重新预览。
+勾选要处理的仓库，可先点 **保存当前快照** 预览合规改动并仅在本地当前分支生成快照提交（不拉取也不推送）；需要同步远端时点 **一键同步**，或点击其右侧展开按钮选择 **一键提交本地快照并同步**。软件先获取各仓库远端分支的状态，在一次预览里列出已有待推提交、待拉提交（选择提交快照并同步时一并列出本地改动和排除项）。点 **确认同步** 后逐仓复核；整批结束后汇总同时报告预览失败数与执行失败数并保留逐仓状态与原因。取消预览不会提交、合并或推送。预览后本地分支、待提交内容或远端提交发生变化时，请重新预览。
 
 - **一键同步** 不自动提交未保存的本地改动：只有远端领先时快进（工作区有未提交的已跟踪改动时先提示保存快照），本地领先时普通推送，两端都有新提交时先合并再推送并核对远端分支。
 - **一键提交本地快照并同步** 在有合规改动时先提交本地快照，再按上述规则快进、合并与推送，空远端可以接收首次提交。已同步的仓库无需操作。
 - 冲突时保留快照和合并现场，该仓库暂停，其他仓库继续。推送被拒时保留本地提交。查看底部记录核对各仓结果。单独使用 **一键拉取** 仍然只在本地自动提交快照并合并。
-- 点某一行的 **忽略**，该项目从主列表隐藏，不参与批量同步、清单导出、缺失仓库恢复或扫描补录。点 **已忽略**，勾选项目后点 **恢复显示**。已存在的仓库重新列出，缺失项目恢复到待克隆列表，不会自动克隆。
+- 点某一行的 **忽略**，该项目从主列表隐藏，不参与批量同步、清单导出（含「匹配 code 子仓库…」）、缺失仓库恢复或扫描补录，但仍作为父仓库的路径保护边界。点 **已忽略**，勾选项目后点 **恢复显示**。已存在的仓库重新列出，缺失项目恢复到待克隆列表，不会自动克隆。
 - 通过菜单栏 **仓库 → 新增其他目录项目…** 可把主工作目录之外的独立仓库或普通项目目录加入当前列表一起同步；外部项目按本机工作目录记忆，列表右侧提供 **移除**（仅从列表移除，保留磁盘文件和 Git 历史）。若工作区已启用 `github-仓库地址.json` 且该外部项目为标准 GitHub 仓库，扫描或发布时会自动以 `locations: "external"` 登记到清单；与工作目录**同盘符**时自动记录相对路径（如 `../myagent`），跨盘符时仅登记仓库。在另一台电脑首次恢复缺失的外部项目时，可选**遵循相对位置**或**手动指定位置**。导出旧版分支清单 `repos.json` 时仍仅导出工作目录内的仓库。
 - 忽略按本机工作目录和项目位置记忆，重启后仍生效。操作保留文件、Git 跟踪状态、`.gitignore` 和已有地址记录。隐藏一个项目不影响其他独立子仓库，父仓仍会检查与隐藏仓库的路径重叠。
 
@@ -112,9 +112,9 @@ RepoRelay 通过标准 GitHub HTTPS 或 SSH 远端识别 `lidefender/code`。打
 - **独立建仓与常规同步边界**：常规同步不会创建托管仓库、强推或解决冲突。父仓库的 .gitignore 应忽略普通独立子仓库路径。父仓库跟踪了子仓库内容时暂停父仓操作。子模块和链接目录不批量同步。
 - 扫描和新增文件发现跳过 bin、obj、build、dist、node_modules 等常见产物目录，完整清单见 [relay.py](relay.py) 的 OUTPUT。真实项目若放在这些目录里，请直接选择其仓库根目录。
 - **图片按单张计算，最大 10 MiB（10,485,760 字节，含上限）**。项目建仓、预览并推送和拉取前快照都接受 PNG、JPEG、WebP、GIF、ICO、SVG 等常见图片。按扩展名识别，不区分大小写，完整列表见 [relay.py](relay.py) 的 IMAGE_EXTENSIONS。图片仍遵守 Git 忽略、构建目录、链接和密钥排除规则。
-- 自动提交跳过 Git 忽略项、常见密钥文件（含 `.credentials.yaml` 和 `.credentials.yml`）、单个超过 10 MiB 的文件、其他疑似二进制、常见编译包和链接。已暂存的排除项或部分暂存会阻止该仓自动提交。规则不能识别所有密码或二进制，仍需核对预览。跳过的内容留在原机。若合并前仍有已跟踪文件改动，或远端新增路径与本地忽略文件重叠，软件会暂停该仓库。
+- 自动提交跳过 Git 忽略项、常见密钥文件（含 `.credentials.yaml` 和 `.credentials.yml`）、单个超过 10 MiB 的文件、其他疑似二进制、常见编译包和链接；预览会把这些跳过项与常见构建目录（以条目/目录粒度）逐仓列出并标明原因。已暂存的排除项或部分暂存会阻止该仓自动提交。规则不能识别所有密码或二进制，仍需核对预览。跳过的内容留在原机。若合并前仍有已跟踪文件改动，或远端新增路径与本地忽略文件重叠，软件会暂停该仓库。
 - 已提交历史会原样传输，包括其中的大文件。原分支清单使用 SSH 地址，工作区地址清单支持 GitHub HTTPS 和 SSH 地址。两端应分别配置提交者姓名和邮箱，建议在项目内统一换行符规则。
 
 ## 开发
 
-安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md)、[规则编辑与预览规格](.scratch/reporelay-sync/rules-editor.md)、[规则相对路径自动计算规格](.scratch/reporelay-sync/rules-repo-paths.md)、[DSH 配置分包规格](.scratch/reporelay-sync/dsh-pack.md)、[合并冲突操作规格](.scratch/reporelay-sync/conflict-actions.md)、[每行操作优化规格](.scratch/reporelay-sync/row-actions.md)、[右键操作菜单规格](.scratch/reporelay-sync/context-menu.md)、[清理过期工作树规格](.scratch/reporelay-sync/worktree-cleanup.md)、[单项目保存快照与同步规格](.scratch/reporelay-sync/row-snapshot-sync.md) 和 [多账号双授权规格](.scratch/reporelay-sync/gh-account-auth.md)。
+安装依赖后在项目目录运行 `python -m unittest -v`，使用临时 Git 仓库和 Qt 离屏界面。恢复开发依次查看 [领域说明](CONTEXT.md)、[开发状态](docs/开发状态.md)、[开发记录](docs/开发记录.md)、[同步规格](.scratch/reporelay-sync/spec.md)、[工作树排除规则](.scratch/reporelay-sync/worktrees.md)、[项目建仓规格](.scratch/reporelay-sync/projects.md)、[多账号规格](.scratch/reporelay-sync/accounts.md)、[密钥向导规格](.scratch/reporelay-sync/key-wizard.md)、[拉取前快照规格](.scratch/reporelay-sync/pull-snapshot.md)、[根目录保护规格](.scratch/reporelay-sync/root-directories.md)、[地址清单规格](.scratch/reporelay-sync/catalog.md)、[同步与忽略规格](.scratch/reporelay-sync/sync-ignore.md)、[性能规格](.scratch/reporelay-sync/performance.md)、[规则同步规格](.scratch/reporelay-sync/rules.md)、[规则同步计划](.scratch/reporelay-sync/rules-plan.md)、[规则编辑与预览规格](.scratch/reporelay-sync/rules-editor.md)、[规则相对路径自动计算规格](.scratch/reporelay-sync/rules-repo-paths.md)、[DSH 配置分包规格](.scratch/reporelay-sync/dsh-pack.md)、[合并冲突操作规格](.scratch/reporelay-sync/conflict-actions.md)、[每行操作优化规格](.scratch/reporelay-sync/row-actions.md)、[右键操作菜单规格](.scratch/reporelay-sync/context-menu.md)、[清理过期工作树规格](.scratch/reporelay-sync/worktree-cleanup.md)、[单项目保存快照与同步规格](.scratch/reporelay-sync/row-snapshot-sync.md)、[多账号双授权规格](.scratch/reporelay-sync/gh-account-auth.md) 和 [批量结果汇总规格](.scratch/reporelay-sync/batch-results.md)。

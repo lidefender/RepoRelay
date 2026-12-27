@@ -154,6 +154,7 @@ class Window(QMainWindow):
         self.catalog_overrides = {}
         self.row_states = {}
         self.events = {}
+        self.preview_events = {}
         self.panel = QWidget()
         self.setCentralWidget(self.panel)
         layout = QVBoxLayout(self.panel)
@@ -897,9 +898,10 @@ class Window(QMainWindow):
         self.details.insertPlainText(text + "\n")
         self.details.ensureCursorVisible()
 
-    def start(self, title, task, total=0, after=None):
+    def start(self, title, task, total=0, after=None, preview_events=None):
         self.title = title
         self.events = {}
+        self.preview_events = dict(preview_events or {})
         self.after = after
         self.summary.setText(title + "…")
         self.set_busy(True)
@@ -1002,6 +1004,12 @@ class Window(QMainWindow):
         self.progress.setValue(len(self.events))
         self.summary.setText(f"{self.title} · 已处理 {len(self.events)} 个")
 
+    def batch_counts(self):
+        preview_failed = sum(isinstance(v, Exception) for v in self.preview_events.values())
+        execution_failed = sum(isinstance(v, Exception) for v in self.events.values())
+        total = len(set(self.events) | set(self.preview_events)) if self.preview_events else len(self.events)
+        return total, preview_failed, execution_failed
+
     def finish(self):
         error = self.worker.error
         self.worker.deleteLater()
@@ -1014,9 +1022,12 @@ class Window(QMainWindow):
             self.log(f"{self.title}未完成 · {error}")
             self.warn(error)
             return
-        failed = sum(isinstance(v, Exception) for v in self.events.values())
-        if self.events or self.title == "扫描":
-            self.log(f"{self.title}结束 · 共 {len(self.events)} 个仓库，未完成 {failed} 个")
+        total, preview_failed, execution_failed = self.batch_counts()
+        failed = preview_failed + execution_failed
+        if self.events or self.preview_events or self.title == "扫描":
+            note = (f"（预览失败 {preview_failed} 个，执行失败 {execution_failed} 个）"
+                    if self.preview_events and failed else "")
+            self.log(f"{self.title}结束 · 共 {total} 个仓库，未完成 {failed} 个{note}")
         if self.after:
             self.after()
 
@@ -1281,7 +1292,7 @@ class Window(QMainWindow):
         self.start("恢复", lambda emit: catalog.restore(self.root, book, keys, emit, target_overrides=target_overrides),
                    len(keys), restored)
 
-    def operate(self, title, fn, paths=None, identities=None):
+    def operate(self, title, fn, paths=None, identities=None, preview_events=None):
         paths = self.selected() if paths is None else paths
         if not paths:
             self.warn("请扫描目录并勾选可操作的仓库")
@@ -1298,7 +1309,7 @@ class Window(QMainWindow):
         }
         is_preview = title in preview_modes
         local_only = title in ("快照预览", "保存快照")
-        preview_failures = sum(isinstance(v, Exception) for v in self.events.values()) if title == "同步" else 0
+        preview_events = dict(preview_events or {})
         unchanged = {"已是最新", "空仓库，无需同步"}
 
         def refresh_repo(path):
@@ -1332,12 +1343,14 @@ class Window(QMainWindow):
             if is_preview:
                 self.approve(identities, mode=preview_modes[title])
             elif title in ("拉取", "同步"):
-                if preview_failures:
-                    failed = sum(isinstance(v, Exception) for v in self.events.values())
-                    self.log(f"本次同步共 {preview_failures + failed} 个仓库未完成"
-                             f"（预览失败 {preview_failures} 个，执行失败 {failed} 个）")
+                if title == "同步":
+                    _, preview_failed, execution_failed = self.batch_counts()
+                    total_failed = preview_failed + execution_failed
+                    if total_failed:
+                        self.log(f"本次同步共 {total_failed} 个仓库未完成"
+                                 f"（预览失败 {preview_failed} 个，执行失败 {execution_failed} 个）")
                 self.report_conflicts()
-        self.start(title, task, len(paths), done)
+        self.start(title, task, len(paths), done, preview_events=preview_events)
 
     def report_conflicts(self):
         conflicts = []
@@ -1628,15 +1641,19 @@ class Window(QMainWindow):
                     plans[path] = plan
             if not plans:
                 self.log("没有可保存的本地改动。\n" + "\n".join(lines))
+                preview_failed = sum(isinstance(v, Exception) for v in self.events.values())
+                if preview_failed:
+                    self.log(f"本批共 {len(self.events)} 个仓库，未完成 {preview_failed} 个"
+                             f"（预览失败 {preview_failed} 个，执行失败 0 个）")
                 return
-            hint = ("请核对新增、修改与删除。常见产物目录、Git 忽略项和受保护文件默认不列出。"
+            hint = ("请核对新增、修改与删除。常见产物目录、Git 忽略项和受保护文件不会提交，预览中列为跳过项。"
                     "确认后仅提交到本地当前分支，不拉取也不推送。取消不会生成提交。")
             message = confirm(self, f"确认保存快照 {len(plans)} 个仓库", hint,
                               "\n".join(lines), "确认保存快照", True,
                               default_message=datetime.now().strftime("本地快照 %Y-%m-%d %H:%M"))
             if message:
                 self.operate("保存快照", lambda r, c, k: save_snapshot(plans[r.path], c, k, message),
-                             list(plans), identities)
+                             list(plans), identities, preview_events=dict(self.events))
             else:
                 self.log("已取消保存快照，未生成本地提交")
             return
@@ -1666,18 +1683,26 @@ class Window(QMainWindow):
                 self.log("没有可同步的已提交内容（工作区有未保存改动，未自动提交）。\n" + "\n".join(lines))
             else:
                 self.log(f"没有可{operation}的内容。\n" + "\n".join(lines))
+            preview_failed = sum(isinstance(v, Exception) for v in self.events.values())
+            if preview_failed:
+                if sync:
+                    self.log(f"本次同步共 {preview_failed} 个仓库未完成"
+                             f"（预览失败 {preview_failed} 个，执行失败 0 个）")
+                else:
+                    self.log(f"本批共 {len(self.events)} 个仓库，未完成 {preview_failed} 个"
+                             f"（预览失败 {preview_failed} 个，执行失败 0 个）")
             return
         if mode == "sync":
             hint = "确认后按需合并远端并推送已有提交，不自动提交未保存的本地改动。冲突仓库暂停，其他仓库继续。"
         elif mode == "sync_snapshot":
             hint = "确认后逐仓提交本地改动、合并远端并按需推送。冲突仓库暂停，其他仓库继续。已有提交会随历史推送。"
         else:
-            hint = "请核对新增、修改与删除。常见产物目录和 Git 忽略项默认不列出。已有提交将原样推送，包含其中已提交的大文件。取消不会提交或推送。"
+            hint = "请核对新增、修改与删除。常见产物目录和 Git 忽略项不会提交，预览中列为跳过项。已有提交将原样推送，包含其中已提交的大文件。取消不会提交或推送。"
         message = confirm(self, f"确认{operation} {len(plans)} 个仓库", hint,
             "\n".join(lines), "确认同步" if sync else "确认提交并推送", any(p.changes for p in plans.values()))
         if message:
             self.operate(operation, lambda r, c, k: publish(plans[r.path], c, k, message, sync=sync, take_snapshot=take_snapshot),
-                         list(plans), identities)
+                         list(plans), identities, preview_events=dict(self.events))
         else:
             self.log("已取消同步，未提交、合并或推送" if sync else "已取消提交和推送")
 

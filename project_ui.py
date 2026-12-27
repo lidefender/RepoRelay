@@ -106,11 +106,15 @@ def mapping(parent, choices, error=""):
         "未选项不导出。保存清单后可用「从清单恢复」按原路径克隆。" + error)
     menus = {}
     names = {}
+    ignored = getattr(parent, "ignored", set())
+    root = getattr(parent, "root", None)
     for name in choices:
         basename = name.split("/")[-1].casefold()
         names[basename] = name if basename not in names else ""
     for item in github_projects.profile()["children"]:
         rel = item["path"]
+        if root is not None and (root / rel) in ignored:
+            continue
         row = QHBoxLayout()
         row.addWidget(QLabel(rel), 1)
         menu = QComboBox()

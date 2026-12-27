@@ -45,6 +45,34 @@ class Desktop(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
         self.gui.processEvents()
 
+    def batch_repo(self, case_base, root, name, *, ahead=False, missing_remote=False):
+        path = root / name
+        if missing_remote:
+            run(case_base, "init", "-b", "main", str(path))
+            run(path, "config", "user.name", "测试")
+            run(path, "config", "user.email", "gui@example.invalid")
+            run(path, "remote", "add", "origin", str(case_base / (name + "-missing.git")))
+            return path
+        run(case_base, "init", "--bare", "-b", "main", name + ".git")
+        run(case_base, "clone", name + ".git", str(path))
+        run(path, "config", "user.name", "测试")
+        run(path, "config", "user.email", "gui@example.invalid")
+        if ahead:
+            (path / "ahead.txt").write_text("ahead", encoding="utf-8")
+            run(path, "add", "ahead.txt")
+            run(path, "commit", "-m", "本地领先")
+        return path
+
+    def open_workspace(self, root):
+        self.w.open_folder(root)
+        self.wait()
+
+    def accept_preview_with(self, mutate, message="确认"):
+        def side_effect(*args, **kwargs):
+            mutate()
+            return message
+        return patch("app.confirm", side_effect=side_effect)
+
     def test_desktop(self):
         self.assertEqual(self.w.selected(), [self.p])
         self.assertEqual(self.w.table.rowCount(), 2)
@@ -143,7 +171,9 @@ class Desktop(unittest.TestCase):
             self.w.synchronize_with_snapshot()
             self.wait()
             self.assertIn("【无远端项目】跳过", dlg.call_args.args[3])
-        self.assertIn("本次同步共 1 个仓库未完成", self.w.details.toPlainText())
+        details = self.w.details.toPlainText()
+        self.assertIn("本次同步共 1 个仓库未完成", details)
+        self.assertIn("同步结束 · 共 2 个仓库，未完成 1 个（预览失败 1 个，执行失败 0 个）", details)
         self.assertEqual(run(self.base / "remote", "show", "main:source"), "source")
 
     def test_pull_conflict_summary(self):
@@ -177,6 +207,13 @@ class Desktop(unittest.TestCase):
             self.wait()
         self.assertEqual((good / "source").read_text(), "remote")
         self.assertEqual(self.w.selected(), [good])
+        details = self.w.details.toPlainText()
+        if sync:
+            self.assertIn("同步结束 · 共 2 个仓库，未完成 1 个（预览失败 0 个，执行失败 1 个）", details)
+            self.assertIn("本次同步共 1 个仓库未完成（预览失败 0 个，执行失败 1 个）", details)
+        else:
+            self.assertIn("拉取结束 · 共 2 个仓库，未完成 1 个", details)
+            self.assertNotIn("预览失败", details)
         dlg = self.gui.activeModalWidget()
         self.assertIsInstance(dlg, QDialog)
         text = dlg.findChild(QTextEdit).toPlainText()
@@ -331,11 +368,21 @@ class Desktop(unittest.TestCase):
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QTableWidget
         import catalog
+        before_status = run(self.p, "status", "--porcelain")
+        before_tree = run(self.p, "write-tree")
+        before_ls = run(self.p, "ls-files")
+        before_disk = sorted(str(p.relative_to(self.p)) for p in self.p.rglob("*"))
+        self.assertFalse((self.p / ".gitignore").exists())
         self.trigger_row_action(self.w.rows[self.p], "忽略")
         self.wait()
         self.assertNotIn(self.p, self.w.rows)
         self.assertIn(self.p, self.w.boundaries)
         self.assertNotIn(self.p, self.w.selected())
+        self.assertEqual(run(self.p, "status", "--porcelain"), before_status)
+        self.assertEqual(run(self.p, "write-tree"), before_tree)
+        self.assertEqual(run(self.p, "ls-files"), before_ls)
+        self.assertEqual(sorted(str(p.relative_to(self.p)) for p in self.p.rglob("*")), before_disk)
+        self.assertFalse((self.p / ".gitignore").exists())
         run(self.p, "remote", "set-url", "origin", "git@github.com:alice/test.git")
         file = self.root / catalog.FILENAME
         file.write_text('{"alice":{"repositories":{"missing":"https://github.com/alice/second"}}}')
@@ -373,6 +420,10 @@ class Desktop(unittest.TestCase):
         self.assertFalse(missing.exists())
         self.assertIn("已按本地远端配置登记", self.w.details.toPlainText())
         self.assertEqual(len(catalog.load(file).entries), 2)
+        self.assertEqual(run(self.p, "status", "--porcelain"), before_status)
+        self.assertEqual(run(self.p, "ls-files"), before_ls)
+        self.assertFalse((self.p / ".gitignore").exists())
+        self.assertEqual((self.p / "source").read_text(), "source")
 
     def test_ignore_keeps_other_projects_unchecked(self):
         self.w.select(False)
@@ -1444,3 +1495,339 @@ class Desktop(unittest.TestCase):
             self.w.sync_with_snapshot_single(no_remote)
             self.assertEqual(mock_warn.call_count, 2)
             self.assertIsNone(self.w.worker)
+
+    def test_batch_summary_push_failure(self):
+        case = self.base / "push-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        bad = self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        (bad / ".env").write_text("secret", encoding="utf-8")
+        run(bad, "add", ".env")
+        fail = self.batch_repo(case, root, "执行失败 仓")
+        (fail / "change.txt").write_text("v1", encoding="utf-8")
+        ok = self.batch_repo(case, root, "正常 仓")
+        (ok / "ok.txt").write_text("ok", encoding="utf-8")
+        self.open_workspace(root)
+        self.assertEqual(set(self.w.selected()), {bad, fail, ok})
+
+        def mutate():
+            (fail / "change.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate, "提交推送") as dlg:
+            self.w.prepare()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            self.assertIn("【预览失败 仓】跳过", dlg.call_args.args[3])
+        details = self.w.details.toPlainText()
+        self.assertIn("推送结束 · 共 3 个仓库，未完成 2 个（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("【预览失败 仓】未完成 ·", details)
+        self.assertIn("【执行失败 仓】未完成 · 预览后文件或暂存区变化，请重新预览", details)
+        self.assertIn("【正常 仓】已推送并核对", details)
+        self.assertIn("未完成 ·", self.w.table.item(self.w.rows[bad], 4).text())
+        self.assertIn("预览后文件或暂存区变化", self.w.table.item(self.w.rows[fail], 4).text())
+        self.assertIn("已推送并核对", self.w.table.item(self.w.rows[ok], 4).text())
+        self.assertEqual(run(case / "正常 仓.git", "show", "main:ok.txt"), "ok")
+        self.assertFalse(run(case / "执行失败 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(fail, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertEqual((fail / "change.txt").read_text(encoding="utf-8"), "v2")
+        self.assertFalse((case / "预览失败 仓-missing.git").exists())
+
+    def test_batch_summary_snapshot_failure(self):
+        case = self.base / "snapshot-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        bad = self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        (bad / ".env").write_text("secret", encoding="utf-8")
+        run(bad, "add", ".env")
+        fail = self.batch_repo(case, root, "执行失败 仓")
+        (fail / "change.txt").write_text("v1", encoding="utf-8")
+        ok = self.batch_repo(case, root, "正常 仓")
+        (ok / "ok.txt").write_text("ok", encoding="utf-8")
+        self.open_workspace(root)
+
+        def mutate():
+            (fail / "change.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate, "保存快照") as dlg:
+            self.w.snapshot_button.click()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            self.assertIn("【预览失败 仓】跳过 · 已暂存的排除项", dlg.call_args.args[3])
+        details = self.w.details.toPlainText()
+        self.assertIn("保存快照结束 · 共 3 个仓库，未完成 2 个（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("【预览失败 仓】未完成 · 已暂存的排除项", details)
+        self.assertIn("【执行失败 仓】未完成 · 预览后文件或暂存区变化，请重新预览", details)
+        self.assertIn("【正常 仓】已保存快照", details)
+        self.assertIn("未完成 · 已暂存的排除项", self.w.table.item(self.w.rows[bad], 4).text())
+        self.assertIn("预览后文件或暂存区变化", self.w.table.item(self.w.rows[fail], 4).text())
+        self.assertIn("已保存快照", self.w.table.item(self.w.rows[ok], 4).text())
+        self.assertEqual(run(ok, "show", "HEAD:ok.txt"), "ok")
+        self.assertFalse(run(case / "正常 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(fail, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertEqual(run(bad, "ls-files"), ".env")
+
+    def test_batch_summary_sync_snapshot_failure(self):
+        case = self.base / "sync-snapshot-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        fail = self.batch_repo(case, root, "执行失败 仓")
+        (fail / "change.txt").write_text("v1", encoding="utf-8")
+        ok = self.batch_repo(case, root, "正常 仓")
+        (ok / "ok.txt").write_text("ok", encoding="utf-8")
+        self.open_workspace(root)
+
+        def mutate():
+            (fail / "change.txt").write_text("v2", encoding="utf-8")
+
+        with self.accept_preview_with(mutate, "确认同步") as dlg:
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            self.assertIn("【预览失败 仓】跳过", dlg.call_args.args[3])
+        details = self.w.details.toPlainText()
+        self.assertIn("同步结束 · 共 3 个仓库，未完成 2 个（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("本次同步共 2 个仓库未完成（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("【执行失败 仓】未完成 · 预览后文件或暂存区变化，请重新预览", details)
+        self.assertIn("【正常 仓】本地快照", details)
+        self.assertIn("已同步并核对", details)
+        self.assertIn("预览后文件或暂存区变化", self.w.table.item(self.w.rows[fail], 4).text())
+        self.assertIn("已同步并核对", self.w.table.item(self.w.rows[ok], 4).text())
+        self.assertEqual(run(case / "正常 仓.git", "show", "main:ok.txt"), "ok")
+        self.assertFalse(run(case / "执行失败 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(fail, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+
+    def test_batch_summary_plain_sync_failure(self):
+        case = self.base / "plain-sync-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        self.batch_repo(case, root, "预览失败 仓", missing_remote=True)
+        fail = self.batch_repo(case, root, "执行失败 仓", ahead=True)
+        ok = self.batch_repo(case, root, "正常 仓", ahead=True)
+        self.open_workspace(root)
+
+        def mutate():
+            (fail / "staged.txt").write_text("staged", encoding="utf-8")
+            run(fail, "add", "staged.txt")
+
+        with self.accept_preview_with(mutate, "确认同步") as dlg:
+            self.w.synchronize()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            self.assertIn("【预览失败 仓】跳过", dlg.call_args.args[3])
+        details = self.w.details.toPlainText()
+        self.assertIn("同步结束 · 共 3 个仓库，未完成 2 个（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("本次同步共 2 个仓库未完成（预览失败 1 个，执行失败 1 个）", details)
+        self.assertIn("【执行失败 仓】未完成 · 预览后暂存区变化，请重新预览", details)
+        self.assertIn("【正常 仓】已同步并核对", details)
+        self.assertIn("预览后暂存区变化", self.w.table.item(self.w.rows[fail], 4).text())
+        self.assertIn("已同步并核对", self.w.table.item(self.w.rows[ok], 4).text())
+        self.assertEqual(run(case / "正常 仓.git", "show", "main:ahead.txt"), "ahead")
+        self.assertFalse(run(case / "执行失败 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertIn("staged.txt", run(fail, "ls-files"))
+
+    def test_batch_summary_success_no_plan_and_cancel(self):
+        case = self.base / "success-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        one = self.batch_repo(case, root, "成功 一")
+        (one / "one.txt").write_text("1", encoding="utf-8")
+        two = self.batch_repo(case, root, "成功 二")
+        (two / "two.txt").write_text("2", encoding="utf-8")
+        self.open_workspace(root)
+        with patch("app.confirm", return_value="推送") as dlg:
+            self.w.prepare()
+            self.wait()
+            dlg.assert_called_once()
+        details = self.w.details.toPlainText()
+        self.assertIn("推送结束 · 共 2 个仓库，未完成 0 个", details)
+        self.assertNotIn("未完成 0 个（预览失败", details)
+        self.assertIn("【成功 一】已推送并核对", details)
+        self.assertIn("【成功 二】已推送并核对", details)
+
+        case2 = self.base / "allfail-case"
+        root2 = case2 / "代码"
+        root2.mkdir(parents=True)
+        self.batch_repo(case2, root2, "全部失败 仓", missing_remote=True)
+        uptodate = self.batch_repo(case2, root2, "已最新 仓")
+        (uptodate / "done.txt").write_text("done", encoding="utf-8")
+        run(uptodate, "add", "done.txt")
+        run(uptodate, "commit", "-m", "base")
+        run(uptodate, "push", "origin", "main")
+        self.open_workspace(root2)
+        with patch("app.confirm") as dlg:
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+            dlg.assert_not_called()
+        details = self.w.details.toPlainText()
+        self.assertIn("同步快照预览结束 · 共 2 个仓库，未完成 1 个", details)
+        self.assertIn("没有可同步的内容。", details)
+        self.assertIn("本次同步共 1 个仓库未完成（预览失败 1 个，执行失败 0 个）", details)
+
+        case3 = self.base / "cancel-case"
+        root3 = case3 / "代码"
+        root3.mkdir(parents=True)
+        cancel = self.batch_repo(case3, root3, "取消 仓")
+        (cancel / "cancel.txt").write_text("cancel", encoding="utf-8")
+        self.open_workspace(root3)
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.snapshot_button.click()
+            self.wait()
+            dlg.assert_called_once()
+        self.assertIn("已取消保存快照，未生成本地提交", self.w.details.toPlainText())
+        with patch("app.confirm", return_value=None):
+            self.w.sync_snapshot_action.trigger()
+            self.wait()
+        self.assertIn("已取消同步，未提交、合并或推送", self.w.details.toPlainText())
+        with patch("app.confirm", return_value=None):
+            self.w.prepare()
+            self.wait()
+        self.assertIn("已取消提交和推送", self.w.details.toPlainText())
+        self.assertFalse(run(cancel, "rev-parse", "--verify", "-q", "HEAD", optional=True))
+        self.assertFalse(run(case3 / "取消 仓.git", "rev-parse", "--verify", "-q", "HEAD", optional=True))
+
+    def test_push_preview_lists_changes_exclusions_and_cancel(self):
+        case = self.base / "preview-listing-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        repo = root / "中文 仓库"
+        run(case, "init", "--bare", "-b", "main", "remote.git")
+        run(case, "clone", "remote.git", str(repo))
+        run(repo, "config", "user.name", "测试")
+        run(repo, "config", "user.email", "gui@example.invalid")
+        (repo / "modify.txt").write_text("old", encoding="utf-8")
+        (repo / "delete.txt").write_text("del", encoding="utf-8")
+        run(repo, "add", ".")
+        run(repo, "commit", "-m", "base")
+        run(repo, "push", "origin", "main")
+        (repo / "ahead.txt").write_text("ahead", encoding="utf-8")
+        run(repo, "add", "ahead.txt")
+        run(repo, "commit", "-m", "ahead")
+        (repo / "modify.txt").write_text("new", encoding="utf-8")
+        (repo / "delete.txt").unlink()
+        (repo / "added.txt").write_text("added", encoding="utf-8")
+        (repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        (repo / "ignored.txt").write_text("ignored", encoding="utf-8")
+        (repo / ".env").write_text("secret", encoding="utf-8")
+        with (repo / "large.bin").open("wb") as stream:
+            stream.write(b"a" * 8192)
+            stream.truncate(10 * 1024 * 1024 + 1)
+        (repo / "app.dll").write_bytes(b"dll")
+        (repo / "blob.dat").write_bytes(b"x\0y")
+        (repo / "build").mkdir()
+        (repo / "build" / "out.txt").write_text("out", encoding="utf-8")
+        used_link = False
+        if os.name != "nt":
+            (repo / "link.txt").symlink_to("added.txt")
+            used_link = True
+        self.open_workspace(root)
+        with patch("app.confirm", return_value=None) as dlg:
+            self.w.prepare()
+            self.wait()
+            self.assertEqual(dlg.call_count, 1)
+            text = dlg.call_args.args[3]
+        for part in [
+            "【中文 仓库】", "已有 1 个待推提交", "修改   'modify.txt'", "删除   'delete.txt'",
+            "新增   'added.txt'", "跳过   'ignored.txt' · Git 忽略",
+            "跳过   '.env' · 可能含密码或密钥", "跳过   'large.bin' · 超过 10 MiB",
+            "跳过   'blob.dat' · 疑似二进制", "跳过   'app.dll' · 构建产物或压缩包",
+            "跳过   'build/' · 构建产物或压缩包",
+        ]:
+            self.assertIn(part, text)
+        if used_link:
+            self.assertIn("跳过   'link.txt' · 链接或目录", text)
+        self.assertIn("已取消提交和推送", self.w.details.toPlainText())
+        self.assertEqual(run(repo, "show", "HEAD:modify.txt"), "old")
+        self.assertEqual(run(repo, "show", "HEAD:delete.txt"), "del")
+        self.assertNotIn("ahead.txt", run(case / "remote.git", "ls-tree", "-r", "--name-only", "main"))
+        self.assertEqual((repo / "modify.txt").read_text(encoding="utf-8"), "new")
+        self.assertEqual((repo / "added.txt").read_text(encoding="utf-8"), "added")
+        self.assertFalse((repo / "delete.txt").exists())
+
+    def test_ignored_not_in_manifest_export_and_match_code(self):
+        import json
+        case = self.base / "ignore-export-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        keep = self.batch_repo(case, root, "保留 仓")
+        (keep / "k.txt").write_text("k", encoding="utf-8")
+        run(keep, "remote", "set-url", "origin", "git@github.com:alice/keep.git")
+        gone = self.batch_repo(case, root, "忽略 仓")
+        (gone / "g.txt").write_text("g", encoding="utf-8")
+        (root / "github" / "orca").mkdir(parents=True)
+        self.open_workspace(root)
+        self.w.ignore_project(gone)
+        self.wait()
+        self.w.ignore_project(root / "github" / "orca")
+        self.wait()
+        self.assertNotIn(gone, self.w.rows)
+        self.assertNotIn(gone, self.w.repos)
+        self.assertNotIn(gone, self.w.selected())
+        self.assertEqual(self.w.selected(), [keep])
+
+        target = self.base / "repos-export.json"
+        with patch("app.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+            self.w.save_manifest()
+        exported = [e["path"] for e in json.loads(target.read_text(encoding="utf-8"))]
+        self.assertEqual(exported, ["保留 仓"])
+
+        choices = {"Orca": ("git@github.com:lidefender/Orca.git", "main")}
+        target2 = self.base / "code-mapping.json"
+        with patch("github_projects.list_projects", return_value=choices), patch(
+                "app.QFileDialog.getSaveFileName", return_value=(str(target2), "")):
+            self.dialog_click("确认并导出清单")
+            self.w.match_code()
+            self.wait()
+        entries = json.loads(target2.read_text(encoding="utf-8"))
+        self.assertEqual([e["path"] for e in entries], ["."])
+
+    def test_ignored_child_remains_parent_boundary(self):
+        case = self.base / "boundary-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        run(case, "init", "--bare", "-b", "main", "parent.git")
+        parent = root / "父仓"
+        run(case, "clone", "parent.git", str(parent))
+        run(parent, "config", "user.name", "测试")
+        run(parent, "config", "user.email", "gui@example.invalid")
+        (parent / ".gitignore").write_text("子仓/\n", encoding="utf-8")
+        run(parent, "add", ".gitignore")
+        run(parent, "commit", "-m", "base")
+        run(parent, "push", "origin", "main")
+        child = parent / "子仓"
+        run(case, "init", "--bare", "-b", "main", "child.git")
+        run(case, "clone", "child.git", str(child))
+        run(child, "config", "user.name", "测试")
+        run(child, "config", "user.email", "gui@example.invalid")
+        (child / "keep.txt").write_text("keep", encoding="utf-8")
+        run(child, "add", "keep.txt")
+        run(child, "commit", "-m", "child")
+        run(child, "push", "origin", "main")
+        peer = case / "peer"
+        run(case, "clone", "parent.git", str(peer))
+        run(peer, "config", "user.name", "远端")
+        run(peer, "config", "user.email", "peer@example.invalid")
+        (peer / "子仓").mkdir()
+        (peer / "子仓" / "remote.txt").write_text("remote", encoding="utf-8")
+        run(peer, "add", "-f", "子仓/remote.txt")
+        run(peer, "commit", "-m", "remote child path")
+        run(peer, "push", "origin", "main")
+        self.open_workspace(root)
+        self.assertIn(parent, self.w.rows)
+        self.assertIn(child, self.w.rows)
+        self.w.ignore_project(child)
+        self.wait()
+        self.assertNotIn(child, self.w.rows)
+        self.assertIn(child, self.w.boundaries)
+        self.w.select(True)
+        self.assertEqual(self.w.selected(), [parent])
+        before_head = run(parent, "rev-parse", "HEAD")
+        self.w.download()
+        self.wait()
+        details = self.w.details.toPlainText()
+        self.assertIn("子仓/remote.txt", details)
+        self.assertIn("重叠", details)
+        self.assertIn("拉取结束 · 共 1 个仓库，未完成 1 个", details)
+        self.assertEqual(run(parent, "rev-parse", "HEAD"), before_head)
+        self.assertFalse((parent / "子仓" / "remote.txt").exists())
+        self.assertEqual((child / "keep.txt").read_text(encoding="utf-8"), "keep")

@@ -1035,13 +1035,17 @@ class Plan:
     dirty: bool = False
 
 
-def _untracked(repo, tracked):
-    path = repo.path
-    scope = [] if tracked is None else [
+def _untracked_scope(tracked):
+    return [] if tracked is None else [
         "--", ":(top,glob)*", *(":(top,literal)" + d + "/" for d in sorted(tracked))
     ]
+
+
+def _untracked(repo, tracked):
+    path = repo.path
     other = run(path, "ls-files", "-z", "--others", "--exclude-standard",
-                *["--exclude=" + d + "/" for d in sorted(OUTPUT)], "--exclude=._*", *scope)
+                *["--exclude=" + d + "/" for d in sorted(OUTPUT)], "--exclude=._*",
+                *_untracked_scope(tracked))
     names = []
     for n in other.split("\0"):
         if tracked is not None and "/" in n and n.split("/", 1)[0] not in tracked:
@@ -1049,6 +1053,54 @@ def _untracked(repo, tracked):
         if n and not (n.endswith("/") and is_worktree(path / n)):
             names.append(n)
     return names
+
+
+def _omitted(repo, tracked, children):
+    """列出未跟踪但被排除的 Git 忽略项与构建目录，供预览逐仓展示原因。"""
+    path = repo.path
+    scope = _untracked_scope(tracked)
+    child_rels = [p.relative_to(path).as_posix() for p in children if path in p.parents]
+
+    def in_children(name):
+        bare = name.rstrip("/")
+        return any(bare == rel or bare.startswith(rel + "/") for rel in child_rels)
+
+    def out_of_code_scope(name):
+        if tracked is None or "/" not in name:
+            return False
+        top = name.split("/", 1)[0]
+        if top in tracked:
+            return False
+        # 只保留新顶层目录本身，不展开其内部未跟踪内容。
+        return not (name.endswith("/") and name.count("/") == 1)
+
+    pairs = {}
+    ignored = run(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                  "--directory", *scope)
+    for name in ignored.split("\0"):
+        if (not name or in_children(name) or out_of_code_scope(name)
+                or (name.endswith("/") and is_worktree(path / name))):
+            continue
+        pairs.setdefault(name, "Git 忽略")
+    build = run(path, "ls-files", "-z", "--others", "--exclude-standard", "--directory", *scope)
+    for name in build.split("\0"):
+        if not name or name in pairs or in_children(name) or out_of_code_scope(name):
+            continue
+        if OUTPUT.intersection(name.lower().split("/")[:-1]):
+            pairs[name] = "构建产物或压缩包"
+    if tracked is not None:
+        # code 根仓 scope 不进入新顶层目录，单独列出顶层构建目录供预览核对。
+        try:
+            for child in path.iterdir():
+                name = child.name + "/"
+                if (child.name not in tracked and child.is_dir()
+                        and child.name.lower() in OUTPUT and name not in pairs
+                        and not in_children(name) and not linked(child)
+                        and not is_worktree(child)):
+                    pairs[name] = "构建产物或压缩包"
+        except OSError:
+            pass
+    return sorted(pairs.items())
 
 
 def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
@@ -1087,6 +1139,11 @@ def snapshot(repo, children, key, index, upstream, ahead, *, pending_url=""):
             skipped.append((name, why))
         else:
             changes.append((name, "删除" if "D" in xy else "新增" if xy in ("??", "A ") else "修改"))
+    seen = {name for name, _ in skipped}
+    for name, why in _omitted(repo, tracked, children):
+        if name not in seen:
+            skipped.append((name, why))
+            seen.add(name)
     staged_tree = run(path, "write-tree")
     if not changes and repo.head:
         # 无需复制整个索引。保留暂存树和基准树的独立校验，检测扫描期间的暂存操作。
