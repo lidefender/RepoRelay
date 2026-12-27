@@ -1,8 +1,8 @@
 # RepoRelay 0.24.0 · 远程多仓同步逐仓结果与预览失败统一报告加固
 
-状态：规格预审已完成，离线实现与全量回归通过，待 PR 合入。目标版本 `0.24.0`。
+状态：规格预审与 P0①「同步结果中心」增量预审已完成，P0① 已实现并通过全量回归（154 项：153 通过、1 项 Windows 原地替换实测跳过，耗时 121.268 秒），待推送更新 PR #3。目标版本 `0.24.0`。
 
-**用户边界（覆盖项目默认发版规则）**：本次只开发、提交并开 PR，不打 tag、不发布 Release、不触发 `Windows Release` 工作流（`workflow_dispatch` 也不运行），不实际同步/拉取/推送/修改用户真实仓库，不迁移规则文件。
+**用户边界（覆盖项目默认发版规则）**：本次只开发、提交并开 PR，不打 tag、不发布 Release、不触发 `Windows Release` 工作流（`workflow_dispatch` 也不运行），不实际同步/拉取/推送/修改用户真实仓库，不迁移规则文件。按 2026-12-27 协调者范围更新，文档（`README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md`）由文档 worker 统一维护，本 worker 不再修改；本次可修改 `app.py`、`relay.py`、`project_ui.py`、`test_app.py`、`test_relay.py` 与本规格文件；不修改 `large_files.py`、`test_large_files.py`、`updater.py`、`build_win.py`、`.github/workflows/release.yml`。
 
 ## 1. 背景与问题
 
@@ -110,4 +110,108 @@
   - B6 Qt 测试注入：采纳，改用 `app.confirm` side_effect 在预览后执行前做本地 Git 操作制造执行失败；预览失败用本地不存在 bare 路径或已暂存排除项；同步真实冲突沿用本地裸仓分叉与冲突弹窗关闭；不使用 POSIX-only hook。
   - B7 发版规则/文档：采纳，用户边界已在规格顶部明确覆盖 AGENTS 默认发版规则；补齐 0.23.1/0.23.2 历史与本轮记录，在线更新结论标“待验证”。
   - 边界建议：表格第 4 列/逐仓日志原因保留、拉取无预览原格式、取消/无计划原日志、测试性能拆分、Plan 兼容均已纳入；未发现需修改 updater/发布流程的真实缺陷。
+- 未决冲突：无。
+
+## 7. P0① 扩展：同步结果中心（2026-12-27 范围更新）
+
+### 7.1 目标与覆盖操作
+
+在 2.1–2.4 的逐仓汇总加固基础上，新增**同步结果中心**，覆盖操作模式（沿用 `operate` 现有 preview mode 键名）：
+
+| 用户操作 | mode | 结果中心 operation 文案 |
+| --- | --- | --- |
+| 保存快照（保存当前快照 / 单仓保存此仓快照） | `snapshot` | 保存快照 |
+| 预览并推送（预览 / 单仓/批量） | `push` | 预览并推送 |
+| 一键同步 | `sync` | 一键同步 |
+| 一键提交本地快照并同步（含单仓保存此仓快照并同步） | `sync_snapshot` | 一键提交本地快照并同步 |
+
+- 每次上述批量操作结束后，在中文界面按仓库展示分类结果：**成功 / 无需同步 / 跳过 / 冲突 / 失败**（五类固定中文名称，计数即使为 0 也展示）。
+- 一键拉取不纳入本次结果中心（无预览阶段，且 P0② 重试规格仅列上述四种模式）；保留原有 `拉取结束 · 共 N 个仓库，未完成 M 个` 汇总、逐仓日志与冲突弹窗行为，不回归。
+
+### 7.2 分类、阶段与计数映射
+
+每个仓库一条 `RepoResult`，分类、阶段与事件映射固定如下：
+
+| 场景 | 分类 | 阶段 `stage` | preview_failed | execution_failed |
+| --- | --- | --- | --- | --- |
+| 预览阶段异常（原确认框“跳过”） | 失败 | 预览阶段 | True | False |
+| 预览成功但无需执行（已是最新/空仓库/无本地改动/仅排除项/一键同步有未保存改动且无可同步提交） | 无需同步 | 预览阶段 | False | False |
+| 执行成功且结果非“无需…” | 成功 | 预览阶段 → 执行阶段 | False | False |
+| 执行返回“无需…”/“已是最新”/“空仓库，无需同步” | 无需同步 | 预览阶段 → 执行阶段 | False | False |
+| 执行阶段 `MergeConflict` / `MergePending` | 冲突 | 执行阶段 | False | True |
+| 执行阶段其他异常 | 失败 | 执行阶段 | False | True |
+| 取消预览时本应进入执行计划的预览成功项 | 跳过 | 预览阶段 | False | False |
+| 取消预览时预览阶段异常项 | 失败 | 预览阶段 | True | False |
+| 取消预览时本来就无需执行的预览成功项（已是最新/空仓库/无改动/仅排除项/一键同步 dirty 无提交） | 无需同步 | 预览阶段 | False | False |
+
+- 采纳增量预审建议 (A)：**预览阶段异常归“失败”而不是“跳过”**，使 P0②“仅重试失败仓库”能选中预览失败仓库，且全预览失败不会显示“失败 0”；“跳过”仅用于取消预览时原本应执行但未执行的计划项。分类固定常量：`RESULT_SUCCESS="成功"`、`RESULT_NOOP="无需同步"`、`RESULT_SKIPPED="跳过"`、`RESULT_CONFLICT="冲突"`、`RESULT_FAILED="失败"`；阶段常量 `STAGE_PREVIEW="预览阶段"`、`STAGE_EXECUTE="执行阶段"`、`STAGE_BOTH="预览阶段 → 执行阶段"`。
+- 计数关系：五类计数之和 = `total`（唯一仓库并集数）；`preview_failed` = 预览阶段异常项数（`preview_failed=True`，含取消时已发生的预览异常）；`execution_failed` = 冲突数 + 执行失败数（`execution_failed=True`）。`preview_failed` 与 `execution_failed` 是与五类交叉的计数，不参与五类求和；`status="completed"` 只表示流程结束，不代表全部成功。预览-only/取消/无计划场景必须显式传 `execution_events={}`，`execution_failed` 必须为 0，不能复用会把预览事件计入 `execution_failed` 的 `batch_counts()`。
+- 现有 `finish()` 汇总行语义保持不变：`preview_failed`/`execution_failed` 与结果中心计数在完成批次中一致（`execution_failed` 含冲突）；`本次同步共 …`、`推送结束…` 等日志文本与顺序不改，结果中心不向底部日志追加新行。
+- 同一仓库的预览结果与执行结果分别保存在 `preview_result` / `execution_result`，并合并进 `detail`；UI 中通过可展开子项同时展示“预览阶段”和“执行阶段”信息；跳过/失败/冲突的 `stage` 必须明确标出阶段。
+- 每个仓库必须提供中文 `reason`、中文 `suggestion`、`detail`：
+  - 未成功仓库：中文 `reason`（异常首行/无改动原因/取消原因）、按关键字表给出的中文 `suggestion`、`detail` 保留完整失败信息/跳过原因/冲突文件/计划排除详情/提交哈希等；未命中关键字时使用中文兜底建议（如 `查看详情并处理问题后重新发起「{operation}」`）。
+  - 成功仓库：`reason` 基于 `relay` 执行结果串与 `Plan` 在 `app` 层拼装，包含提交哈希、待推/待拉/待保存数量、排除数量等关键信息（不修改 `relay.publish`/`save_snapshot` 返回串以免破坏旧断言）；`detail` 列出预览摘要（待提交/待推/待拉/排除数量、改动与跳过文件）与执行结果、提交哈希；`suggestion` 为“无需操作”。
+- `preview_result` / `execution_result` 是人类可读摘要，不直接展示 dataclass repr：
+  - `preview_result`：预览异常为 `预览失败 · {异常全文}`；预览成功为 `预览成功 · {Plan 摘要}`（按 mode：快照 `待保存 N 项 · 排除 K 项`；推送 `待提交 N 项 · 待推 A 个提交 · 排除 K 项`；一键同步 `待推 A 个提交 · 待拉 B 个提交[ · 有未保存改动]`；同步快照 `待提交 N 项 · 待推 A 个提交 · 待拉 B 个提交 · 排除 K 项`）。
+  - `execution_result`：执行成功/无需同步为 `relay` 返回串原文；执行冲突/失败为 `冲突 · {异常原文}` / `失败 · {异常原文}`；未执行统一写 `未执行（预览阶段失败）`、`未执行（无需同步）` 或 `未执行（已取消预览）`。
+  - `detail` 固定包含：`结果：{分类}（{阶段}）`、`预览阶段：{preview_result}`、`执行阶段：{execution_result}`、Plan 改动/跳过文件及原因逐项、`提交哈希：{commit}`（成功且有哈希时）、`冲突文件：{files}`（`MergeConflict` 时解析 `合并冲突 · …`）、`建议：{suggestion}`；无对应内容省略该行。
+  - `commit` 提取：仅执行成功/无需同步的执行结果串中匹配 `[0-9a-f]{7,40}` 的首个哈希；失败/冲突/跳过/未执行/无需同步无哈希时为空串。
+  - 建议关键字表（按顺序匹配）：冲突/MergePending 提示“先人工解决合并冲突（或完成合并/放弃合并保留改动）后重新预览，不会自动重试未解决冲突”；`Git fetch 失败`/远端连接超时/网络错误提示检查远端与网络后重新扫描预览；私钥/凭证/认证/权限提示检查凭证与权限；`已暂存的排除项` 提示移出暂存区或手动处理；`部分暂存`/暂存区问题提示整理暂存区；`预览后`/`已变化`/`已更新`/`状态变化` 提示重新预览；`未整合`提示先拉取/同步；`未提交的已跟踪改动`/`保存当前快照` 提示保存快照或改用一键提交快照并同步；`新顶层目录`提示使用项目建仓；`重叠`/`关联工作树`提示处理路径重叠；`没有共同历史`/远端拒绝/校验失败提示核对远端分支与历史；`钩子`/索引问题提示检查钩子与暂存区；`本地提交.*已保留`提示排查远端拒绝后重新预览；无需同步且有未保存改动提示使用保存快照或一键提交快照并同步；其余走中文兜底。
+- 总数：`BatchResult` 提供成功/无需同步/跳过/冲突/失败各自数量、涉及仓库总数、预览失败数、执行失败数；部分成功不得显示为全部成功。
+
+### 7.3 界面方案
+
+- 在主窗口主表下方嵌入 `SyncResultCenter(QWidget)`（`self.result_center`），标题“同步结果中心”，包含摘要标签与可展开 `QTreeWidget`；列：`仓库 / 分类 / 阶段 / 原因 / 建议`；每个仓库项有一个跨列子项展示 `详情：…`（多行预览/执行/冲突/排除/提交哈希信息），失败/冲突/跳过项默认展开，成功/无需同步可折叠。
+- 摘要固定格式（`BatchResult.summary_text()` 与 UI 标签完全一致）：
+  - 初始占位：`尚未执行批量操作`。
+  - 完成批次：`{operation} · [可选 message · ]成功 X 个 · 无需同步 Y 个 · 跳过 Z 个 · 冲突 C 个 · 失败 F 个 · 共 N 个仓库 · 预览失败 P 个 · 执行失败 E 个`。
+  - 取消：`{operation} · {原取消日志} · 成功 0 个 · 无需同步 … · 跳过 … · 冲突 0 个 · 失败 … · 共 N 个仓库 · 预览失败 P 个 · 执行失败 0 个`；四种 mode 的取消 message 固定为原日志：snapshot=`已取消保存快照，未生成本地提交`、push=`已取消提交和推送`、sync/sync_snapshot=`已取消同步，未提交、合并或推送`。
+  - 空批次：`{operation} · 未选择可操作的仓库，未执行 · 成功 0 个 · 无需同步 0 个 · 跳过 0 个 · 冲突 0 个 · 失败 0 个 · 共 0 个仓库 · 预览失败 0 个 · 执行失败 0 个`。
+  - 无可计划完成 message：snapshot=`没有可保存的本地改动`；push=`没有可推送的内容`；sync dirty=`没有可同步的已提交内容（工作区有未保存改动，未自动提交）`、否则 `没有可同步的内容`；sync_snapshot=`没有可同步的内容`。
+- 所有结果更新在主线程完成；不新增模态弹窗阻塞已有冲突弹窗与确认框。保留主表第 4 列状态、底部逐仓日志、冲突弹窗及“在 VS Code 中打开 / 放弃合并（保留改动）”操作。
+- 取消预览：仅在确认框实际弹出后被拒绝时产生 `status="cancelled"`；不进入执行阶段、不提交/合并/推送，保留原取消日志；按 7.2 分类（预览异常→失败、计划项→跳过、本来无需执行项→无需同步）。
+- 无可执行计划（全部预览失败或全部已是最新）：不会弹确认框，`status="completed"`，保留“没有可保存的本地改动/没有可同步的内容/没有可推送的内容”日志；结果中心按 7.2 展示失败/无需同步分类与准确总数（`preview_failed` 为异常数，`execution_failed=0`）。
+- 空批次（复选框未选任何仓库）：在 `operate` 返回前按入口标题推导 mode（仅四种预览入口；`snapshot_single`/`sync_with_snapshot_single` 未就绪 guard 不更新结果中心），结果中心 `status="empty"`、`items=[]`、总数为 0、摘要如 7.3 所示，保留原警告；`拉取`/`扫描`/`恢复`/规则同步/单仓 guard 失败不触碰结果中心。
+- 生命周期：预览阶段 `finish()` 不写结果中心；仅在终态写入一次——`approve` 无计划分支（completed）、取消分支（cancelled）、执行阶段 `finish()`（completed）、空批次 `operate`（empty）。冲突弹窗与主表/日志仍由原流程处理；结果构建不得依赖 `self.repos[path]`（`report_conflicts` 会 pop）或磁盘路径存在（兼容直接调用 `approve` 的测试），只读事件中的 Plan/异常/字符串与 `self.name(path)`。
+
+### 7.4 结构化数据接口（供 P0② 失败重试接入）
+
+在 `app.py` 定义并保留以下公开结构（不实现重试按钮/重试逻辑）：
+
+- 分类/阶段常量：`RESULT_SUCCESS="成功"`、`RESULT_NOOP="无需同步"`、`RESULT_SKIPPED="跳过"`、`RESULT_CONFLICT="冲突"`、`RESULT_FAILED="失败"`、`RESULT_CATEGORIES` 五类顺序；`STAGE_PREVIEW`/`STAGE_EXECUTE`/`STAGE_BOTH` 如上。
+- `MODE_OPERATIONS = {"snapshot": "保存快照", "push": "预览并推送", "sync": "一键同步", "sync_snapshot": "一键提交本地快照并同步"}`；`MODE_PREVIEW_TITLES = {"snapshot": "快照预览", "push": "预览", "sync": "同步预览", "sync_snapshot": "同步快照预览"}`；`PREVIEW_ACTIONS` 按 mode 提供与现有入口一致的预览函数（snapshot→preview_snapshot 不 fetch；push→preview；sync→preview(sync=True, take_snapshot=False)；sync_snapshot→preview(sync=True, take_snapshot=True)），供 P0② 保持原操作模式，且每次重试都重新走现有预览/确认/执行与后续 P0③ 检查。
+- `@dataclass class RepoResult`：`path: Path`、`name: str`、`mode: str`、`operation: str`、`stage: str`、`category: str`、`reason: str`、`suggestion: str`、`detail: str`、`preview_result: str = ""`、`execution_result: str = ""`、`preview_failed: bool = False`、`execution_failed: bool = False`、`commit: str = ""`。
+- `@dataclass class BatchResult`：`operation: str`、`mode: str`、`status: str = "completed"`、`message: str = ""`、`items: list = field(default_factory=list)`、`root: Path | None = None`。
+  - property：`total`（`len(items)`）、`counts`（每次返回按 `RESULT_CATEGORIES` 顺序且五键恒存在的新 dict）、`preview_failed`（`preview_failed=True` 项数）、`execution_failed`（`execution_failed=True` 项数）。
+  - method：`get_item(path)` 返回首个匹配 `RepoResult` 或 `None`；`replace_item(item)` 按 `path` 原地替换首个匹配项，未命中则追加，不改变 `operation/mode/status/message/root`，不做 `mode` 强校验（调用方保证），返回 `None`；`summary_text()` 返回 7.3 精确摘要串。
+- `Window.batch_result: BatchResult | None` 保存最近一次结果中心结构化数据；`Window.result_center`（`SyncResultCenter`）公开 `summary_label`、`tree`、`set_batch(batch)`；`SyncResultCenter` 行顺序按 `RESULT_CATEGORIES` 顺序再按 `name`/`path` 排序（不依赖线程完成顺序），每仓固定一个详情子项（`详情：…`，跨列显示，完整 `detail` 放入 tooltip），失败/冲突/跳过默认展开，成功/无需同步默认折叠。
+- `Window._build_batch_result(mode, preview_events=None, execution_events=None, *, status="completed", message="") -> BatchResult` 纯函数式读取事件（不访问磁盘/Git/`self.repos`/`self.rows`），支持现有直接调用 `approve` 的测试。`Window.update_batch_item(item) -> BatchResult`：`batch_result` 为 None 时新建批次，否则 `replace_item` 后刷新树与摘要并返回当前批次。
+- P0② 重试接口预留（本次不实现按钮/重试调用）：
+  - `Window.operate_mode(mode, paths=None, batch_target=None)` 是现有四个入口与 P0② 共用的按模式操作入口，内部调用 `operate(MODE_PREVIEW_TITLES[mode], PREVIEW_ACTIONS[mode], paths=paths, result_mode=mode, batch_target=batch_target)`。
+  - `operate`/`start`/`approve` 增加可选 `batch_target`；普通操作为 None，按现有整批新建并替换 `self.batch_result`；传入已有 `batch_target` 时表示重试子集：预览/执行仍走原确认边界，终态时把本子集构建的 `RepoResult` 通过 `replace_item` 合并回 `batch_target`（保留其他仓库结果，计数自动重算），并刷新结果中心；若用户取消重试预览，则保持原 `batch_target` 与结果中心不变（不新建 cancelled 批次）。预览阶段 `finish()` 不写结果中心；执行 `finish()` 只写一次。
+  - P0② 可从 `batch_result.items` 取 `item.path`/`item.mode`，调用 `operate_mode(item.mode, paths=[item.path], batch_target=batch_result)` 重试；成功/无需同步/跳过/冲突项不参与“仅重试失败仓库”；冲突需人工处理后重新预览。
+- 同一工作区根内 `rescan`/`rescan_single` 保留现有 `batch_result` 与结果中心（方便修复后重试）；工作区根切换到不同路径时清空结果中心与 `batch_result`；`拉取`、`扫描`、`恢复`、规则同步不覆盖已有结果中心。
+- P0③ 接入点预留：`_build_repo_result` 对 `Plan`/`Exception`/`str` 之外的暂停/检查结果对象按鸭子类型读取 `category`（五类之一）、`stage`、`reason`、`suggestion`、`detail`（若提供），否则归“失败”并保留 `str(value)` 为原因/详情，绝不静默归入“无需同步”；P0③ 接入大文件检查时无需改写本分类骨架。本次不修改 `large_files.py`。
+
+### 7.5 验收与测试
+
+- 新增/扩展离屏 Qt 测试覆盖：
+  1. 推送、保存快照、同步快照、一键同步（含部分失败/预览失败+执行失败+成功+无需同步同批）结果中心五类计数、总数、阶段计数、逐仓分类/阶段/原因/建议/详情、成功仓库提交哈希/数量信息；确认现有日志断言与冲突弹窗不回归。
+  2. 冲突（执行阶段 `MergeConflict`；并对 `MergePending` 做结构化分类断言）显示冲突分类、中文原因/建议/详情；冲突弹窗仍打开且其他仓库结果准确。
+  3. 全成功、全部/部分无需同步、全预览失败无计划、取消预览（保留取消日志且无提交/合并/推送）、空批次（无选择）的结果中心文案与计数准确。
+  4. 每个仓库项存在可展开详情子项，包含预览阶段与执行阶段结果、失败信息/跳过原因/冲突文件、成功提交哈希与待推/待拉/排除数量。
+  5. `BatchResult`/`update_batch_item` 回写测试：替换某个仓库结果后计数、摘要文本与树项同步更新（验证 P0② 接口可用），但不实现重试按钮/逻辑。
+  6. `BatchResult`/`_build_batch_result` 纯构造测试：五类计数之和=total、preview_failed/execution_failed 交叉关系、get_item/replace_item（原地替换、追加、未知 path、重复 path）、update_batch_item（None/已有批次/树与摘要同步）、summary_text 精确串；MergeConflict/MergePending/预览异常/取消/无需/成功映射；`operate_mode(..., batch_target=...)` 重试子集合并到原批次且计数重算、取消重试预览不覆盖原批次；同根 rescan 保留、切换根清空、拉取/扫描/规则不覆盖结果中心；单仓 guard 不产生空批次；P0③ 非 Exception 暂停对象扩展分类断言。
+- 验证命令：`~/.venvs/reporelay/bin/python -m py_compile *.py`、`git -c core.whitespace=cr-at-eol diff --check`、`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`；提交前确认 `git diff origin/main --stat` 仅含允许修改文件；不修改文档/版本/大文件模块/发布脚本。
+
+### 7.6 P0① 增量预审记录
+
+- 预审时间：2026-12-27。审查来源：复用只读 `subagent` `spec-reviewer`（环境无 teammate，增量阅读 `batch-results.md` 第 7 节、`retry-failures.md`、当前 `app.py`/测试与主分支文档，只返回意见，未修改文件）。
+- 处理决定：
+  - 阻塞 1（预览异常分类）：采纳方案 (A)，预览阶段异常归“失败”且 `preview_failed=True`、stage=预览阶段；“跳过”仅用于取消预览时本应执行但未执行的计划项；取消时本来无需执行项保持“无需同步”，预览异常仍归“失败”；全预览失败显示失败数>0、`preview_failed>0`、`execution_failed=0`。
+  - 阻塞 2（取消/阶段/计数）：采纳，明确取消仅确认框拒绝时 `status=cancelled`、无计划为 `completed`；`preview_failed` 与 `execution_failed` 为交叉计数，五类计数和=total，预览-only 显式 `execution_events={}`、`execution_failed=0`；结果构建纯事件读取、不依赖 `self.repos`/磁盘，支持直接调用 `approve` 的测试；现有 finish/本次同步日志文本与顺序不改。
+  - 阻塞 3（mode/生命周期）：采用只回写原批次的 `batch_target` 接口，`operate_mode(mode, paths, batch_target)` 暴露稳定模式→预览入口映射（含 `MODE_PREVIEW_TITLES`/`PREVIEW_ACTIONS`），执行阶段传递原 mode；预览 `finish()` 不写结果中心，终态各写一次；冲突弹窗保持非模态结果面板不抢占 `activeModalWidget()`。
+  - 阻塞 4（P0② 接口）：采纳，`BatchResult`/`Window.update_batch_item`/`operate_mode(..., batch_target=...)` 支持重试子集合并回原批次、保留其他仓库结果并重算计数；取消重试预览保持原批次；本次不实现重试按钮/逻辑。
+  - 阻塞 5（字段/文案契约）：采纳，明确定义 property/method、默认值、替换/追加/未知路径/None 行为、摘要精确串、preview_result/execution_result/detail/commit/suggestion 构造与关键字表；同时预留 P0③ 暂停对象鸭子类型分类扩展点；结果中心同一根 rescan 保留、切换根重置，拉取/扫描/规则同步不覆盖。
+  - 测试补充：已纳入 7.5 第 6 项（纯构造/映射/回写/重试子集合并/生命周期/扩展分类）与全模式/混合批次/冲突弹窗兼容断言。
 - 未决冲突：无。
