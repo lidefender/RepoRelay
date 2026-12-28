@@ -6,18 +6,20 @@ import re
 import sys
 import time
 from collections import deque
-from threading import Event
+from threading import Event, get_ident, local as thread_local
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSettings, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
-    QTableWidget, QTableWidgetItem, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+    QMessageBox, QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import catalog
@@ -31,6 +33,7 @@ import project_ui
 import projects
 import rules
 import rules_ui
+import scheduled_sync as scheduled
 import updater
 import worktree_ui
 from accounts import Accounts
@@ -184,6 +187,18 @@ class BatchResult:
         if self.message:
             return f"{self.operation} · {self.message} · {body}"
         return f"{self.operation} · {body}"
+
+
+@dataclass(frozen=True)
+class ScheduledWorkspaceSnapshot:
+    root: Path | None = None
+    scan_ready: bool = False
+    scanning: bool = False
+    boundaries: tuple = ()
+    worktrees: tuple = ()
+    ignored: frozenset = frozenset()
+    repo_paths: tuple = ()
+    accounts: object = None
 
 
 def _first_line(text):
@@ -761,8 +776,25 @@ def confirm(parent, title, hint, text, action, commit=False, default_message=Non
     return message.text().strip() if dlg.exec() else None
 
 
+def _manual_guard(action):
+    """手动写操作入口与定时租约互斥：入口前原子登记手动占用，结束后释放。"""
+    def decorator(method):
+        @wraps(method)
+        def wrapper(self, *args, **kwargs):
+            if not self._begin_manual_guard(action):
+                return None
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._end_manual_guard()
+        return wrapper
+    return decorator
+
+
 class Window(QMainWindow):
-    def __init__(self, initial="", settings=None, *, check_updates=None, device_store_dir=None):
+    def __init__(self, initial="", settings=None, *, check_updates=None, device_store_dir=None,
+                 plan_path=None, scheduled_store=None, scheduled_clock=None,
+                 scheduled_local_time=None, scheduled_tick_ms=30000):
         super().__init__()
         self.setWindowTitle("RepoRelay  ·  多仓库同步")
         self.resize(1190, 800)
@@ -776,7 +808,27 @@ class Window(QMainWindow):
         self.scan_token = None
         self.scan_entries = {}
         self.scan_scope = None
+        self.scan_ready = False
         self.next_scan = None
+        self._main_thread_id = get_ident()
+        self._scheduled_store_override = scheduled_store
+        self._scheduled_plan_path = Path(plan_path) if plan_path is not None else None
+        self._scheduled_clock_override = scheduled_clock
+        self._scheduled_local_time_override = scheduled_local_time
+        self._scheduled_tick_ms = scheduled_tick_ms
+        self.scheduled_store = None
+        self.scheduled_engine = None
+        self.scheduled_tick_timer = None
+        self.scheduled_tick_worker = None
+        self.scheduled_run_worker = None
+        self.scheduled_dialog = None
+        self.scheduled_last_batch = None
+        self.scheduled_last_batches = {}
+        self._scheduled_thread_context = thread_local()
+        self._manual_guard_depth = 0
+        self._scheduled_logged_skips = {}
+        self._scheduled_logged_errors = {}
+        self._scheduled_logged_persist = {}
         self.update_worker = None
         self.download_worker = None
         self.available_update = None
@@ -905,6 +957,7 @@ class Window(QMainWindow):
         self.details.setPlaceholderText("操作记录会显示在这里。遇到合并冲突时，仅暂停对应仓库。")
         layout.addWidget(self.details, 1)
         self.setup_menubar()
+        self._init_scheduled_sync()
         if self.folder.text() and Path(self.folder.text()).is_dir():
             self.rescan()
         if check_updates is None:
@@ -958,6 +1011,8 @@ class Window(QMainWindow):
         sync_menu.addAction("编辑规则…", self.edit_rules)
         sync_menu.addAction("同步规则…", self.sync_rules)
         sync_menu.addSeparator()
+        self.scheduled_action = sync_menu.addAction("定时自动同步…", self.open_scheduled_sync)
+        sync_menu.addSeparator()
         self.device_status_action = sync_menu.addAction("多设备状态总览…", self.open_device_status)
         self.device_settings_action = sync_menu.addAction(
             "多设备状态设置…", self.open_device_settings)
@@ -986,6 +1041,370 @@ class Window(QMainWindow):
 
     def warn(self, text):
         QMessageBox.warning(self, "RepoRelay", str(text))
+
+    # ---------- 定时自动同步 ----------
+
+    def _init_scheduled_sync(self):
+        if self._scheduled_store_override is not None:
+            store = self._scheduled_store_override
+        else:
+            path = (self._scheduled_plan_path if self._scheduled_plan_path is not None
+                    else scheduled.default_plan_path())
+            store = scheduled.PlanFileStore(path)
+        self.scheduled_store = store
+        self.scheduled_engine = scheduled.ScheduledSyncEngine(
+            store,
+            clock=self._scheduled_clock_override,
+            local_time=self._scheduled_local_time_override,
+            identity_for=self._scheduled_identity_for,
+            scope_for=self._scheduled_scope_for,
+            manual_busy=self._scheduled_manual_busy_reason,
+            runner=None,
+        )
+        errors = tuple(self.scheduled_engine.load_errors or ())
+        if errors:
+            self.log("定时自动同步计划文件加载错误 · " + "；".join(errors))
+        report = self.scheduled_engine.last_start_report
+        if report is not None:
+            if report.missed:
+                self.log(
+                    f"定时自动同步启动恢复 · {len(report.missed)} 个计划错过应用未运行期间的槽位，"
+                    "未自动补跑，已排到下一个未来时间")
+            if report.recovered:
+                self.log(
+                    f"定时自动同步启动恢复 · {len(report.recovered)} 个计划上次执行中断，"
+                    "已按已消费槽位处理且未自动重跑")
+            if report.persist_error:
+                self.log(f"定时自动同步启动恢复保存失败 · {report.persist_error}")
+        try:
+            interval = int(self._scheduled_tick_ms)
+        except (TypeError, ValueError):
+            interval = 30000
+        if interval > 0:
+            self.scheduled_tick_timer = QTimer(self)
+            self.scheduled_tick_timer.setInterval(interval)
+            self.scheduled_tick_timer.timeout.connect(self._scheduled_tick)
+            self.scheduled_tick_timer.start()
+
+    def _scheduled_workspace_snapshot(self):
+        root = self.root
+        ignored = frozenset(Path(p) for p in self.ignored)
+        repo_paths = tuple(Path(p) for p in self.repos)
+        return ScheduledWorkspaceSnapshot(
+            root=Path(root) if root is not None else None,
+            scan_ready=bool(self.scan_ready),
+            scanning=self.scan_token is not None,
+            boundaries=tuple(Path(p) for p in self.boundaries),
+            worktrees=tuple(Path(p) for p in self.worktrees),
+            ignored=ignored,
+            repo_paths=repo_paths,
+            accounts=self._accounts_snapshot(),
+        )
+
+    def _scheduled_scope_for(self, root):
+        snapshot = getattr(self._scheduled_thread_context, "snapshot", None)
+        if snapshot is None:
+            if get_ident() != self._main_thread_id:
+                return None
+            snapshot = self._scheduled_workspace_snapshot()
+        if not snapshot.scan_ready or snapshot.scanning or snapshot.root is None:
+            return None
+        try:
+            root_path = Path(root)
+        except (TypeError, ValueError):
+            return None
+        current = Path(snapshot.root)
+
+        def norm(value):
+            return os.path.normcase(os.path.normpath(str(value)))
+
+        if norm(root_path) != norm(current):
+            return None
+        children = []
+        for candidate in (*snapshot.boundaries, *snapshot.worktrees):
+            try:
+                if candidate == current or candidate.is_relative_to(current):
+                    children.append(candidate)
+            except (OSError, ValueError):
+                continue
+        ignored_paths = set(snapshot.ignored)
+        workspace_repos = []
+        for candidate in snapshot.repo_paths:
+            try:
+                if candidate == current or candidate.is_relative_to(current):
+                    if candidate in ignored_paths:
+                        continue
+                    key = "." if candidate == current else candidate.relative_to(current).as_posix()
+                    if key not in workspace_repos:
+                        workspace_repos.append(key)
+            except (OSError, ValueError):
+                continue
+        workspace_repos.sort()
+        scope_root = Path(os.path.normpath(str(root)))
+        return scheduled.WorkspaceScope(
+            root=scope_root,
+            children=tuple(children),
+            ignored=frozenset(str(p) for p in snapshot.ignored),
+            workspace_repos=tuple(workspace_repos),
+        )
+
+    def _scheduled_identity_for(self, repo):
+        snapshot = getattr(self._scheduled_thread_context, "snapshot", None)
+        accounts = snapshot.accounts if snapshot is not None and snapshot.accounts is not None else self.accounts
+        return accounts.identity(repo.path, repo.url)
+
+    def _scheduled_manual_busy_reason(self):
+        if self.scan_token is not None:
+            return "应用正在扫描工作区"
+        if self.confirming:
+            return "应用正在等待确认"
+        if self.busy or self.worker is not None or self.download_worker is not None:
+            return "应用正在执行手动同步或预览操作"
+        return ""
+
+    def _scheduled_busy_message(self, action="执行手动操作"):
+        engine = getattr(self, "scheduled_engine", None)
+        if engine is None or not engine.is_busy():
+            return ""
+        lease = engine.active_lease()
+        if lease is not None:
+            label = scheduled.TRIGGER_LABELS.get(lease.trigger, lease.trigger)
+            return (f"定时同步正在执行（计划 {lease.plan_id} · {label}），"
+                    f"暂不能{action}；请等待完成后重试")
+        return f"定时同步正在执行，暂不能{action}；请等待完成后重试"
+
+    def _reject_if_scheduled_busy(self, action="执行手动操作"):
+        message = self._scheduled_busy_message(action)
+        if message:
+            self.log(message)
+            self.warn(message)
+            return True
+        return False
+
+    def _begin_manual_guard(self, action="手动操作"):
+        engine = getattr(self, "scheduled_engine", None)
+        if self._manual_guard_depth > 0:
+            self._manual_guard_depth += 1
+            return True
+        if engine is None:
+            self._manual_guard_depth = 1
+            return True
+        ok, message = engine.begin_manual(f"应用正在执行手动操作（{action}）")
+        if not ok:
+            message = message or f"定时同步正在执行，暂不能{action}；请等待完成后重试"
+            self.log(message)
+            self.warn(message)
+            return False
+        self._manual_guard_depth = 1
+        return True
+
+    def _end_manual_guard(self):
+        if self._manual_guard_depth <= 0:
+            return
+        self._manual_guard_depth -= 1
+        if self._manual_guard_depth == 0:
+            engine = getattr(self, "scheduled_engine", None)
+            if engine is not None:
+                engine.end_manual()
+
+    def _log_scheduled_persist_error(self, plan_id, persist_error):
+        if not persist_error:
+            return
+        if self._scheduled_logged_persist.get(plan_id) == persist_error:
+            return
+        self._scheduled_logged_persist[plan_id] = persist_error
+        self.log(f"定时自动同步状态保存失败 · 计划 {plan_id} · {persist_error}")
+
+    def _scheduled_tick(self):
+        engine = getattr(self, "scheduled_engine", None)
+        if engine is None:
+            return
+        worker = self.scheduled_tick_worker
+        if worker is not None and worker.isRunning():
+            return
+        snapshot = self._scheduled_workspace_snapshot()
+        worker = ScheduledTickWorker(self, engine, snapshot)
+        self.scheduled_tick_worker = worker
+        worker.completed.connect(lambda report, error, w=worker: self._scheduled_tick_done(w, report, error))
+        worker.start()
+
+    def _scheduled_tick_done(self, worker, report, error):
+        try:
+            if error is not None:
+                self.log(f"定时自动同步检查失败 · {error}")
+            elif report is not None:
+                self._handle_scheduled_tick_report(report)
+        finally:
+            if self.scheduled_tick_worker is worker:
+                self.scheduled_tick_worker = None
+            if worker.isRunning():
+                worker.wait(1000)
+            worker.deleteLater()
+
+    def _handle_scheduled_tick_report(self, report):
+        for outcome in report.outcomes:
+            if outcome.action == "ran":
+                self._scheduled_logged_skips.pop(outcome.plan_id, None)
+                self._scheduled_logged_errors.pop(outcome.plan_id, None)
+                self._scheduled_logged_persist.pop(outcome.plan_id, None)
+                self._handle_scheduled_batch(
+                    outcome.plan_id, outcome.batch, scheduled.TRIGGER_SCHEDULED,
+                    reason=outcome.reason, persist_error=outcome.persist_error)
+            elif outcome.action == "skipped":
+                reason = outcome.reason or "定时同步已跳过"
+                if self._scheduled_logged_skips.get(outcome.plan_id) != reason:
+                    self._scheduled_logged_skips[outcome.plan_id] = reason
+                    trigger = scheduled.TRIGGER_LABELS.get(scheduled.TRIGGER_SCHEDULED, "定时")
+                    self.log(f"定时自动同步跳过 · {trigger} · 计划 {outcome.plan_id} · {reason}")
+                if outcome.persist_error:
+                    self._log_scheduled_persist_error(outcome.plan_id, outcome.persist_error)
+            elif outcome.action == "error":
+                reason = outcome.reason or "定时同步调度错误"
+                if self._scheduled_logged_errors.get(outcome.plan_id) != reason:
+                    self._scheduled_logged_errors[outcome.plan_id] = reason
+                    self.log(f"定时自动同步调度错误 · 计划 {outcome.plan_id} · {reason}")
+                if outcome.persist_error:
+                    self._log_scheduled_persist_error(outcome.plan_id, outcome.persist_error)
+        if self.scheduled_dialog is not None:
+            self.scheduled_dialog.refresh_status()
+
+    def _scheduled_batch_to_result(self, batch):
+        data = batch.to_app_dict()
+        items = []
+        for item_data in data["items"]:
+            items.append(RepoResult(
+                path=Path(item_data["path"]),
+                name=item_data["name"],
+                mode=item_data["mode"],
+                operation=item_data["operation"],
+                stage=item_data["stage"],
+                category=item_data["category"],
+                reason=item_data["reason"],
+                suggestion=item_data["suggestion"],
+                detail=item_data["detail"],
+                preview_result=item_data["preview_result"],
+                execution_result=item_data["execution_result"],
+                preview_failed=item_data["preview_failed"],
+                execution_failed=item_data["execution_failed"],
+                commit=item_data["commit"],
+            ))
+        items.sort(key=lambda item: (
+            RESULT_CATEGORIES.index(item.category) if item.category in RESULT_CATEGORIES else 99,
+            item.name, str(item.path)))
+        local_time = self.scheduled_engine.local_time if self.scheduled_engine is not None else None
+        message_parts = [
+            f"触发方式 {batch.trigger_label}",
+            f"开始 {scheduled.format_local_time(batch.started_at, local_time)}",
+            f"结束 {scheduled.format_local_time(batch.finished_at, local_time)}",
+        ]
+        if batch.unselected:
+            message_parts.append(f"未选定 {len(batch.unselected)} 个")
+        if batch.message:
+            message_parts.append(str(batch.message))
+        message = " · ".join(message_parts)
+        return BatchResult(
+            operation=MODE_OPERATIONS.get(batch.mode, batch.operation),
+            mode=batch.mode,
+            status="completed",
+            message=message,
+            items=items,
+            root=Path(batch.root),
+        )
+
+    def _handle_scheduled_batch(self, plan_id, batch, trigger, *, reason="", persist_error=""):
+        if not isinstance(batch, scheduled.ScheduledBatchResult):
+            self.log(f"定时自动同步返回结果无效 · 计划 {plan_id}")
+            return None
+        self.scheduled_last_batch = batch
+        self.scheduled_last_batches[plan_id] = batch
+        result = self._scheduled_batch_to_result(batch)
+        self._publish_batch_result(result)
+        local_time = self.scheduled_engine.local_time if self.scheduled_engine is not None else None
+        self.log(
+            f"定时自动同步 · {batch.summary_text()} · "
+            f"开始 {scheduled.format_local_time(batch.started_at, local_time)} · "
+            f"结束 {scheduled.format_local_time(batch.finished_at, local_time)}")
+        for item in batch.items:
+            first = _first_line(item.reason)
+            self.log(f"【{item.name}】{item.category} · {item.action} · {first}")
+        if batch.unselected:
+            self.log("定时自动同步未选定仓库（不会自动同步） · " + "、".join(batch.unselected))
+        if persist_error:
+            self._log_scheduled_persist_error(plan_id, persist_error)
+        if isinstance(reason, str) and reason.startswith("定时同步执行异常"):
+            self.log(f"定时自动同步警告 · 计划 {plan_id} · {reason}")
+        if self.scheduled_dialog is not None:
+            self.scheduled_dialog.refresh_status()
+        return result
+
+    def start_scheduled_run(self, plan_id, dialog=None):
+        engine = getattr(self, "scheduled_engine", None)
+        if engine is None:
+            if dialog is not None:
+                dialog.show_feedback("定时同步引擎尚未初始化", error=True)
+            return False
+        worker = self.scheduled_run_worker
+        if worker is not None and worker.isRunning():
+            message = "立即试跑正在执行，请等待完成"
+            self.log("定时自动同步 · " + message)
+            if dialog is not None:
+                dialog.show_feedback(message, error=True)
+            return False
+        snapshot = self._scheduled_workspace_snapshot()
+        worker = ScheduledRunWorker(self, engine, plan_id, snapshot)
+        self.scheduled_run_worker = worker
+
+        def done(outcome, error, w=worker):
+            try:
+                if error is not None:
+                    message = f"立即试跑失败 · {error}"
+                    self.log("定时自动同步" + message)
+                    if dialog is not None:
+                        dialog.show_feedback(message, error=True)
+                elif outcome is not None:
+                    if not outcome.started:
+                        reason_text = outcome.reason or "立即试跑未开始"
+                        self.log(
+                            f"定时自动同步立即试跑未开始 · 计划 {outcome.plan_id} · {reason_text}")
+                        if dialog is not None:
+                            dialog.show_feedback(reason_text, error=True)
+                    else:
+                        self._scheduled_logged_skips.pop(outcome.plan_id, None)
+                        self._scheduled_logged_errors.pop(outcome.plan_id, None)
+                        self._scheduled_logged_persist.pop(outcome.plan_id, None)
+                        self._handle_scheduled_batch(
+                            outcome.plan_id, outcome.batch, scheduled.TRIGGER_MANUAL,
+                            reason=outcome.reason, persist_error=outcome.persist_error)
+                        if dialog is not None:
+                            dialog.refresh_status()
+                            if outcome.batch is not None:
+                                dialog.show_feedback(
+                                    "立即试跑完成 · " + outcome.batch.summary_text(), error=False)
+            finally:
+                if self.scheduled_run_worker is w:
+                    self.scheduled_run_worker = None
+                if w.isRunning():
+                    w.wait(1000)
+                w.deleteLater()
+                if dialog is not None:
+                    dialog.set_running(False)
+
+        worker.completed.connect(done)
+        worker.start()
+        if dialog is not None:
+            dialog.set_running(True)
+        return True
+
+    def open_scheduled_sync(self):
+        if self.scheduled_dialog is not None:
+            self.scheduled_dialog.show()
+            self.scheduled_dialog.raise_()
+            self.scheduled_dialog.activateWindow()
+            self.scheduled_dialog.refresh_status()
+            return
+        dlg = ScheduledSyncDialog(self, self)
+        self.scheduled_dialog = dlg
+        dlg.show()
 
     # ---------- 多设备同步状态总览 ----------
 
@@ -1212,6 +1631,9 @@ class Window(QMainWindow):
             reject("请先选择并扫描工作目录，再进入预览")
         if self._device_busy():
             reject("扫描或任务正在进行，请等待结束后再进入预览")
+        scheduled_busy = self._scheduled_busy_message("进入预览")
+        if scheduled_busy:
+            reject(scheduled_busy)
         if mode not in MODE_PREVIEW_TITLES:
             reject(f"不支持的操作模式 · {mode}")
         try:
@@ -1256,17 +1678,38 @@ class Window(QMainWindow):
         if self.worker or self.download_worker:
             event.ignore()
             self.warn("任务仍在执行，请等待结束后关闭")
-        else:
-            if self.device_dialog is not None:
-                self.device_dialog.close()
-            if self.update_worker and self.update_worker.isRunning():
-                self.update_worker.wait(3000)
-            event.accept()
+            return
+        engine = getattr(self, "scheduled_engine", None)
+        if engine is not None and engine.is_busy():
+            event.ignore()
+            self.warn("定时同步正在执行，请等待完成后退出")
+            return
+        for worker in (getattr(self, "scheduled_tick_worker", None),
+                       getattr(self, "scheduled_run_worker", None)):
+            if worker is not None and worker.isRunning():
+                event.ignore()
+                self.warn("定时同步正在检查或执行，请等待完成后退出")
+                return
+        timer = getattr(self, "scheduled_tick_timer", None)
+        if timer is not None:
+            timer.stop()
+        if self.device_dialog is not None:
+            self.device_dialog.close()
+        if engine is not None:
+            engine.stop()
+        if getattr(self, "scheduled_dialog", None) is not None:
+            dialog = self.scheduled_dialog
+            self.scheduled_dialog = None
+            dialog.close()
+        if self.update_worker and self.update_worker.isRunning():
+            self.update_worker.wait(3000)
+        event.accept()
 
     def invalidate(self):
         if self.scan_token is not None:
             self.cancel_scan()
             return
+        self.scan_ready = False
         self.root = None
         self.rows.clear()
         self.folders.clear()
@@ -1569,6 +2012,7 @@ class Window(QMainWindow):
             self.log(f"【{repo_name}】打开 VS Code 失败 · {exc}")
             self.warn(exc)
 
+    @_manual_guard("完成合并")
     def finish_merge_for(self, path):
         if self.worker or not self.root:
             return
@@ -1591,7 +2035,7 @@ class Window(QMainWindow):
             return
         self.log(f"【{repo_name}】已完成合并提交 · {head[:8]}")
         self.rescan_single(path)
-
+    @_manual_guard("放弃合并")
     def abort_merge_for(self, path):
         if self.worker or not self.root:
             return
@@ -1621,7 +2065,6 @@ class Window(QMainWindow):
             notes.append(f"备份位置：{res.backup_dir}")
         self.log(f"【{repo_name}】{' · '.join(notes)}")
         self.rescan_single(path)
-
     def _catalog_entry_for(self, path):
         if not self.book:
             return None
@@ -1659,6 +2102,7 @@ class Window(QMainWindow):
             f"{display_file}   ·   已关联 {matched}   ·   本地缺失 {len(self.missing)}   ·   需核对 {conflicts}"
         )
 
+    @_manual_guard("单仓重扫")
     def rescan_single(self, path):
         if self.worker or not self.root:
             if self.worker:
@@ -1741,7 +2185,6 @@ class Window(QMainWindow):
         self.count()
         self.log(f"【{self.name(path)}】单仓重扫 · {self.table.item(row, 4).text()}")
         self._refresh_device_status_if_open()
-
     def choose_root(self):
         path = QFileDialog.getExistingDirectory(self, "选择工作目录", self.folder.text())
         if path:
@@ -1784,6 +2227,7 @@ class Window(QMainWindow):
                 self.log(f"DSH 配置导入完成 · 恢复 {res.restored_count} 项 · 保留已有密钥 {len(res.kept_secrets)} 项")
         dlg.deleteLater()
 
+    @_manual_guard("清理工作树")
     def open_worktree_clean(self):
         if self.worker or self.download_worker:
             return self.warn("任务仍在执行，请等待结束后再清理工作树")
@@ -1797,7 +2241,6 @@ class Window(QMainWindow):
         if changed:
             self.log("已完成工作树清理，正在重新扫描工作区…")
             self.rescan(unchecked=set(self.rows).difference(self.selected()))
-
     def manage_keys(self):
         if project_ui.edit_accounts(self):
             self.manage.setText(f"管理账号 ({len(self.accounts.logins)})")
@@ -2115,6 +2558,7 @@ class Window(QMainWindow):
             self.scan_widgets.clear()
         self.finish()
 
+    @_manual_guard("扫描工作区")
     def rescan(self, *, unchecked=(), full=False):
         if self.scan_token is not None:
             self.cancel_scan()
@@ -2338,10 +2782,12 @@ class Window(QMainWindow):
                     self.table.item(self.rows[path], 0).setCheckState(Qt.Unchecked)
             self.scan_entries = cache.snapshot()
             self.scan_scope = scope
+            self.scan_ready = True
 
         self.scan_tail = done()
         self.start("扫描", task)
         QTimer.singleShot(0, lambda: self.drain_scan(token))
+
 
     def display_catalog(self, book, statuses, overrides=None):
         self.book = book
@@ -2434,6 +2880,7 @@ class Window(QMainWindow):
     def restore_missing(self):
         self.choose_restore(self.book, list(self.missing.values()))
 
+    @_manual_guard("恢复仓库")
     def choose_restore(self, book, entries, *, single=False):
         entries = [e for e in entries if e.target(self.root) is None or e.target(self.root) not in self.ignored]
         if not entries:
@@ -2459,7 +2906,7 @@ class Window(QMainWindow):
             self.rescan()
         self.start("恢复", lambda emit: catalog.restore(self.root, book, keys, emit, target_overrides=target_overrides),
                    len(keys), restored)
-
+    @_manual_guard("执行同步或预览")
     def operate(self, title, fn, paths=None, identities=None, preview_events=None,
                 result_mode=None, batch_target=None, repo_states=None, preview_errors=None):
         paths = self.selected() if paths is None else paths
@@ -2536,6 +2983,8 @@ class Window(QMainWindow):
                 self.report_conflicts()
         self.start(title, task, len(paths), done, preview_events=preview_events,
                    result_mode=result_mode, batch_target=batch_target)
+
+
 
     def report_conflicts(self):
         conflicts = []
@@ -2654,6 +3103,8 @@ class Window(QMainWindow):
         return None
 
     def _retry_busy(self):
+        if self._reject_if_scheduled_busy("重试失败仓库"):
+            return True
         if self.worker or self.download_worker or self.confirming:
             self.warn("任务仍在执行或等待确认，请完成后再重试")
             return True
@@ -2796,6 +3247,7 @@ class Window(QMainWindow):
             and not inside_worktree(p)
         ]
 
+    @_manual_guard("编辑规则")
     def edit_rules(self, *, return_to_mode=None, initial_path=None):
         if self.worker:
             return
@@ -2821,7 +3273,7 @@ class Window(QMainWindow):
                 )
                 return
             self.sync_rules(mode=mode)
-
+    @_manual_guard("同步规则")
     def sync_rules(self, *, mode="daily"):
         if self.worker:
             return
@@ -2855,7 +3307,12 @@ class Window(QMainWindow):
                 self.log(f"规则同步预览失败 · {exc}")
                 rules_ui.show_source_error(self, str(exc))
                 return
-            action = rules_ui.preview_dialog(self, plan)
+            if not self._begin_manual_guard("规则同步预览"):
+                return
+            try:
+                action = rules_ui.preview_dialog(self, plan)
+            finally:
+                self._end_manual_guard()
             if action is None:
                 self.log("已取消同步规则，未修改子仓库文件")
                 return
@@ -2888,10 +3345,10 @@ class Window(QMainWindow):
                 if rules_ui.result_dialog(self, report):
                     self.sync_rules(mode=mode)
 
-            self.single("同步规则", lambda: rules.apply(plan, selected_paths), on_applied)
+            self.single("同步规则", lambda: rules.apply(plan, selected_paths), on_applied, guard=True)
 
-        self.single("规则同步预览", prepare_plan, on_preview)
-
+        self.single("规则同步预览", prepare_plan, on_preview, guard=True)
+    @_manual_guard("确认并执行同步")
     def approve(self, identities, *, mode="push", batch_target=None):
         def preview_order(item):
             path, plan = item
@@ -3009,11 +3466,19 @@ class Window(QMainWindow):
                 mode, batch_target, status="cancelled",
                 message=cancel_message, planned_paths=set(plans))
 
-    def single(self, title, fn, done):
-        values = []
-        def task(emit):
-            values.append(fn())
-        self.start(title, task, 1, lambda: done(values[0]))
+
+
+    def single(self, title, fn, done, *, guard=False):
+        if guard and not self._begin_manual_guard(title):
+            return
+        try:
+            values = []
+            def task(emit):
+                values.append(fn())
+            self.start(title, task, 1, lambda: done(values[0]))
+        finally:
+            if guard:
+                self._end_manual_guard()
 
     def match_code(self):
         logins = list(self.accounts.logins) or [""]
@@ -3081,6 +3546,7 @@ class Window(QMainWindow):
             return
         self.setup_project(Path(raw))
 
+    @_manual_guard("项目建仓")
     def setup_project(self, path, *, default_mode=0, allow_external=False):
         if path in self.ignored:
             return self.warn("此项目已忽略，请先在「已忽略」中恢复显示")
@@ -3106,8 +3572,8 @@ class Window(QMainWindow):
                     lambda: projects.prepare(self.root, path, destination, create, key,
                                              visibility=visibility, allow_root=allow_root,
                                              allow_external=allow_external),
-                    lambda project: self.send_project(project, key, selection))
-
+                    lambda project: self.send_project(project, key, selection), guard=True)
+    @_manual_guard("发布项目")
     def send_project(self, project, key, selection):
         plan = project.plan
         repo = plan.repo
@@ -3156,8 +3622,8 @@ class Window(QMainWindow):
             if note:
                 self.log(note)
             self.finish_project(project, published, key, selection)
-        self.single("发布项目快照", publish_project, complete)
-
+        self.single("发布项目快照", publish_project, complete, guard=True)
+    @_manual_guard("完成项目发布")
     def finish_project(self, project, repo, key, selection):
         self.accounts.bind(repo.path, repo.url, selection)
         self.log(f"【{self.name(repo.path)}】子仓远端已核验 {repo.head[:10]} · {repo.url}")
@@ -3174,11 +3640,10 @@ class Window(QMainWindow):
                     self.log(message)
                     self.rescan()
                 self.single("移交父仓跟踪范围",
-                            lambda: projects.handover(project, repo, key), done)
+                            lambda: projects.handover(project, repo, key), done, guard=True)
                 return
             self.log("已取消移交，父仓未修改。可用已有地址重新进入项目建仓。")
         self.rescan()
-
     def write_manifest(self, text):
         file = QFileDialog.getSaveFileName(self, "保存到工作目录外", "repos.json", "JSON (*.json)")[0]
         if file:
@@ -3204,6 +3669,7 @@ class Window(QMainWindow):
         except (OSError, Stop) as e:
             self.warn(e)
 
+    @_manual_guard("从清单恢复")
     def load_manifest(self):
         if not self.root:
             return self.warn("请先选择并扫描目标目录，可以是空目录")
@@ -3238,7 +3704,6 @@ class Window(QMainWindow):
             self.rescan()
         self.start("恢复", lambda emit: manifest.restore(self.root, entries, keys, emit),
                    len(entries), restored)
-
     def check_updates(self, *, silent=False):
         if not silent and self.available_update is not None:
             self.prompt_update(self.available_update)
@@ -3286,6 +3751,7 @@ class Window(QMainWindow):
         worker.finished.connect(done)
         worker.start()
 
+    @_manual_guard("检查更新")
     def prompt_update(self, release):
         if self.worker or self.download_worker:
             return self.warn("任务仍在执行，请等待结束后再更新")
@@ -3317,7 +3783,7 @@ class Window(QMainWindow):
             self.install_update(release, target_dir)
         else:
             QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL))
-
+    @_manual_guard("安装更新")
     def install_update(self, release, target_dir):
         if self.worker or self.download_worker:
             return self.warn("任务仍在执行，请等待结束后再更新")
@@ -3362,11 +3828,1109 @@ class Window(QMainWindow):
                 self.count()
                 self.warn(f"启动更新程序失败 · {exc}")
                 return
+            if self.scheduled_tick_timer is not None:
+                self.scheduled_tick_timer.stop()
+            if self.scheduled_engine is not None:
+                self.scheduled_engine.stop()
             QApplication.quit()
 
         worker.item.connect(on_item)
         worker.finished.connect(done)
         worker.start()
+
+
+class ScheduledTickWorker(QThread):
+    completed = Signal(object, object)
+
+    def __init__(self, window, engine, snapshot):
+        super().__init__()
+        self.window = window
+        self.engine = engine
+        self.snapshot = snapshot
+
+    def run(self):
+        self.window._scheduled_thread_context.snapshot = self.snapshot
+        try:
+            report = self.engine.tick()
+        except Exception as exc:
+            self.completed.emit(None, exc)
+        else:
+            self.completed.emit(report, None)
+        finally:
+            self.window._scheduled_thread_context.snapshot = None
+
+
+class ScheduledRunWorker(QThread):
+    completed = Signal(object, object)
+
+    def __init__(self, window, engine, plan_id, snapshot):
+        super().__init__()
+        self.window = window
+        self.engine = engine
+        self.plan_id = plan_id
+        self.snapshot = snapshot
+
+    def run(self):
+        self.window._scheduled_thread_context.snapshot = self.snapshot
+        try:
+            outcome = self.engine.run_now(self.plan_id)
+        except Exception as exc:
+            self.completed.emit(None, exc)
+        else:
+            self.completed.emit(outcome, None)
+        finally:
+            self.window._scheduled_thread_context.snapshot = None
+
+
+class ScheduledSyncDialog(QDialog):
+    """定时自动同步：计划配置、预览、明确启用、运行状态与上次逐仓结果。"""
+
+    def __init__(self, window, parent=None):
+        super().__init__(parent if parent is not None else window)
+        self.window = window
+        self.engine = window.scheduled_engine
+        self.current_plan_id = None
+        self._new_plan_id = None
+        self._previewed_state = None
+        self._preview_text = ""
+        self._auto_snapshot_ack = False
+        self._updating = False
+        self._run_in_progress = False
+        self.setWindowTitle("定时自动同步")
+        self.setModal(False)
+        self.resize(1040, 860)
+        self._build_ui()
+        self._load_plans_into_combo()
+        plans = list(self.engine.plans())
+        if plans:
+            self.plan_combo.blockSignals(True)
+            self.plan_combo.setCurrentIndex(0)
+            self.plan_combo.blockSignals(False)
+            self._load_plan_into_form(plans[0])
+        else:
+            self.start_new_plan()
+        self._refresh_error_state()
+        self.refresh_status()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(8)
+        layout.addWidget(label("定时自动同步", "title"))
+        self.notice_label = QLabel(scheduled.RUN_WHILE_OPEN_NOTICE)
+        self.notice_label.setObjectName("scheduled_notice")
+        self.notice_label.setWordWrap(True)
+        self.notice_label.setStyleSheet(
+            "background:#fff4d6;border:1px solid #e0b85c;border-radius:6px;padding:8px;color:#7a4b00;")
+        layout.addWidget(self.notice_label)
+
+        plan_row = QHBoxLayout()
+        plan_row.addWidget(label("计划"))
+        self.plan_combo = QComboBox()
+        self.plan_combo.setMinimumWidth(360)
+        self.plan_combo.currentIndexChanged.connect(self._on_plan_selected)
+        plan_row.addWidget(self.plan_combo, 1)
+        self.new_plan_button = button("新建计划", self.start_new_plan)
+        self.disable_plan_button = button("停用计划", self.disable_plan)
+        self.delete_plan_button = button("删除计划", self.delete_plan)
+        plan_row.addWidget(self.new_plan_button)
+        plan_row.addWidget(self.disable_plan_button)
+        plan_row.addWidget(self.delete_plan_button)
+        layout.addLayout(plan_row)
+
+        self.error_label = label("", "hint")
+        self.error_label.setWordWrap(True)
+        self.error_label.setStyleSheet("color:#a12622;")
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
+        self.engine_error_label = label("", "hint")
+        self.engine_error_label.setWordWrap(True)
+        self.engine_error_label.setStyleSheet("color:#a12622;")
+        self.engine_error_label.hide()
+        layout.addWidget(self.engine_error_label)
+
+        root_row = QHBoxLayout()
+        root_row.addWidget(label("工作区"))
+        self.root_edit = QLineEdit()
+        self.root_edit.setPlaceholderText("计划根目录（默认当前工作区）")
+        self.root_edit.textChanged.connect(self._invalidate_preview)
+        self.root_edit.editingFinished.connect(self._root_changed)
+        root_row.addWidget(self.root_edit, 1)
+        self.choose_root_button = button("选择目录…", self.choose_root)
+        self.current_root_button = button("当前工作区", self.use_current_root)
+        root_row.addWidget(self.choose_root_button)
+        root_row.addWidget(self.current_root_button)
+        layout.addLayout(root_row)
+
+        layout.addWidget(label("选择要同步的仓库（仅列出当前工作区未忽略仓库；已忽略、缺失或未选定仓库会在预览中提示）"))
+        self.repo_list = QListWidget()
+        self.repo_list.setMinimumHeight(96)
+        self.repo_list.setMaximumHeight(150)
+        self.repo_list.itemChanged.connect(self._invalidate_preview)
+        layout.addWidget(self.repo_list)
+
+        target_row = QHBoxLayout()
+        target_row.addWidget(label("分支"))
+        self.branch_edit = QLineEdit()
+        self.branch_edit.textChanged.connect(self._invalidate_preview)
+        target_row.addWidget(self.branch_edit, 1)
+        target_row.addWidget(label("远端"))
+        self.remote_edit = QLineEdit()
+        self.remote_edit.textChanged.connect(self._invalidate_preview)
+        target_row.addWidget(self.remote_edit, 1)
+        target_row.addWidget(label("目标分支"))
+        self.target_edit = QLineEdit()
+        self.target_edit.setPlaceholderText("可选，默认同分支")
+        self.target_edit.textChanged.connect(self._invalidate_preview)
+        target_row.addWidget(self.target_edit, 1)
+        layout.addLayout(target_row)
+
+        schedule_row = QHBoxLayout()
+        schedule_row.addWidget(label("调度方式"))
+        self.kind_combo = QComboBox()
+        self.kind_combo.addItem("按间隔（分钟）", "interval")
+        self.kind_combo.addItem("每日固定时间", "daily")
+        self.kind_combo.currentIndexChanged.connect(self._update_schedule_widgets)
+        self.kind_combo.currentIndexChanged.connect(self._invalidate_preview)
+        schedule_row.addWidget(self.kind_combo)
+        self.interval_spin = QSpinBox()
+        self.interval_spin.setRange(1, 10080)
+        self.interval_spin.setValue(60)
+        self.interval_spin.setSuffix(" 分钟")
+        self.interval_spin.valueChanged.connect(self._invalidate_preview)
+        schedule_row.addWidget(self.interval_spin)
+        self.daily_edit = QLineEdit("09:00")
+        self.daily_edit.setPlaceholderText("HH:MM，例如 09:30")
+        self.daily_edit.setMaximumWidth(120)
+        self.daily_edit.textChanged.connect(self._invalidate_preview)
+        schedule_row.addWidget(self.daily_edit)
+        schedule_row.addStretch()
+        layout.addLayout(schedule_row)
+
+        self.auto_snapshot_check = QCheckBox("自动快照再同步（启用前需确认风险；默认关闭）")
+        self.auto_snapshot_check.toggled.connect(self._auto_snapshot_toggled)
+        layout.addWidget(self.auto_snapshot_check)
+        self.risk_label = label("", "hint")
+        self.risk_label.setWordWrap(True)
+        self.risk_label.setStyleSheet(
+            "background:#fff0f0;border:1px solid #d98b8b;border-radius:6px;padding:8px;color:#8a1f1f;")
+        self.risk_label.hide()
+        layout.addWidget(self.risk_label)
+
+        action_row = QHBoxLayout()
+        self.preview_button = button("预览计划", self.preview_plan)
+        self.save_button = button("保存计划", self.save_plan)
+        self.enable_button = button("启用计划", self.enable_plan, primary=True)
+        self.pause_button = button("暂停", self.pause_plan)
+        self.resume_button = button("恢复", self.resume_plan)
+        self.run_now_button = button("立即试跑", self.run_now)
+        self.cancel_button = button("取消", self.close)
+        for widget in (self.preview_button, self.save_button, self.enable_button,
+                       self.pause_button, self.resume_button, self.run_now_button):
+            action_row.addWidget(widget)
+        action_row.addStretch()
+        action_row.addWidget(self.cancel_button)
+        layout.addLayout(action_row)
+
+        self.preview_view = QTextEdit()
+        self.preview_view.setReadOnly(True)
+        self.preview_view.setMinimumHeight(130)
+        self.preview_view.setPlaceholderText("点击「预览计划」查看计划摘要与执行前提示")
+        layout.addWidget(self.preview_view)
+
+        self.state_label = label("")
+        self.state_label.setWordWrap(True)
+        self.next_run_label = label("")
+        self.last_run_label = label("")
+        self.last_summary_label = label("")
+        self.last_summary_label.setWordWrap(True)
+        self.last_skip_label = label("")
+        self.last_skip_label.setWordWrap(True)
+        for widget in (self.state_label, self.next_run_label, self.last_run_label,
+                       self.last_summary_label, self.last_skip_label):
+            layout.addWidget(widget)
+        self.feedback_label = label("")
+        self.feedback_label.setWordWrap(True)
+        layout.addWidget(self.feedback_label)
+
+        layout.addWidget(label("上次逐仓结果"))
+        self.results_tree = QTreeWidget()
+        self.results_tree.setColumnCount(9)
+        self.results_tree.setHeaderLabels(
+            ["仓库", "分类", "动作", "原因", "建议", "详情", "提交", "时间", "触发"])
+        self.results_tree.setRootIsDecorated(False)
+        self.results_tree.setAlternatingRowColors(True)
+        self.results_tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.results_tree.setMinimumHeight(120)
+        header = self.results_tree.header()
+        header.setSectionResizeMode(0, QHeaderView.Interactive)
+        self.results_tree.setColumnWidth(0, 130)
+        header.setSectionResizeMode(1, QHeaderView.Interactive)
+        self.results_tree.setColumnWidth(1, 72)
+        header.setSectionResizeMode(2, QHeaderView.Interactive)
+        self.results_tree.setColumnWidth(2, 92)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        header.setSectionResizeMode(5, QHeaderView.Stretch)
+        self.results_tree.setColumnWidth(6, 90)
+        self.results_tree.setColumnWidth(7, 145)
+        self.results_tree.setColumnWidth(8, 75)
+        layout.addWidget(self.results_tree, 1)
+        self._update_schedule_widgets()
+
+    def _clear_preview(self, text):
+        self._previewed_state = None
+        self._preview_text = ""
+        self.preview_view.setPlainText(text)
+
+    def _invalidate_preview(self, *args):
+        if self._updating:
+            return
+        self._previewed_state = None
+        self._preview_text = ""
+        self.preview_view.setPlainText("配置已修改，请重新点击「预览计划」核对摘要。")
+
+    def _update_schedule_widgets(self, *args):
+        kind = self.kind_combo.currentData() or "interval"
+        self.interval_spin.setEnabled(kind == "interval")
+        self.daily_edit.setEnabled(kind == "daily")
+
+    def show_feedback(self, text, error=False):
+        self.feedback_label.setText(str(text))
+        color = "#a12622" if error else "#17654a"
+        self.feedback_label.setStyleSheet(f"color:{color};")
+
+    def _notify(self, text, *, error=False, log=True):
+        self.show_feedback(text, error=error)
+        if log:
+            self.window.log("定时自动同步 · " + str(text))
+
+    def _current_load_errors(self):
+        errors = tuple(self.engine.load_errors or ())
+        if not errors:
+            try:
+                errors = tuple(self.engine.store.load_errors or ())
+            except Exception:
+                errors = ()
+        return errors
+
+    def _refresh_error_state(self):
+        errors = self._current_load_errors()
+        if errors:
+            self.error_label.setText("计划文件加载错误：\n" + "\n".join(errors))
+            self.error_label.show()
+        else:
+            self.error_label.clear()
+            self.error_label.hide()
+        notes = []
+        persist_error = getattr(self.engine, "persist_error", "")
+        if persist_error:
+            notes.append("持久化错误：" + persist_error)
+        last_error = getattr(self.engine, "last_error", "")
+        if last_error and last_error not in errors:
+            notes.append("最近错误：" + last_error)
+        if notes:
+            self.engine_error_label.setText("\n".join(notes))
+            self.engine_error_label.show()
+        else:
+            self.engine_error_label.clear()
+            self.engine_error_label.hide()
+
+    def _normalized_root_text(self):
+        raw = self.root_edit.text().strip()
+        if not raw:
+            return ""
+        try:
+            path = Path(raw).expanduser()
+        except (OSError, ValueError):
+            return raw
+        try:
+            if path.is_absolute() and path.exists() and not path.is_symlink():
+                path = path.resolve()
+        except OSError:
+            pass
+        return os.path.normpath(str(path))
+
+    def _default_branch_remote(self):
+        root = self.window.root
+        if root is not None:
+            candidates = []
+            for path, repo in sorted(self.window.repos.items(), key=lambda item: str(item[0])):
+                try:
+                    if (path == root or path.is_relative_to(root)) and path not in self.window.ignored:
+                        candidates.append(repo)
+                except (OSError, ValueError):
+                    continue
+            if candidates:
+                repo = candidates[0]
+                return repo.branch or "main", repo.remote or "origin", ""
+        return "main", "origin", ""
+
+    def _display_repo_key(self, key):
+        return "根仓库(/)" if key == "." else key
+
+    def _load_plans_into_combo(self, select_id=None):
+        self._updating = True
+        self.plan_combo.blockSignals(True)
+        self.plan_combo.clear()
+        plans = list(self.engine.plans())
+        if not plans:
+            self.plan_combo.addItem("（暂无已保存计划）", "")
+        else:
+            for plan in plans:
+                state = "已暂停" if plan.paused else ("已启用" if plan.enabled else "未启用")
+                self.plan_combo.addItem(
+                    f"{plan.plan_id} · {Path(plan.root).name or plan.root} · {plan.branch} · {state}",
+                    plan.plan_id)
+            if select_id is not None:
+                index = self.plan_combo.findData(select_id)
+                if index >= 0:
+                    self.plan_combo.setCurrentIndex(index)
+        self.plan_combo.blockSignals(False)
+        self._updating = False
+
+    def _select_new_combo_item(self):
+        self._updating = True
+        self.plan_combo.blockSignals(True)
+        index = self.plan_combo.findData("")
+        if index < 0:
+            self.plan_combo.addItem("新建计划（未保存）", "")
+            index = self.plan_combo.count() - 1
+        self.plan_combo.setCurrentIndex(index)
+        self.plan_combo.blockSignals(False)
+        self._updating = False
+
+    def _on_plan_selected(self, index):
+        if self._updating:
+            return
+        plan_id = self.plan_combo.itemData(index) or ""
+        if not plan_id:
+            self.start_new_plan()
+            return
+        plan = self.engine.get(plan_id)
+        if plan is None:
+            self._load_plans_into_combo()
+            plans = list(self.engine.plans())
+            if plans:
+                self._load_plan_into_form(plans[0])
+            else:
+                self.start_new_plan()
+            return
+        self._load_plan_into_form(plan)
+
+    def start_new_plan(self):
+        self.current_plan_id = None
+        self._new_plan_id = os.urandom(8).hex()
+        self._select_new_combo_item()
+        root_text = str(self.window.root) if self.window.root is not None else ""
+        branch, remote, target = self._default_branch_remote()
+        self._updating = True
+        self.root_edit.setText(root_text)
+        self.branch_edit.setText(branch)
+        self.remote_edit.setText(remote)
+        self.target_edit.setText(target)
+        kind_index = self.kind_combo.findData("interval")
+        if kind_index >= 0:
+            self.kind_combo.setCurrentIndex(kind_index)
+        self.interval_spin.setValue(60)
+        self.daily_edit.setText("09:00")
+        self.auto_snapshot_check.setChecked(False)
+        self._updating = False
+        self._auto_snapshot_ack = False
+        self.risk_label.setText("")
+        self.risk_label.hide()
+        self._rebuild_repo_list(checked_keys=set())
+        self._update_schedule_widgets()
+        self._clear_preview("尚未预览当前计划配置；请点击「预览计划」核对摘要。")
+        self._notify("已新建计划表单；保存后默认关闭，需预览并明确启用后才会运行", log=False)
+        self.refresh_status()
+
+    def _load_plan_into_form(self, plan):
+        self.current_plan_id = plan.plan_id
+        self._new_plan_id = None
+        self._updating = True
+        self.plan_combo.blockSignals(True)
+        index = self.plan_combo.findData(plan.plan_id)
+        if index >= 0:
+            self.plan_combo.setCurrentIndex(index)
+        self.plan_combo.blockSignals(False)
+        self.root_edit.setText(plan.root)
+        self.branch_edit.setText(plan.branch)
+        self.remote_edit.setText(plan.remote)
+        self.target_edit.setText(plan.target_branch)
+        kind_index = self.kind_combo.findData(plan.schedule_kind)
+        if kind_index >= 0:
+            self.kind_combo.setCurrentIndex(kind_index)
+        self.interval_spin.setValue(int(plan.interval_minutes))
+        self.daily_edit.setText(plan.daily_time)
+        self.auto_snapshot_check.setChecked(bool(plan.auto_snapshot))
+        self._updating = False
+        self._auto_snapshot_ack = False
+        if plan.auto_snapshot:
+            self.risk_label.setText(scheduled.AUTO_SNAPSHOT_RISK_NOTICE)
+            self.risk_label.show()
+        else:
+            self.risk_label.setText("")
+            self.risk_label.hide()
+        self._rebuild_repo_list(checked_keys=set(plan.repos))
+        self._update_schedule_widgets()
+        self._clear_preview("尚未预览当前配置；请点击「预览计划」核对摘要。")
+        self.refresh_status()
+
+    def choose_root(self):
+        start_dir = self._normalized_root_text() or (str(self.window.root) if self.window.root else "")
+        raw = QFileDialog.getExistingDirectory(self, "选择定时同步工作区目录", start_dir)
+        if not raw:
+            return
+        try:
+            text = str(Path(raw).resolve())
+        except OSError:
+            text = raw
+        self.root_edit.setText(text)
+
+    def use_current_root(self):
+        if self.window.root is None:
+            self._notify("当前尚未选择并扫描工作区", error=True, log=False)
+            return
+        self.root_edit.setText(str(self.window.root))
+
+    def _root_changed(self):
+        if self._updating:
+            return
+        checked = set(self._checked_repo_keys())
+        self._rebuild_repo_list(checked_keys=checked)
+        self._invalidate_preview()
+
+    def _repo_scope(self, root_text):
+        if not root_text:
+            return None, None
+        try:
+            root = Path(root_text)
+        except (OSError, ValueError):
+            return None, None
+        scope = self.window._scheduled_scope_for(root)
+        current_root = Path(self.window.root) if self.window.root is not None else None
+        return scope, current_root
+
+    def _repo_options(self, root_text):
+        scope, current_root = self._repo_scope(root_text)
+        options = []
+        if scope is not None and current_root is not None:
+            for key in scope.workspace_repos or ():
+                path = current_root if key == "." else current_root / key
+                repo = self.window.repos.get(path)
+                if repo is not None:
+                    text = f"{key}    {repo.branch} → {repo.remote}/{repo.target}"
+                else:
+                    text = key
+                options.append((key, text))
+        return options, scope, current_root
+
+    def _rebuild_repo_list(self, preserve_keys=None, checked_keys=None):
+        if checked_keys is None:
+            checked = set(preserve_keys if preserve_keys is not None else self._checked_repo_keys())
+        else:
+            checked = set(checked_keys)
+        root_text = self._normalized_root_text()
+        options, scope, current_root = self._repo_options(root_text)
+        available = {key for key, _text in options}
+        ignored_paths = set(self.window.ignored)
+        rows = list(options)
+        for key in sorted(checked):
+            if key in available:
+                continue
+            path = None
+            if current_root is not None:
+                path = current_root if key == "." else current_root / key
+            if path is not None and path in ignored_paths:
+                note = "（已忽略，执行时跳过）"
+            elif root_text and scope is None:
+                note = "（当前工作区作用域不可用）"
+            else:
+                note = "（当前工作区未发现，执行时跳过）"
+            rows.append((key, f"{key}    {note}"))
+        self._updating = True
+        self.repo_list.blockSignals(True)
+        self.repo_list.clear()
+        for key, text in rows:
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, key)
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if key in checked else Qt.Unchecked)
+            self.repo_list.addItem(item)
+        self.repo_list.blockSignals(False)
+        self._updating = False
+
+    def _checked_repo_keys(self):
+        keys = []
+        for index in range(self.repo_list.count()):
+            item = self.repo_list.item(index)
+            if item.checkState() == Qt.Checked:
+                key = item.data(Qt.UserRole)
+                if key and key not in keys:
+                    keys.append(str(key))
+        return keys
+
+    def _form_state(self):
+        new_id = self._new_plan_id if self.current_plan_id is None else ""
+        return (
+            self.current_plan_id or "", new_id, self._normalized_root_text(),
+            tuple(sorted(self._checked_repo_keys())),
+            self.branch_edit.text().strip(), self.remote_edit.text().strip(),
+            self.target_edit.text().strip(), self.kind_combo.currentData() or "interval",
+            int(self.interval_spin.value()), self.daily_edit.text().strip(),
+            bool(self.auto_snapshot_check.isChecked()),
+        )
+
+    def _build_draft_plan(self):
+        root_text = self._normalized_root_text()
+        if not root_text:
+            raise scheduled.ScheduleError("请先选择工作区根目录")
+        keys = self._checked_repo_keys()
+        if not keys:
+            raise scheduled.ScheduleError("请至少选择一个要同步的仓库")
+        branch = self.branch_edit.text().strip()
+        if not branch:
+            raise scheduled.ScheduleError("请填写分支名")
+        remote = self.remote_edit.text().strip()
+        if not remote:
+            raise scheduled.ScheduleError("请填写远端名")
+        target_branch = self.target_edit.text().strip()
+        kind = self.kind_combo.currentData() or "interval"
+        interval = int(self.interval_spin.value())
+        daily = self.daily_edit.text().strip()
+        auto = bool(self.auto_snapshot_check.isChecked())
+        existing = self.engine.get(self.current_plan_id) if self.current_plan_id else None
+        if existing is not None:
+            candidate = replace(
+                existing, root=root_text, repos=tuple(keys), branch=branch, remote=remote,
+                target_branch=target_branch, schedule_kind=kind,
+                interval_minutes=interval, daily_time=daily, auto_snapshot=auto)
+            return scheduled.validate_plan(candidate)
+        plan_id = self._new_plan_id or os.urandom(8).hex()
+        self._new_plan_id = plan_id
+        return scheduled.new_plan(
+            root=root_text, repos=keys, branch=branch, remote=remote,
+            target_branch=target_branch, schedule_kind=kind,
+            interval_minutes=interval, daily_time=daily,
+            auto_snapshot=auto, enabled=False, paused=False, plan_id=plan_id)
+
+    def _preview_summary(self, draft):
+        keys = [self._display_repo_key(key) for key in draft.repos]
+        lines = ["【计划预览】", f"工作区：{draft.root}",
+                 f"仓库（{len(keys)} 个）：{'、'.join(keys)}",
+                 f"分支：{draft.branch}",
+                 f"远端：{draft.remote}",
+                 f"目标分支：{draft.effective_target()}" + ("（同分支）" if not draft.target_branch else "")]
+        if draft.schedule_kind == "interval":
+            lines.append(f"调度方式：按间隔，每 {draft.interval_minutes} 分钟")
+        else:
+            lines.append(f"调度方式：每日 {draft.daily_time}（本机本地时间）")
+        existing = self.engine.get(draft.plan_id) if self.current_plan_id else None
+        now = float(self.engine.clock.now())
+        if (existing is not None and existing.enabled and not existing.paused
+                and existing.next_run_at is not None
+                and (existing.schedule_kind, existing.interval_minutes, existing.daily_time)
+                == (draft.schedule_kind, draft.interval_minutes, draft.daily_time)):
+            lines.append(
+                f"下次执行时间：{scheduled.format_local_time(existing.next_run_at, self.engine.local_time)}")
+        else:
+            try:
+                probe = replace(
+                    draft, enabled=True, paused=False,
+                    anchor_at=(now if draft.schedule_kind == "interval" else draft.anchor_at),
+                    next_run_at=None)
+                next_at = scheduled.compute_next_run(probe, now, self.engine.local_time)
+                if next_at is None:
+                    lines.append("下次执行时间：未启用（需明确启用后开始计时）")
+                else:
+                    text = scheduled.format_local_time(next_at, self.engine.local_time)
+                    if existing is not None and existing.enabled and not existing.paused:
+                        lines.append(f"下次执行时间：按当前配置重排后的预计时间 {text}")
+                    else:
+                        lines.append(f"下次执行时间：启用后预计 {text}（保存后默认关闭，需明确启用后开始计时）")
+            except Exception as exc:
+                lines.append(f"下次执行时间：无法计算 · {exc}")
+        if existing is None:
+            lines.append("计划状态：新计划（保存后默认关闭，需预览并明确启用后才会运行）")
+        else:
+            state = "已暂停" if existing.paused else ("已启用" if existing.enabled else "未启用")
+            lines.append(f"计划状态：{state}（计划编号 {existing.plan_id}）")
+        if draft.auto_snapshot:
+            lines.append("同步模式：自动快照再同步（需确认风险后生效）")
+            lines.append("风险提示：" + scheduled.AUTO_SNAPSHOT_RISK_NOTICE)
+        else:
+            lines.append(
+                "同步模式：默认只同步已提交内容（有未提交改动或未忽略产物时不会自动推送，不自动提交本地改动）")
+        scope = None
+        try:
+            scope = self.window._scheduled_scope_for(Path(draft.root))
+        except Exception:
+            scope = None
+        if scope is None:
+            if self.window.scan_token is not None:
+                reason = "工作区正在扫描，尚未完成"
+            elif self.window.root is None:
+                reason = "尚未选择并扫描当前工作区"
+            else:
+                try:
+                    same = (os.path.normcase(os.path.normpath(str(self.window.root)))
+                            == os.path.normcase(os.path.normpath(draft.root)))
+                except Exception:
+                    same = False
+                if not same:
+                    reason = f"计划根目录不是当前已扫描工作区（当前工作区：{self.window.root}）"
+                else:
+                    reason = "当前工作区尚未完成扫描"
+            lines.append(f"作用域不可用：{reason}；执行时该计划将被跳过，请先切换到该工作区并扫描。")
+        else:
+            workspace_repos = set(scope.workspace_repos or ())
+            ignored_paths = set(self.window.ignored)
+            current_root = Path(self.window.root) if self.window.root is not None else Path(scope.root)
+            ignored = []
+            missing = []
+            mismatches = []
+            for key in draft.repos:
+                path = current_root if key == "." else current_root / key
+                if path in ignored_paths:
+                    ignored.append(key)
+                    continue
+                if key not in workspace_repos:
+                    missing.append(key)
+                    continue
+                repo = self.window.repos.get(path)
+                if repo is not None and (repo.branch != draft.branch or repo.remote != draft.remote
+                                         or repo.target != draft.effective_target()):
+                    mismatches.append(f"{key} 当前 {repo.branch} → {repo.remote}/{repo.target}")
+            if ignored:
+                lines.append("已忽略仓库（执行时跳过）：" + "、".join(ignored))
+            if missing:
+                lines.append("当前工作区缺失或未就绪仓库（执行时跳过）：" + "、".join(missing))
+            unselected = [key for key in sorted(workspace_repos) if key not in set(draft.repos)]
+            if unselected:
+                lines.append("未选定仓库（不会自动同步）：" + "、".join(unselected))
+            if mismatches:
+                lines.append("目标变化（执行时将跳过）：" + "；".join(mismatches))
+        lines.append("运行期提示：" + scheduled.RUN_WHILE_OPEN_NOTICE)
+        return "\n".join(lines)
+
+    def preview_plan(self):
+        try:
+            draft = self._build_draft_plan()
+        except scheduled.ScheduleError as exc:
+            self._clear_preview("计划校验失败：\n" + str(exc))
+            self._notify(f"计划校验失败 · {exc}", error=True)
+            return None
+        text = self._preview_summary(draft)
+        self.preview_view.setPlainText(text)
+        self._preview_text = text
+        self._previewed_state = self._form_state()
+        self._notify("已生成计划预览，请核对摘要后点击「启用计划」或「保存计划」")
+        return draft
+
+    def _ensure_auto_snapshot_ack(self):
+        if not self.auto_snapshot_check.isChecked():
+            return True
+        if self._auto_snapshot_ack:
+            return True
+        self.risk_label.setText(scheduled.AUTO_SNAPSHOT_RISK_NOTICE)
+        self.risk_label.show()
+        answer = QMessageBox.question(
+            self, "确认自动快照风险",
+            scheduled.AUTO_SNAPSHOT_RISK_NOTICE + "\n\n确认使用自动快照再同步？",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer == QMessageBox.Yes:
+            self._auto_snapshot_ack = True
+            return True
+        self._notify("未确认自动快照风险，已取消保存或启用", error=True)
+        return False
+
+    def _auto_snapshot_toggled(self, checked):
+        if self._updating:
+            return
+        if not checked:
+            self._auto_snapshot_ack = False
+            self.risk_label.setText("")
+            self.risk_label.hide()
+            self._invalidate_preview()
+            return
+        self.risk_label.setText(scheduled.AUTO_SNAPSHOT_RISK_NOTICE)
+        self.risk_label.show()
+        if self._auto_snapshot_ack:
+            self._invalidate_preview()
+            return
+        answer = QMessageBox.question(
+            self, "确认自动快照风险",
+            scheduled.AUTO_SNAPSHOT_RISK_NOTICE + "\n\n确认启用自动快照再同步？",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer == QMessageBox.Yes:
+            self._auto_snapshot_ack = True
+        else:
+            self._auto_snapshot_ack = False
+            self.auto_snapshot_check.blockSignals(True)
+            self.auto_snapshot_check.setChecked(False)
+            self.auto_snapshot_check.blockSignals(False)
+            self.risk_label.setText("")
+            self.risk_label.hide()
+            self._notify("已取消启用自动快照模式", log=False)
+        self._invalidate_preview()
+
+    def _confirm_overwrite_if_needed(self):
+        errors = self._current_load_errors()
+        if not errors:
+            return True
+        self._refresh_error_state()
+        text = (
+            "计划文件加载时存在以下错误：\n" + "\n".join(errors)
+            + "\n\n继续保存将覆盖原计划文件，原文件中无法读取或无效的计划将被丢弃。是否显式确认覆盖？")
+        answer = QMessageBox.question(
+            self, "确认覆盖计划文件", text,
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Yes:
+            self._notify("已取消覆盖带加载错误的计划文件，未保存或启用计划", error=True)
+            return False
+        return True
+
+    def _apply_overwrite(self, draft, *, existing, enable):
+        now = float(self.engine.clock.now())
+        plans = {plan.plan_id: plan for plan in self.engine.plans()}
+        if existing is None:
+            if enable:
+                candidate = replace(
+                    draft, enabled=True, paused=False,
+                    anchor_at=(now if draft.schedule_kind == "interval" else draft.anchor_at),
+                    next_run_at=None)
+                next_at = scheduled.compute_next_run(candidate, now, self.engine.local_time)
+                candidate = replace(candidate, next_run_at=next_at)
+            else:
+                candidate = draft
+            scheduled.validate_plan(candidate)
+            plans[candidate.plan_id] = candidate
+            target_id = candidate.plan_id
+        else:
+            candidate = draft
+            cfg_fields = ("root", "repos", "branch", "remote", "target_branch",
+                          "schedule_kind", "interval_minutes", "daily_time")
+            config_changed = any(
+                getattr(candidate, field) != getattr(existing, field) for field in cfg_fields)
+            if config_changed and candidate.enabled and not candidate.paused:
+                anchor = now if candidate.schedule_kind == "interval" else candidate.anchor_at
+                candidate = replace(candidate, anchor_at=anchor)
+                next_at = scheduled.compute_next_run(candidate, now, self.engine.local_time)
+                candidate = replace(candidate, next_run_at=next_at)
+            if enable and not candidate.enabled:
+                candidate = replace(
+                    candidate, enabled=True, paused=False,
+                    anchor_at=(now if candidate.schedule_kind == "interval" else candidate.anchor_at),
+                    next_run_at=None)
+                next_at = scheduled.compute_next_run(candidate, now, self.engine.local_time)
+                candidate = replace(candidate, next_run_at=next_at)
+            scheduled.validate_plan(candidate)
+            plans[existing.plan_id] = candidate
+            target_id = existing.plan_id
+        saved = self.engine.overwrite_plans(tuple(plans.values()))
+        for plan in saved:
+            if plan.plan_id == target_id:
+                return plan
+        raise scheduled.ScheduleError("覆盖保存后未找到计划")
+
+    def _apply_plan_changes(self, draft, *, enable=False):
+        existing = self.engine.get(self.current_plan_id) if self.current_plan_id else None
+        if self._current_load_errors():
+            return self._apply_overwrite(draft, existing=existing, enable=enable)
+        if existing is None:
+            saved = self.engine.add_plan(draft)
+            if not enable:
+                return saved
+            try:
+                return self.engine.enable(
+                    saved.plan_id,
+                    acknowledge_auto_snapshot=bool(draft.auto_snapshot and self._auto_snapshot_ack))
+            except scheduled.ScheduleError:
+                try:
+                    self.engine.remove_plan(saved.plan_id)
+                except scheduled.ScheduleError:
+                    pass
+                raise
+        changes = {}
+        for field_name in ("root", "repos", "branch", "remote", "target_branch",
+                           "schedule_kind", "interval_minutes", "daily_time"):
+            if getattr(draft, field_name) != getattr(existing, field_name):
+                changes[field_name] = getattr(draft, field_name)
+        if changes:
+            existing = self.engine.update_config(existing.plan_id, **changes)
+        if draft.auto_snapshot != existing.auto_snapshot:
+            existing = self.engine.set_auto_snapshot(
+                existing.plan_id, draft.auto_snapshot,
+                acknowledged=bool(draft.auto_snapshot and self._auto_snapshot_ack))
+        if enable and not existing.enabled:
+            existing = self.engine.enable(
+                existing.plan_id,
+                acknowledge_auto_snapshot=bool(draft.auto_snapshot and self._auto_snapshot_ack))
+        return self.engine.get(existing.plan_id) or existing
+
+    def _save_or_enable(self, *, enable):
+        try:
+            draft = self._build_draft_plan()
+        except scheduled.ScheduleError as exc:
+            self._notify(f"计划校验失败 · {exc}", error=True)
+            return False
+        if enable:
+            if self._previewed_state is None or self._previewed_state != self._form_state():
+                self._notify("请先点击「预览计划」核对摘要并确认后再启用计划", error=True)
+                return False
+            summary = self._preview_text or self._preview_summary(draft)
+            answer = QMessageBox.question(
+                self, "确认启用定时自动同步",
+                "确认启用以下定时计划？\n\n" + summary
+                + "\n\n启用后仅在 RepoRelay 应用运行期间生效，退出应用后停止。",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+            if answer != QMessageBox.Yes:
+                self._notify("已取消启用，未保存或启用计划", error=False)
+                return False
+        if not self._ensure_auto_snapshot_ack():
+            return False
+        if not self._confirm_overwrite_if_needed():
+            return False
+        try:
+            saved = self._apply_plan_changes(draft, enable=enable)
+        except scheduled.ScheduleError as exc:
+            self._refresh_error_state()
+            self._notify(f"保存计划失败 · {exc}", error=True)
+            return False
+        except Exception as exc:
+            self._refresh_error_state()
+            self._notify(f"保存计划异常 · {exc}", error=True)
+            return False
+        self.current_plan_id = saved.plan_id
+        self._new_plan_id = None
+        self._auto_snapshot_ack = bool(saved.auto_snapshot)
+        self._updating = True
+        self.root_edit.setText(saved.root)
+        self._updating = False
+        self._load_plans_into_combo(select_id=saved.plan_id)
+        self._refresh_error_state()
+        self._clear_preview("计划已保存；如需再次核对或启用，请重新点击「预览计划」。")
+        self.refresh_status()
+        if enable:
+            if saved.paused:
+                note = "计划已启用但当前为暂停状态，请点击「恢复」继续计时"
+            else:
+                next_text = (scheduled.format_local_time(saved.next_run_at, self.engine.local_time)
+                             if saved.next_run_at is not None else "—")
+                note = f"定时自动同步计划已启用 · {saved.plan_id} · 下次执行时间 {next_text}"
+            self._notify(note)
+        elif saved.enabled:
+            next_text = (scheduled.format_local_time(saved.next_run_at, self.engine.local_time)
+                         if saved.next_run_at is not None else "—")
+            self._notify(f"计划已保存 · 已启用计划已按新配置重排，下次执行时间 {next_text}")
+        else:
+            self._notify("计划已保存（默认关闭，需预览并明确启用后才会运行）")
+        return True
+
+    def save_plan(self):
+        return self._save_or_enable(enable=False)
+
+    def enable_plan(self):
+        return self._save_or_enable(enable=True)
+
+    def _require_saved_plan(self, action):
+        if not self.current_plan_id:
+            self._notify(f"请先保存计划后再{action}", error=True)
+            return None
+        plan = self.engine.get(self.current_plan_id)
+        if plan is None:
+            self._notify(f"计划不存在，无法{action}", error=True)
+            return None
+        return plan
+
+    def pause_plan(self):
+        plan = self._require_saved_plan("暂停")
+        if plan is None:
+            return
+        try:
+            saved = self.engine.pause(plan.plan_id)
+        except scheduled.ScheduleError as exc:
+            self._notify(f"暂停失败 · {exc}", error=True)
+            return
+        self._load_plans_into_combo(select_id=saved.plan_id)
+        self.refresh_status()
+        self._invalidate_preview()
+        self._notify(f"计划已暂停 · {saved.plan_id}；暂停期间不会执行，恢复后不补跑错过槽位")
+
+    def resume_plan(self):
+        plan = self._require_saved_plan("恢复")
+        if plan is None:
+            return
+        try:
+            saved = self.engine.resume(plan.plan_id)
+        except scheduled.ScheduleError as exc:
+            self._notify(f"恢复失败 · {exc}", error=True)
+            return
+        next_text = (scheduled.format_local_time(saved.next_run_at, self.engine.local_time)
+                     if saved.next_run_at is not None else "—")
+        self._load_plans_into_combo(select_id=saved.plan_id)
+        self.refresh_status()
+        self._invalidate_preview()
+        self._notify(f"计划已恢复 · {saved.plan_id} · 下次执行时间 {next_text}")
+
+    def disable_plan(self):
+        plan = self._require_saved_plan("停用")
+        if plan is None:
+            return
+        answer = QMessageBox.question(
+            self, "确认停用定时计划",
+            f"确认停用计划 {plan.plan_id}？停用后不再自动执行，已保存的运行记录会保留。",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Yes:
+            self._notify("已取消停用计划", log=False)
+            return
+        try:
+            saved = self.engine.disable(plan.plan_id)
+        except scheduled.ScheduleError as exc:
+            self._notify(f"停用失败 · {exc}", error=True)
+            return
+        self._load_plans_into_combo(select_id=saved.plan_id)
+        self.refresh_status()
+        self._invalidate_preview()
+        self._notify(f"计划已停用 · {saved.plan_id}")
+
+    def delete_plan(self):
+        plan = self._require_saved_plan("删除")
+        if plan is None:
+            return
+        answer = QMessageBox.question(
+            self, "确认删除定时计划",
+            f"确认删除计划 {plan.plan_id}？删除后不再保留该计划配置与运行记录。",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Yes:
+            self._notify("已取消删除计划", log=False)
+            return
+        try:
+            self.engine.remove_plan(plan.plan_id)
+        except scheduled.ScheduleError as exc:
+            self._notify(f"删除失败 · {exc}", error=True)
+            return
+        self._load_plans_into_combo()
+        plans = list(self.engine.plans())
+        if plans:
+            self._load_plan_into_form(plans[0])
+        else:
+            self.start_new_plan()
+        self._notify(f"计划已删除 · {plan.plan_id}")
+
+    def set_running(self, running):
+        self._run_in_progress = bool(running)
+        self.run_now_button.setEnabled(not self._run_in_progress)
+        self.run_now_button.setText("立即试跑中…" if self._run_in_progress else "立即试跑")
+
+    def run_now(self):
+        plan = self._require_saved_plan("立即试跑")
+        if plan is None:
+            return
+        try:
+            draft = self._build_draft_plan()
+        except scheduled.ScheduleError as exc:
+            self._notify(f"计划校验失败 · {exc}", error=True)
+            return
+        saved_config = (
+            plan.root, plan.repos, plan.branch, plan.remote, plan.target_branch,
+            plan.schedule_kind, plan.interval_minutes, plan.daily_time, plan.auto_snapshot)
+        draft_config = (
+            draft.root, draft.repos, draft.branch, draft.remote, draft.target_branch,
+            draft.schedule_kind, draft.interval_minutes, draft.daily_time, draft.auto_snapshot)
+        if draft_config != saved_config:
+            self._notify("当前表单有未保存的修改，请先保存计划后再立即试跑", error=True)
+            return
+        if self._run_in_progress:
+            self._notify("立即试跑正在执行，请等待完成", error=True)
+            return
+        self.show_feedback("正在立即试跑，请稍候…")
+        self.window.start_scheduled_run(plan.plan_id, self)
+
+    def _populate_results(self, plan):
+        self.results_tree.clear()
+        if plan is None or not plan.last_results:
+            item = QTreeWidgetItem(["暂无逐仓结果", "", "", "", "", "", "", "", ""])
+            item.setFirstColumnSpanned(True)
+            self.results_tree.addTopLevelItem(item)
+            return
+        last_batch = self.window.scheduled_last_batches.get(plan.plan_id)
+        details = {}
+        if last_batch is not None:
+            for batch_item in last_batch.items:
+                details[batch_item.repo_key] = batch_item
+        run_time = (scheduled.format_local_time(plan.last_run_at, self.engine.local_time)
+                    if plan.last_run_at is not None else "—")
+        trigger = scheduled.TRIGGER_LABELS.get(plan.last_trigger, plan.last_trigger or "—")
+        for entry in plan.last_results:
+            key = str(entry.get("repo_key", ""))
+            name = str(entry.get("name", key))
+            category = str(entry.get("category", ""))
+            action = str(entry.get("action", ""))
+            reason = str(entry.get("reason", ""))
+            suggestion = str(entry.get("suggestion", ""))
+            commit = str(entry.get("commit", ""))
+            batch_item = details.get(key)
+            if batch_item is not None:
+                detail = batch_item.detail
+                item_time = (scheduled.format_local_time(batch_item.finished_at, self.engine.local_time)
+                             if batch_item.finished_at else run_time)
+            else:
+                detail = "（重启后仅保留摘要，完整详情请在主窗口结果中心查看或重新试跑）"
+                item_time = run_time
+            item = QTreeWidgetItem([name, category, action, reason, suggestion, detail,
+                                    commit, item_time, trigger])
+            item.setToolTip(3, reason)
+            item.setToolTip(4, suggestion)
+            item.setToolTip(5, detail)
+            self.results_tree.addTopLevelItem(item)
+
+    def refresh_status(self):
+        self._refresh_error_state()
+        plan = self.engine.get(self.current_plan_id) if self.current_plan_id else None
+        if plan is None:
+            self.state_label.setText("计划状态：尚未保存（默认关闭）")
+            self.next_run_label.setText("下次执行时间：未启用")
+            self.last_run_label.setText("上次执行时间：尚无执行记录")
+            self.last_summary_label.setText("上次摘要：无")
+            self.last_skip_label.setText("")
+            self._populate_results(None)
+            return
+        if plan.paused:
+            state = "已暂停"
+        elif plan.enabled:
+            state = "已启用"
+        else:
+            state = "未启用"
+        mode_text = "自动快照再同步" if plan.auto_snapshot else "仅同步已提交内容"
+        self.state_label.setText(f"计划状态：{state} · {mode_text} · 根目录 {plan.root}")
+        if plan.enabled and not plan.paused and plan.next_run_at is not None:
+            next_text = scheduled.format_local_time(plan.next_run_at, self.engine.local_time)
+        elif plan.paused:
+            next_text = "已暂停"
+        else:
+            next_text = "未启用"
+        self.next_run_label.setText("下次执行时间：" + next_text)
+        if plan.last_run_at is not None:
+            trigger = scheduled.TRIGGER_LABELS.get(plan.last_trigger, plan.last_trigger or "—")
+            last_text = scheduled.format_local_time(plan.last_run_at, self.engine.local_time)
+            self.last_run_label.setText(f"上次执行时间：{last_text} · 触发方式：{trigger}")
+        else:
+            self.last_run_label.setText("上次执行时间：尚无执行记录")
+        self.last_summary_label.setText("上次摘要：" + (plan.last_summary or "无"))
+        if plan.last_skip_reason:
+            when = (scheduled.format_local_time(plan.last_skip_at, self.engine.local_time)
+                    if plan.last_skip_at is not None else "—")
+            self.last_skip_label.setText(f"最近跳过：{plan.last_skip_reason}（{when}）")
+        else:
+            self.last_skip_label.setText("")
+        self._populate_results(plan)
+
+    def closeEvent(self, event):
+        if self.window.scheduled_dialog is self:
+            self.window.scheduled_dialog = None
+        super().closeEvent(event)
 
 
 if __name__ == "__main__":

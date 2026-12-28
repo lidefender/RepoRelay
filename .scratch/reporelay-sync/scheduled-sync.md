@@ -219,3 +219,60 @@
   - `git -c core.whitespace=cr-at-eol diff --check`：通过。
   - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`：全量 224 项（基线 204 项 + 新增 20 项），223 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 196.606 秒，OK。
 - 已知限制与待验证：真实 GitHub 网络（SSH/gh 授权、私有远端）、Windows 实机与大型仓库/大文件历史耗时待现场验证；阶段 2 需将 `app.py` 接入 `PlanFileStore`/计划对话框/Ticker/手动忙锁/结果中心映射并处理跨根目录作用域扫描与关闭语义；本阶段未改版本与文档入口。
+
+
+## 10. 阶段 2 集成方案与规格预审记录（2026-12-28）
+
+### 10.1 集成分支与合并
+
+- 在当前 worktree 从 `0b66d6f`（`SYNTEC-20104411/reporelay-026-core`）创建/保持 `SYNTEC-20104411/reporelay-026-integration`，并 `git merge --no-ff origin/SYNTEC-20104411/reporelay-026-docs` 合并 docs/版本提交 `8f87f51`（无冲突；带入 `version.py=0.26.0` 与 0.26.0 README/docs 目标说明）。不覆盖原 core 分支与 PR #12，不回退 0.25/0.26 文档或核心提交。
+- 本次不改动 `README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md`、`relay.py`、`large_files.py`、`updater.py`、`build_win.py`、`.github/workflows/release.yml`；文档最终收尾由后续 worker 负责。
+
+### 10.2 预审范围、来源与结论
+
+- 预审范围：`AGENTS.md`/`CLAUDE.md` 第 5 节、`CONTEXT.md`、`README.md` 0.26.0 段落、本规格 §5/§6/§7/§8/§9、`batch-results.md`/`retry-failures.md`/`committed-large-files.md`、`scheduled_sync.py` 核心 API、`app.py` 中 `Window`/`SyncResultCenter`/`operate`/`approve`/`retry_*`/`rescan`/`rules`/`project`/`closeEvent` 等实现，以及 `test_app.py`/`test_device_integration.py`/`test_key_wizard.py`/`test_scan_performance.py`/`test_scheduled_sync.py` 测试夹具。
+- 审查来源：本环境无 teammate/`spawn_teammate`，按 AGENTS 第 5 节降级派发只读子智能体 `spec-reviewer`（Explore，只读、未修改任何文件）；结论已注明该限制。
+- 审查结论：集成方向与 §6 契约一致，但指出 5 项阻塞与若干需定案/补充项；处理决定如下（均已纳入实现与测试）：
+  1. **默认计划路径/默认 30s QTimer 隔离（B1）**：`Window` 新增关键字注入 `plan_path`/`scheduled_store`/`scheduled_clock`/`scheduled_local_time`/`scheduled_tick_ms`（`plan_path` 优先于 `default_plan_path()`；`scheduled_store` 优先；`scheduled_tick_ms<=0` 不启动 QTimer）。为避免既有离屏测试读取/写入真实用户计划文件或误触真实定时同步，对现有测试的 7 处 `Window(...)` 构造最小适配为临时计划路径 + `scheduled_tick_ms=0`（`test_app.py` 2 处、`test_device_integration.py` 2 处、`test_key_wizard.py` 2 处、`test_scan_performance.py` 1 处），未改变任何既有断言；说明见本节与汇报。
+  2. **覆盖带加载错误计划文件的原子性（B2）**：在 `scheduled_sync.py` 最小新增 `ScheduledSyncEngine.overwrite_plans(plans)`：校验计划且无活动租约后调用 `store.save(ordered, overwrite_load_errors=True)`，仅在保存成功后清理 `load_errors`/`last_error`/`persist_error`，失败保持原内存计划与阻塞状态；不先调用 `clear_load_errors()`。对话框在损坏 JSON/旧版本/单计划无效时展示中文错误并阻止静默保存，用户 `QMessageBox.question` 显式确认后经该接口覆盖；符号链接文件仍中文报错；补充核心测试 `test_overwrite_plans_clears_load_errors_and_blocks_bad_file`。
+  3. **手动忙原子守卫与重入（B3）**：在 `scheduled_sync.py` 最小新增 `begin_manual(reason)`/`end_manual()`（同一引擎锁内与租约预留互斥；`_manual_busy_reason()` 优先返回手动占用，供 `status()` 与 tick/run_now 使用）。`Window` 用可重入 `_manual_guard_depth` + `_manual_guard` 装饰器覆盖手动写入口（`operate`/`approve`/`retry` 经 `_retry_busy`、`rescan`/`rescan_single`/`finish_merge_for`/`abort_merge_for`/`choose_restore`/`edit_rules`/`sync_rules`/`setup_project`/`send_project`/`finish_project`/`load_manifest`/`open_worktree_clean`/`prompt_update`/`install_update`、`single(..., guard=True)`；规则同步预览对话框另加短暂守卫；`open_device_preview` 提前检查并拒绝）。被拒时中文提示并记录日志，不启动手动 worker；补充核心测试 `test_manual_guard_blocks_tick_and_rejects_during_active_lease`。
+  4. **关闭竞态与线程生命周期（B4）**：显式跟踪 `scheduled_tick_worker`/`scheduled_run_worker` QThread；`closeEvent` 在 `self.worker`/`download_worker`、`engine.is_busy()` 或任一 scheduled 线程仍 `isRunning()` 时 `event.ignore()` 并中文提示“定时同步正在执行，请等待完成后退出”，且**不调用** `engine.stop()`；仅完全空闲时停止 QTimer、关闭计划对话框、调用 `engine.stop()` 后接受关闭，不长时间阻塞等待；`install_update` 在 `QApplication.quit()` 前停止定时器与引擎。
+  5. **作用域/凭证线程边界与根路径规范化（B5）**：`Window` 新增 `scan_ready` 状态（`invalidate()`/取消扫描置假，扫描 `done()` 完成置真；快照同时检查 `scan_token is not None`），在启动 tick/run_now 前于主线程生成不可变 `ScheduledWorkspaceSnapshot`（root/scan_ready/scanning/boundaries/worktrees/ignored/repos 路径/账号克隆），通过 QThread 线程局部上下文供后台 `_scheduled_scope_for(root)` 与 `_scheduled_identity_for(repo)` 只读；非当前根/未扫描/扫描中/根不一致一律返回 `None`，绝不以当前根边界替代；根路径以 `Path.resolve()`（非符号链接存在路径）+ `normpath` 规范化并用 `normcase` 比较，作用域根满足引擎字符串校验。
+  6. **结果映射与重试（D1）**：定时/立即试跑批次经 `to_app_dict()` 显式构造 `RepoResult`（`stage=执行阶段`、`preview_failed=False`、`execution_failed=(冲突/失败)`、`commit` 等），`BatchResult(mode=sync/sync_snapshot, operation=MODE_OPERATIONS, root=计划根, status=completed, message="触发方式 … · 开始 … · 结束 … [· 未选定 N 个] [· 批次说明]")` 并调用 `_publish_batch_result`；不覆盖既有手动批次测试断言；定时冲突不弹模态框，只写入日志/结果中心（冲突行保留“需人工处理冲突”静态提示，不自动重试）；失败项经现有 `retry_failed_batches()`/`retry_failed_item()` 按原模式重新预览确认并回写 `BatchResult`；其他根重试沿用现有“工作目录已切换”中文警告。定时完成不自动改写主表 `repos/rows`，用户可重扫/单仓重扫（已知范围）。
+  7. **对话框保存/启用流程（D2）**：新计划会话固定 `plan_id`；预览状态包含计划编号/根/仓库集合/分支/远端/目标/调度/自动快照；任一配置编辑或切换/保存后预览失效；启用必须先预览匹配再 `QMessageBox.question` 确认，取消不保存不启用；新计划默认禁用，新建计划启用走 `add_plan` + `enable(acknowledge_auto_snapshot=...)`（失败回滚删除）；已存在计划配置变更/自动快照变更/启用分别使用 `update_config`/`set_auto_snapshot(..., acknowledged=...)`/`enable(..., acknowledge_auto_snapshot=...)`，执行中由引擎中文拒绝；自动快照勾选弹 `AUTO_SNAPSHOT_RISK_NOTICE` 确认，取消回退勾选，加载已开启自动快照计划重新展示风险文案并在保存/启用时确认；额外提供“停用计划”“删除计划”（确认后 `disable`/`remove_plan`）与 `QFileDialog` 非当前根选择（预览提示作用域不可用并要求切换扫描）；加载计划保留当前工作区未在计划内的仓库供增选，计划中已忽略/缺失键保留勾选并在预览提示。
+  8. **手动忙与状态语义（D3/D4/D5）**：`_scheduled_manual_busy_reason()` 使用 `scan_token is not None`（修正 Event 真值陷阱）及 `busy/worker/download_worker/confirming` 中文原因；定时执行不设置 `self.busy`，界面保持可用，结果中心重试按钮在定时执行时由 `_retry_busy()` 中文拒绝而非隐藏；跳过原因按 `(plan_id, reason)` 去重、执行后清理，`error`/`persist_error` 同样去重；引擎构造日志记录启动恢复 missed/recovered 与加载错误；对话框非模态单例、关闭置空；QThread 信号 `Signal(object, object)` 回主线程更新日志/结果中心/对话框，线程内捕获全部异常并中文告警，网络/远端异常不阻塞 UI；时间显示统一使用注入 `local_time`/`clock`。
+
+### 10.3 集成实现要点
+
+- 菜单「同步 → 定时自动同步…」（`Window.scheduled_action`）打开非模态单例 `ScheduledSyncDialog`：固定醒目 `RUN_WHILE_OPEN_NOTICE`；计划下拉/新建/停用/删除；工作区路径/选择目录/当前工作区；当前工作区未忽略仓库复选列表；分支/远端/目标分支；间隔分钟或每日 `HH:MM`；自动快照开关与风险文案；预览/保存/启用/暂停/恢复/立即试跑/取消按钮；运行状态、下次/上次时间、上次摘要、最近跳过、引擎错误、上次逐仓结果表（仓库/分类/动作/原因/建议/详情/提交/时间/触发）与反馈提示。
+- `Window` 启动创建 `PlanFileStore`（注入或 `default_plan_path()`）与 `ScheduledSyncEngine(store, clock, local_time, identity_for=_scheduled_identity_for, scope_for=_scheduled_scope_for, manual_busy=_scheduled_manual_busy_reason, runner=None)`；构造/启动恢复日志写入主窗口日志；QTimer 默认 30 秒触发后台 `ScheduledTickWorker` 调用 `engine.tick()`；`start_scheduled_run` 启动 `ScheduledRunWorker` 调 `engine.run_now(plan_id)`；结果经 `_handle_scheduled_batch` 写入日志、`SyncResultCenter` 与对话框；定时同步引擎无后台常驻服务/系统计划任务。
+- 作用域：`WorkspaceScope(root=计划根, children=boundaries+worktrees 中位于根目录下者, ignored=self.ignored 绝对路径, workspace_repos=self.repos 中位于根目录下且未忽略的相对键)`；非当前根/扫描中/扫描未完成返回 `None`，由引擎记录中文“工作区作用域不可用：工作区尚未扫描或根目录已切换…”并消费槽位；切换窗口工作区重新扫描后即可执行该根计划。
+- 结果映射：`_scheduled_batch_to_result` 构造 `BatchResult`/`RepoResult`；`message` 含触发方式、开始/结束时间、未选定数量与批次说明；`_handle_scheduled_batch` 逐项写日志（中文原因首行）并更新 `scheduled_last_batch`/`scheduled_last_batches` 供对话框补充完整详情；重启后对话框仅能显示 `last_results` 摘要并注明详情未保留。
+- 手动互斥：`_manual_guard` 装饰器 + `_retry_busy` + `open_device_preview` 检查；立即试跑在后台线程受引擎暂停/租约/手动占用/单飞约束，`started=False` 原因显示在对话框反馈区并写日志；同一计划不并发、重复 tick 不新建线程。
+- 改动文件清单：`app.py`（新增 `ScheduledWorkspaceSnapshot`、`_manual_guard`、Window 定时同步生命周期/作用域/结果映射/手动守卫/关闭语义、`ScheduledTickWorker`/`ScheduledRunWorker`/`ScheduledSyncDialog`、少量既有入口装饰器与 `single(..., guard=True)`）、`scheduled_sync.py`（新增 `begin_manual`/`end_manual`/`overwrite_plans` 及 `_manual_flag`）、`test_scheduled_sync.py`（新增 `ManualGuardAndOverwriteTests` 2 项）、新增 `test_scheduled_integration.py`（11 项）；既有测试 4 个文件仅做临时计划路径/禁用定时器的最小隔离适配；本规格追加记录。未改 `README.md`/`docs/`/`version.py`/`CONTEXT.md`/`relay.py`/`large_files.py`/`updater.py`/`build_win.py`/`.github/workflows/release.yml`。
+
+## 11. 阶段 2 实现与验证记录（2026-12-28）
+
+- 新增测试（`test_scheduled_integration.py`，11 项，全部离屏 Qt、临时仓库/本地裸远端/临时 `PlanFileStore`/可控时钟）：
+  1. `test_menu_dialog_notice_defaults_repo_list_preview_and_cancel`：菜单/对话框、固定运行期提示、默认关闭/自动快照关、未忽略仓库列表、未选/未预览校验、预览摘要含工作区/仓库/分支/远端/调度/下次时间/默认模式/未选定提示、每日时间与分支/远端校验中文错误、取消不保存、对话框复用。
+  2. `test_preview_enable_cancel_persist_risk_and_restart_recovery`：未预览不能启用、启用确认取消不保存不启用、自动快照勾选取消回退/确认风险文案、关闭自动快照启用默认配置、新建计划保存默认关闭、持久化 JSON 重载、重启关闭期间错过槽位不补跑并中文提示、对话框恢复状态。
+  3. `test_corrupt_and_old_version_plan_errors_block_silent_overwrite`：旧版本与损坏 JSON 中文错误展示、取消覆盖文件不变且保持阻塞、显式确认覆盖后有效版本文件且错误清理。
+  4. `test_pause_resume_run_now_disable_delete_and_status_ui`：暂停/恢复/停用/删除确认与状态文案、暂停时立即试跑拒绝、立即试跑成功映射结果中心与对话框上次时间/摘要/逐仓结果。
+  5. `test_background_tick_mapping_interval_daily_sleep_wake_and_rollback`：后台 tick 不阻塞 UI、重复触发不新建线程、到点执行更新下次/上次时间与逐仓结果、结果中心映射与摘要触发方式、重复 tick/休眠跨多槽位只跑一次/时钟回拨不双跑、每日下次时间。
+  6. `test_manual_busy_skip_dedup_manual_guards_run_now_and_close_busy`：手动忙跳过中文原因且不排队不写仓库、相同跳过原因日志去重、定时租约中手动入口/规则同步/重扫/重试中文拒绝、立即试跑被租约与手动忙拒绝、定时执行中关闭被拒且不停止调度器、空闲关闭停止 Timer 与引擎。
+  7. `test_default_mode_mixed_batch_result_center_mapping_and_retry`：双端隔离仓混合 10 仓（本地领先普通推送、远端领先安全快进、一致无需同步、脏仓跳过、分叉跳过、已提交 >10 MiB 跳过给路径/提交/大小/建议、目标分支变化跳过、认证私钥失败、网络不可达失败、合并冲突）结果五类计数/摘要/详情/远端核对/本地与远端不变/无合并强推；结果中心按钮/冲突静态提示/无失败可重试提示；修复失败仓后「仅重试失败仓库」只处理失败项并按原模式重新预览确认回写；成功/无需同步/跳过/冲突项不重复处理且冲突现场保留。
+  8. `test_auto_snapshot_mixed_batch_exclusions_blockers_and_remote_change`：自动快照风险确认后启用；脏仓快照并推送沿用忽略/构建/密钥/>10 MiB/图片规则与排除统计；部分暂存、已暂存排除项、仅有排除项不产生空提交、脏仓远端领先/分叉跳过；快照后远端变化保留本地快照不推送；所有跳过项远端与本地状态核对。
+  9. `test_auto_snapshot_post_check_large_file_blocks_push_and_keeps_snapshot`：快照后已提交大文件复核阻止推送、保留本地快照、远端不变、历史不改写（仅在本地追加提交）。
+  10. `test_auto_snapshot_failed_retry_preserves_snapshot_mode`：自动快照批次失败后修复远端，经结果中心按 `sync_snapshot` 原模式重新预览确认并快照推送，批次模式/操作名保持。
+  11. `test_scope_cross_root_unscanned_ignored_and_external_no_fallback`：当前根 `WorkspaceScope` 字段/孩子过滤/忽略绝对路径/外部项目排除；扫描中/未扫描/其他根返回不可用；已忽略仓库计划预览提示与立即试跑中文跳过；跨根计划 tick/立即试跑拒绝且不误用当前根边界、不写其他根仓库；切换到该工作区扫描后正常执行。
+- 既有核心回归：`test_scheduled_sync.py` 新增 `ManualGuardAndOverwriteTests` 2 项（手动守卫阻塞 tick/租约中拒绝手动/结束后恢复；覆盖保存清理加载错误与阻止无效/符号链接）；原有 20 项核心测试全部通过。
+- 验证命令与结果（macOS，Python 3.10.20，Git 2.50.1）：
+  - `~/.venvs/reporelay/bin/python -m py_compile *.py`：通过。
+  - `git -c core.whitespace=cr-at-eol diff --check`：通过。
+  - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`：全量 237 项（基线 204 + 核心 20 + 新增核心 2 + 新增集成 11），236 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换实测），耗时 239.733 秒，OK。
+- 旧功能回归：0.24.0 三项 P0（结果中心/失败重试/已提交大文件检查）、0.25.0 多设备状态总览与设置、扫描性能/取消/代次/全量复扫/同步前实时复核、规则同步、建仓、清单与既有 204 项基线断言全部通过；现有测试仅做上述临时计划路径/关闭定时器隔离适配。
+- 已知限制与待验证：
+  - 跨根计划仅支持当前已扫描工作区执行（其他根需切换到该工作区扫描；未实现按需只读扫描其他根缓存）；已忽略/缺失仓库键在预览提示，执行时跳过；外部/同级仓库不进入相对键计划。
+  - 定时完成不自动刷新主表仓库行状态（分支/待推展示可由重新扫描更新）；定时冲突不弹模态冲突对话框，按结果中心静态提示与日志处理。
+  - 重启后对话框上次逐仓详情仅能显示 `last_results` 摘要（本次运行内存中可显示完整详情）；`last_results` 不含逐仓时间，按计划级上次时间与触发方式展示。
+  - 真实 GitHub 网络（SSH/gh 授权、私有远端）、双端真实仓库定时执行、真实睡眠/唤醒与跨设备表现、Windows 实机行为及绿色包在线更新仍待现场验证；未执行真实用户计划、未操作用户真实仓库、未上传设备信息、未改规则文件、未打 tag、未发布 Release、未触发 `Windows Release`、未批准或合并 PR。

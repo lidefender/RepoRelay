@@ -1997,6 +1997,7 @@ class ScheduledSyncEngine:
         self._active = None
         self._stopped = False
         self._started = False
+        self._manual_flag = ""
         self.load_errors = ()
         self.last_error = ""
         self.persist_error = ""
@@ -2133,7 +2134,54 @@ class ScheduledSyncEngine:
         with self._lock:
             self._manual_busy = provider
 
+    def begin_manual(self, reason="应用正在执行手动操作"):
+        """手动写操作入口的原子守卫：与定时租约预留互斥，返回 (是否允许, 中文原因)。"""
+        with self._lock:
+            if self._active is not None:
+                label = TRIGGER_LABELS.get(self._active.trigger, self._active.trigger)
+                return False, (
+                    f"定时同步任务正在执行（计划 {self._active.plan_id} · {label}），"
+                    "暂不能执行手动操作；请等待完成后重试"
+                )
+            self._manual_flag = str(reason or "应用正在执行手动操作")
+            return True, ""
+
+    def end_manual(self):
+        with self._lock:
+            self._manual_flag = ""
+
+    def overwrite_plans(self, plans):
+        """按用户显式确认覆盖带加载错误的计划文件，保存给定计划集合并清理加载错误。"""
+        with self._lock:
+            if self._active is not None:
+                raise ScheduleError("计划正在执行，暂不能覆盖保存；请等待执行完成")
+            validated = {}
+            for plan in plans:
+                validate_plan(plan)
+                if plan.plan_id in validated:
+                    raise ScheduleError(f"计划标识重复：{plan.plan_id}")
+                validated[plan.plan_id] = plan
+            previous = self._plans
+            self._plans = dict(validated)
+            ordered = tuple(sorted(self._plans.values(), key=lambda plan: plan.plan_id))
+            try:
+                try:
+                    self.store.save(ordered, overwrite_load_errors=True)
+                except ScheduleError:
+                    raise
+                except Exception as exc:
+                    raise ScheduleError(f"保存计划失败：{exc}") from exc
+            except ScheduleError:
+                self._plans = previous
+                raise
+            self.load_errors = ()
+            self.last_error = ""
+            self.persist_error = ""
+            return ordered
+
     def _manual_busy_reason(self):
+        if self._manual_flag:
+            return self._manual_flag
         provider = self._manual_busy
         if provider is None:
             return ""

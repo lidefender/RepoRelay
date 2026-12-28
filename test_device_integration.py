@@ -84,7 +84,8 @@ class DeviceIntegrationTests(unittest.TestCase):
     def make_window(self, root, name, *, store_dir):
         settings = QSettings(str(self.base / f"{name}.ini"), QSettings.IniFormat)
         w = app.Window(str(root), settings, check_updates=False,
-                       device_store_dir=store_dir)
+                       device_store_dir=store_dir,
+                       plan_path=self.base / (name + "-scheduled.json"), scheduled_tick_ms=0)
         w.show()
         self.windows.append(w)
         self.wait_window(w)
@@ -715,7 +716,8 @@ class DeviceIntegrationTests(unittest.TestCase):
 
         # root 为空时提示先选择工作目录
         blank = app.Window("", QSettings(str(self.base / "blank.ini"), QSettings.IniFormat),
-                           check_updates=False, device_store_dir=case / "blank-store")
+                           check_updates=False, device_store_dir=case / "blank-store",
+                           plan_path=self.base / "blank-scheduled.json", scheduled_tick_ms=0)
         self.windows.append(blank)
         with self.assertRaises(Stop) as ctx:
             blank.open_device_preview(target, "snapshot")

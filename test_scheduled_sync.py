@@ -1500,3 +1500,110 @@ class GitExecutionTests(unittest.TestCase):
         self.assertEqual(run(repo, "rev-parse", "HEAD"), ahead_head)
         self.assertEqual(run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0], ahead_head)
         self.assertTrue((repo / "id_rsa").exists())
+
+
+class ManualGuardAndOverwriteTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "workspace"
+        self.root.mkdir()
+        self.clock = FakeClock(1_700_000_000.0)
+
+    def plan(self, **kwargs):
+        values = dict(root=self.root, repos=["proj"], branch="main", plan_id="plan-1",
+                      schedule_kind="daily", daily_time="09:00")
+        values.update(kwargs)
+        return ss.new_plan(**values)
+
+    def test_manual_guard_blocks_tick_and_rejects_during_active_lease(self):
+        store = ss.MemoryPlanStore()
+        calls = []
+        started = threading.Event()
+        release = threading.Event()
+
+        def runner(plan, context, scope):
+            calls.append(context.trigger)
+            started.set()
+            release.wait(5)
+            return make_batch(plan, context, self.clock)
+
+        engine = ss.ScheduledSyncEngine(store, clock=self.clock, runner=runner)
+        engine.add_plan(self.plan())
+        engine.enable("plan-1", now=self.clock.now())
+        due = engine.get("plan-1").next_run_at
+        ok, reason = engine.begin_manual("手动同步进行中")
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
+        self.assertTrue(engine.status().manual_busy)
+        self.assertIn("手动同步进行中", engine.status().manual_reason)
+        self.clock.set(due)
+        report = engine.tick(now=due)
+        self.assertEqual(report.outcomes[0].action, "skipped")
+        self.assertIn("手动同步进行中", report.outcomes[0].reason)
+        self.assertEqual(calls, [])
+        self.assertGreater(engine.get("plan-1").next_run_at, due)
+        refused = engine.run_now("plan-1", now=self.clock.now())
+        self.assertFalse(refused.started)
+        self.assertIn("手动同步进行中", refused.reason)
+        engine.end_manual()
+        self.assertFalse(engine.status().manual_busy)
+
+        due2 = engine.get("plan-1").next_run_at
+        self.clock.set(due2)
+        holder = {}
+
+        def run_tick():
+            holder["report"] = engine.tick(now=due2)
+
+        thread = threading.Thread(target=run_tick)
+        thread.start()
+        self.assertTrue(started.wait(5))
+        ok, reason = engine.begin_manual("另一个手动操作")
+        self.assertFalse(ok)
+        self.assertIn("定时同步任务正在执行", reason)
+        self.assertIn("plan-1", reason)
+        release.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(holder["report"].outcomes[0].action, "ran")
+        self.assertEqual(calls, ["scheduled"])
+        ok, _ = engine.begin_manual("手动操作")
+        self.assertTrue(ok)
+        engine.end_manual()
+
+    def test_overwrite_plans_clears_load_errors_and_blocks_bad_file(self):
+        path = self.base / "scheduled.json"
+        path.write_text(json.dumps({"version": 99, "plans": []}), encoding="utf-8")
+        store = ss.PlanFileStore(path)
+        engine = ss.ScheduledSyncEngine(store, clock=self.clock)
+        self.assertTrue(engine.load_errors)
+        self.assertIn("版本 99", "；".join(engine.load_errors))
+        plan = self.plan()
+        with self.assertRaisesRegex(ss.ScheduleError, "加载时存在错误"):
+            engine.add_plan(plan)
+        self.assertIsNone(engine.get("plan-1"))
+        ordered = engine.overwrite_plans([plan])
+        self.assertEqual([p.plan_id for p in ordered], ["plan-1"])
+        self.assertEqual(engine.load_errors, ())
+        self.assertEqual(engine.last_error, "")
+        self.assertEqual(store.load_errors, ())
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 1)
+        self.assertEqual([p["plan_id"] for p in data["plans"]], ["plan-1"])
+        reloaded = ss.PlanFileStore(path).load()
+        self.assertEqual(reloaded.errors, ())
+        self.assertEqual([p.plan_id for p in reloaded.plans], ["plan-1"])
+
+        symlink = self.base / "link.json"
+        target = self.base / "target.json"
+        target.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        symlink.symlink_to(target)
+        link_store = ss.PlanFileStore(symlink)
+        link_engine = ss.ScheduledSyncEngine(link_store, clock=self.clock)
+        self.assertTrue(link_engine.load_errors)
+        with self.assertRaisesRegex(ss.ScheduleError, "符号链接"):
+            link_engine.overwrite_plans([plan])
+        self.assertTrue(link_engine.load_errors)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["version"], 1)

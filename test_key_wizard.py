@@ -96,7 +96,8 @@ class KeySetup(unittest.TestCase):
         gui.setStyle("Fusion")
         gui.setStyleSheet(app.CSS)
         settings = QSettings(str(self.base / "test.ini"), QSettings.IniFormat)
-        window = app.Window(settings=settings)
+        window = app.Window(settings=settings, plan_path=self.base / "scheduled-sync.json",
+                            scheduled_tick_ms=0)
         self.addCleanup(window.close)
         bob = self.base / "bob"
         bob.touch()
@@ -185,7 +186,8 @@ class KeySetup(unittest.TestCase):
     def test_gh_wizard_import_web_login_and_install(self):
         gui = QApplication.instance() or QApplication([])
         settings = QSettings(str(self.base / "gh_test.ini"), QSettings.IniFormat)
-        window = app.Window(settings=settings)
+        window = app.Window(settings=settings, plan_path=self.base / "scheduled-sync.json",
+                            scheduled_tick_ms=0)
         self.addCleanup(window.close)
         bob = self.base / "bob"
         bob.touch()

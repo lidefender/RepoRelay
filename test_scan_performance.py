@@ -39,7 +39,8 @@ class ScanPerformance(unittest.TestCase):
         self.other = self.root / "b"
         shutil.copytree(self.p, self.other)
         self.settings = QSettings(str(self.base / "ui.ini"), QSettings.IniFormat)
-        self.w = app.Window(str(self.root), self.settings, check_updates=False)
+        self.w = app.Window(str(self.root), self.settings, check_updates=False,
+                            plan_path=self.base / "scheduled-sync.json", scheduled_tick_ms=0)
         self.w.show()
         self.addCleanup(self.w.close)
         self.wait()
