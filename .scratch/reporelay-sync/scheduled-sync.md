@@ -1,0 +1,221 @@
+# RepoRelay 0.26.0 · 定时自动同步（阶段 1：核心引擎、持久化、策略与隔离测试）
+
+状态：阶段 1 已实现并完成离线回归（目标版本 `0.26.0`）；阶段 2 `app.py` 接入待后续 worker。（本阶段不修改 `version.py`、`README.md`、`docs/`、`CONTEXT.md`、`app.py`、`relay.py`、`large_files.py`、`accounts.py`、`test_app.py`、`test_relay.py`；版本与文档收口由并行文档 worker 与后续阶段负责）。
+
+## 1. 范围与硬约束
+
+- 本阶段新增：`scheduled_sync.py`（计划模型、原子持久化、可控时钟调度、单飞/租约守卫、默认/自动快照执行策略、逐仓结果与批次摘要）、`test_scheduled_sync.py`、本规格。
+- 复用（只读）：`relay.inspect`、`relay.fetch`、`relay.integrate`、`relay.snapshot`/`preview_snapshot`/`save_snapshot`/`publish` 的既有规则、`large_files.check_committed_large_files`、`relay.run`、`relay.Stop`/`MergeConflict`/`MergePending`/`NoRemote`/`Identity`/`Repo`/`MAX_SIZE`。
+- 硬约束：所有测试仅使用隔离临时 Git 仓库、本地裸远端、可控时钟与 Qt 离屏（如需）；不访问真实网络/用户仓库，不读取或写入用户真实计划，不操作用户真实环境；不改现有规则文件；不打 tag、不创建/更新 Release、不触发 `Windows Release` 工作流。PR 只跟进到可合并，不批准、不合入 main。
+- 本阶段不做 Git 提交以外的外部发布动作；所有时间逻辑通过可注入时钟/显式 `now` 传入，核心逻辑不直接调用 `time.time()`。
+
+## 2. 计划模型与持久化
+
+### 2.1 `ScheduledPlan` 字段（默认关闭）
+
+| 字段 | 类型/默认 | 说明 |
+| --- | --- | --- |
+| `plan_id` | `str`，必填 | 计划/工作区稳定标识（可由 `new_plan()` 生成） |
+| `root` | `str`，必填 | 工作区根目录 |
+| `repos` | `tuple[str, ...]` | 选定仓库相对键（相对 `root` 的 POSIX 路径；根仓库为 `"."`） |
+| `branch` | `str`，必填 | 计划分支 |
+| `remote` | `str`，默认 `"origin"` | 计划远端名 |
+| `target_branch` | `str`，默认空 | 计划上游目标分支；空时等同 `branch` |
+| `schedule_kind` | `"interval"`/`"daily"`，默认 `"interval"` | 调度方式 |
+| `interval_minutes` | `int`，默认 `60`（>=1） | 间隔分钟数 |
+| `daily_time` | `"HH:MM"`，默认 `"09:00"` | 每日本地时间 |
+| `auto_snapshot` | `bool`，默认 `False` | 显式启用自动快照再同步；启用前需中文风险提示确认 |
+| `enabled` | `bool`，默认 `False` | 是否启用计划 |
+| `paused` | `bool`，默认 `False` | 暂停状态（暂停期间不执行） |
+| `anchor_at` | `float \| None` | 启用/恢复时刻（间隔模式锚点） |
+| `next_run_at` | `float \| None` | 下次执行时间（epoch 秒） |
+| `last_run_at` | `float \| None` | 上次实际执行时间（epoch 秒） |
+| `last_trigger` | `str` | 上次触发方式：`scheduled`/`manual` |
+| `last_summary` | `str` | 上次批次摘要 |
+| `last_results` | `tuple[dict, ...]` | 上次逐仓结果摘要（仓库键/名称/分类/动作/原因/提交/建议） |
+| `last_skip_reason` | `str` | 最近一次定时跳过原因（手动忙/重启错过槽位等） |
+| `last_skip_at` | `float \| None` | 最近一次定时跳过时间 |
+| `last_slot` | `str` | 已消费槽位标识（防重复执行） |
+| `generation` | `int`，默认 0 | 执行代次（每次执行递增） |
+| `running_lease` | `str`，默认空 | 已预留未完成执行的租约令牌（崩溃恢复标记） |
+| `running_trigger` | `str`，默认空 | 预留中的触发方式 |
+| `running_started_at` | `float \| None` | 预留/开始执行时间 |
+| `extra` | `dict` | 未知顶层字段原样保留（含嵌套未知非敏感字段） |
+
+- 校验：必填项/严格类型（`bool` 不是合法整数；时间戳拒绝 `NaN`/`inf`）/分支名与远端名安全字符（禁止前导 `-`/`.`、`..`、控制字符与换行，避免 Git 选项注入）/相对仓库键（非空、去重、禁止绝对路径、`..`、空段、反斜杠、控制字符，大小写折叠冲突拒绝）/`root` 为绝对且规范化路径、非符号链接根/`plan_id` 安全字符且唯一/调度值（间隔 `interval_minutes` 为正整数，每日 `HH:MM` 为 `00:00`–`23:59`）；错误全部为中文 `ScheduleError`（继承 `relay.Stop`）。
+- 敏感字段保护：持久化与加载递归检查计划配置与 `extra` 的键名，拒绝凭据类键（`token`、`password`、`passwd`、`secret`、`passphrase`、`private_key`、`credential` 等完整词/词段匹配，不误伤 `tokenizer` 等普通词）；错误不输出字段值；计划模型本身不含凭据、SSH 私钥路径/内容、密码或 token，`last_results` 只保存精简结构字段且诊断文本经脱敏（token/URL 凭据/`identity.protected` 私钥路径）。
+- 默认值：`enabled=False`、`auto_snapshot=False`、`paused=False`。
+- 固定文案常量：
+  - `RUN_WHILE_OPEN_NOTICE = "定时自动同步仅在 RepoRelay 应用运行期间生效，退出应用后停止；重新启动后按已保存的计划恢复计时。"`
+  - `AUTO_SNAPSHOT_RISK_NOTICE`：说明自动快照会提交符合规则的工作区改动到当前分支后尝试推送、排除项规则以及需要人工核对的风险。
+  - `Engine.set_auto_snapshot(plan_id, True, acknowledged=False)` 未确认风险时拒绝并返回中文提示；`plan.risk_notice()` 在自动快照开启时返回风险文案。
+- 持久化：`serialize_plans`/`deserialize_plans` 处理 JSON dict（`{"version": 1, "plans": [...]}`），保留未知文档顶层字段与计划 `extra`；`PlanFileStore` 原子写（同目录临时文件 + `fsync` + `os.replace`，POSIX 权限 `0o600`，拒绝符号链接计划文件），加载不存在文件返回空计划；`MemoryPlanStore` 可注入测试。损坏 JSON、根类型错误、版本不支持/缺失、单计划校验失败分别返回中文原因；文件级损坏/版本不支持/符号链接记录为加载错误并**阻止后续保存**（`save` 抛中文 `ScheduleError`，需显式 `overwrite_load_errors=True` 才允许覆盖），避免下次保存覆盖原文件；单计划校验错误同样记录并阻止静默覆盖；加载失败不崩溃。**`PlanFileStore` 构造不读写默认路径；`default_plan_path()` 仅在阶段 2 显式调用时使用。**
+
+## 3. 调度计算与守卫
+
+### 3.1 本地时间与下次执行时间
+
+- `clock` 可注入（`now() -> float`；也接受显式 `now` 参数）；默认 `SystemClock`。**本地时间换算独立注入 `LocalTime` 适配器**（默认系统本地时区，测试可注入 `zoneinfo` 时区或假适配器）：`to_local_timestamp` 以本地日历时间 `HH:MM` 计算候选。
+- 间隔模式：启用/恢复时 `anchor_at=now`，周期网格为 `anchor_at + k*interval`（k>=1）；下一次始终取网格上**严格大于当前参考时刻**的最小时间（启用/恢复参考 `now`；执行结束参考结束时刻；忙跳过参考当前时刻）。`last_run_at` 记录执行完成时刻；该网格避免执行耗时导致周期漂移。间隔必须为正整数分钟。
+- 每日模式：使用本机本地时区/注入 `LocalTime`，对每个本地日历日分别以 `fold=0` 与 `fold=1` 取候选时间戳，选出**严格大于当前时刻的最早** `HH:MM`；秋季回拨时第二个 `01:15` 之后仍能取到第二次 `01:30`，若两次都已过去则顺延次日；春季不存在的时刻按平台/时区规范化后仍校验严格大于当前时刻；跨午夜、周末、闰年（含 2 月 29 日）顺延自然日。
+- 状态机与幂等：
+  - 默认关闭，未启用不执行；不变量：`enabled=False` 或 `paused=True` 时 `next_run_at=None`；`paused=True` 仅在 `enabled=True` 时合法；
+  - `enable`：已启用时幂等（不改已排时间/暂停状态）；未启用时置 `enabled=True`、`paused=False`、`anchor_at=now`、`next_run_at=下一个严格未来时间`；`auto_snapshot=True` 时未传 `acknowledge_auto_snapshot=True` 拒绝并返回中文风险提示；
+  - `disable`：置 `enabled=False`、`paused=False`、`next_run_at=None`、`anchor_at=None`，保留历史运行记录；
+  - `pause`：仅在已启用时允许（否则中文错误）；已暂停幂等；置 `paused=True`、`next_run_at=None`；
+  - `resume`：仅在已启用时允许（否则中文错误）；未暂停幂等；置 `paused=False`、`anchor_at=now`、`next_run_at` 重新取严格未来时间，**不补跑暂停期错过的槽位**。
+- 立即试跑（`run_now`）：阻塞式同步 API；计划不存在抛中文 `ScheduleError`；暂停/已停止/忙（执行租约占用或 `manual_busy`）/作用域不可用返回 `RunOutcome(started=False, reason=中文原因)` 不抛异常；未启用计划允许试跑但不改变 `enabled`、不设置定时 `next_run_at`；已启用且未暂停计划在**抢占租约时**先把 `next_run_at` 推进到严格未来；记录 `last_run_at`/`last_trigger=manual`/`last_summary`/`last_results`，完成后清空跳过原因。
+- 睡眠/唤醒、持久化顺序与防重入：
+  - 同一计划同一时间最多一次执行；槽位标识 `slot_id = f"{plan_id}@{int(due_at)}"`（手动为 `manual@{generation}@{int(now)}`）；重复 tick/唤醒命中 `last_slot` 直接忽略并推进；
+  - **副作用前预留**：tick/run_now 抢占租约时先递增 `generation`、写入 `last_slot`、`running_lease`/`running_trigger`/`running_started_at`、推进已启用计划的 `next_run_at` 到严格未来并**原子持久化**；预留保存失败则恢复内存状态、不执行任何 Git 写操作并返回中文错误；执行完成（含异常）后仅在此代次/租约匹配时清理运行中字段、写入 `last_run_at`/`last_trigger`/`last_summary`/`last_results`，并依据**最新计划状态**重算/清空 `next_run_at`（若执行期间被暂停/禁用，不重新排期、不覆盖用户新状态）；
+  - 崩溃恢复：启动/`start()` 发现 `running_lease` 非空视为已消费但未完成的槽位，不自动重跑，清理运行中字段、把 `next_run_at` 排到未来并记录中文 `last_skip_reason`；
+  - 运行中休眠后跨多个间隔/多日唤醒，调度到期时最多补跑一次；执行结束后 `next_run_at` 严格推进到未来，不连续补跑 N 次；
+  - 应用关闭期间错过的槽位：引擎构造/`start()` 把已启用未暂停计划的过去 `next_run_at` 重排到下一个未来时间并记录中文 `last_skip_reason`，不自动补跑（除非用户点立即试跑）；
+  - 时钟回拨/跳变：已推进的 `next_run_at` 严格大于当前时间，槽位/代次/租约/持久化预留共同防止双跑。
+- 单飞/租约与互斥：
+  - 引擎内共享执行租约（同一时刻最多一个计划/试跑在执行）；状态锁只在短临界区持有，执行/执行器调用期间不持锁，允许并发 `tick`/`run_now` 立即返回跳过；
+  - 同一计划正在执行时后续 tick 跳过不排队；其他计划到期遇到全局忙也跳过并消费该槽位（更新 `last_slot`/`next_run_at`/跳过原因），不排队；
+  - 注入的 `manual_busy` 接口（可调用返回 bool/原因字符串，或对象含 `is_busy()`）表示应用层手动任务占用：定时 tick 到期时跳过并记录中文原因且推进 `next_run_at`（不排队、不并发写仓库）；`run_now` 同样拒绝；provider 异常按占用保守处理；
+  - 租约含 `lease_id`（随机令牌）/`plan_id`/`generation`/`slot_id`/`trigger`/`started_at`；执行结束（包括异常）只释放匹配租约；提供 `engine.status()`、`engine.is_busy()`、`engine.active_lease()` 供 app.py 共享锁；
+  - 执行异常被捕获为失败结果/批次并持久化（结果保存失败不丢内存状态，记录 `persist_error`），不释放失败槽位重跑，不影响后续计划；
+  - `stop()`/`shutdown()` 停止新的抢占；执行中的任务自然完成并回写；停止后 `tick`/`run_now` 返回中文跳过原因。
+
+## 4. 执行策略（实时复核、保守跳过、永不强推）
+
+### 4.1 通用与作用域
+
+- 每个选定仓库按**相对键深度降序、同级按键稳定排序**（子仓先于父仓）依次处理：相对键解析与越界/链接检查 → 忽略集判断 → `relay.inspect` 实时检查（禁用扫描缓存）→ 计划分支/远端/目标分支一致性 → `identity.check()` → `relay.fetch(..., allow_new=True)` → 计算 ahead/behind → 读取实时严格工作区状态 → 按模式处理。每个仓产生独立结果，异常隔离、其他仓继续。
+- **作用域（按计划 `root`）**：`scope_for(root)` 返回 `WorkspaceScope(root, children, ignored, workspace_repos)` 或 `None`/抛异常；为 `None` 或抛异常时拒绝执行该计划，不产生 Git 写操作，记录中文原因（“工作区尚未扫描或根目录已切换，未执行定时同步；请先扫描该工作区”），并消费槽位/记录跳过原因。`children`（扫描边界+关联工作树）必须属于该计划根目录；`ignored` 接受相对键或绝对路径并规范化为相对键/绝对路径比较；`workspace_repos` 仅提供该根目录内现有未忽略的相对键；外部/同级仓库不在相对键模型内，阶段 2 不纳入计划。缺失/越界/链接仓库键 → 跳过中文原因；选定但已忽略 → 跳过中文原因；未选定仓库只进 `batch.unselected`（排除已忽略），不进入成功计数。
+- 网络/认证错误、超时、仓库异常按仓记录中文原因与建议并继续其他仓库；Git 子进程沿用 `relay.run` 的无交互环境（`GIT_TERMINAL_PROMPT=0`、无 stdin 输入）；核心为阻塞式后台 API，不 sleep、不等待交互、不索取 token。**永不 `--force`/强推、永不自动解决冲突、永不自动 merge 分叉、永不改写历史**。
+- 默认模式“干净”采用严格定义：`git status --porcelain=v1 -z --no-renames --ignore-submodules=none` 无任何输出（含未跟踪非忽略文件/产物目录、已暂存、未暂存、未合并）。该定义比手动一键同步更严格，会在风险/说明文案中注明“有未提交改动或未忽略产物时不会自动推送”。
+- 自动快照 `auto_snapshot=True` 仅显式开启（默认关闭，启用前需中文风险提示确认）；遇到脏仓库且远端领先/分叉一律跳过（不自动合并，与手动“一键提交本地快照并同步”不同），风险文案中明确。
+- 未出生分支：默认模式不自动初始化（远端已有提交→跳过；空仓→无需同步）；自动快照模式在远端分支不存在/为空时允许创建初始快照并首次推送，同样受大文件/规则保护。
+
+### 4.2 异常/阻止条件到五类结果的固定映射
+
+| 条件/异常关键字 | 分类 | 动作 | 建议要点 |
+| --- | --- | --- | --- |
+| `MergeConflict`（未合并项） | 冲突 | 跳过 | 人工解决并完成或放弃合并，不会自动重试 |
+| `MergePending`（`MERGE_HEAD` 无未合并项） | 跳过 | 跳过 | 核对后 `git merge --continue` |
+| `inspect` 的 `Stop`：`游离 HEAD`、`请配置上游`、`多地址`、`镜像`、`子模块`、`关联工作树`、`仓库根目录变更`、`Git 操作未结束` | 跳过 | 跳过 | 按原因手动修正后重试 |
+| `NoRemote` / 目标分支/远端/目标分支与计划不一致（目标变化） | 跳过 | 跳过 | 重新扫描并更新计划目标或手动配置上游 |
+| 分叉（ahead>0 且 behind>0）、无共同历史、未出生分支且远端已有提交 | 跳过 | 跳过 | 手动合并/整合，不自动合并或强推 |
+| 默认模式工作区不干净 | 跳过 | 跳过 | 提交或改用自动快照模式 |
+| 自动快照阻止：`部分暂存`、`已暂存的排除项`、`新顶层目录有暂存改动`、`父仓库与子仓库重叠`、`关联工作树重叠`、`工作区/暂存区已变化`、`快照包含计划外的文件`、`预览后文件或暂存区变化`、`提交前仓库或暂存区变化` | 跳过 | 跳过 | 整理暂存区/重新扫描/处理边界后再试 |
+| 自动快照时远端领先、分叉、无共同历史、冲突 | 跳过 | 跳过 | 先手动整合远端或关闭自动快照 |
+| 已提交大文件命中（`report.has_issues`，含首次推送、增后删、快照后复核） | 跳过 | 跳过 / 仅快照（未推送） | 给出仓库/提交/路径/大小与 `report.advice`；保留本地提交、不改写历史 |
+| 快照后/推送前远端变化、目标变化 | 跳过 | 仅快照（未推送） | 保留本地快照，手动整合远端后重试 |
+| `Identity.check` 失败、凭证缺失、认证/授权失败、需要交互授权、网络错误/远端不可达/超时 | 失败 | 失败 | 检查凭证/账号/网络与远端地址；不会弹交互授权 |
+| 推送被拒（非快进/分支保护等）或远端提交核对不一致 | 失败 | 失败 | 保留本地提交，人工核对远端后重试 |
+| `large_files.check_committed_large_files` 异常、Git 对象/解析/快照提交后钩子异常（已产生提交时注明保留哈希） | 失败 | 失败 / 仅快照（未推送） | 保留诊断与本地提交 |
+| 其他意外异常 | 失败 | 失败 | 记录中文原因与诊断 |
+| 无共同历史/空仓等无需处理 | 无需同步 / 跳过 | 无操作 / 跳过 | 按具体原因 |
+
+- 认证关键字包含 `permission denied`、`authentication failed`、`could not read username`、`could not read password`、`publickey`、`access denied`、`terminal prompts disabled`、`not authorized`、`unauthenticated`、`401`、`403`、`私钥不可用`、`未配置`、`请为仓库指定凭证`、`gh 登录凭证仅适用于`、`请选择存在的 ssh 私钥` 等；网络关键字包含 `could not resolve hostname`、`connection timed out`、`failed to connect`、`network is unreachable`、`connection refused`、`timed out`、`Could not read from remote repository`、`ssh: connect` 等；推送拒推关键字包含 `rejected`、`non-fast-forward`、`fetch first`、`failed to push some refs`、`updates were rejected`、`remote contains work`、`stale info` 等。
+- 建议/原因均为中文，原因首行简洁、详情保留完整诊断（token/URL 凭据/私钥路径脱敏，见 §2）。
+
+### 4.3 默认模式（`auto_snapshot=False`，只同步已提交内容）
+
+1. 预检：`relay.inspect` → 目标一致 → `identity.check()` → `relay.fetch(repo, identity, allow_new=True)` → `rev-list --left-right --count head...upstream` 计算 ahead/behind（无本地提交/远端为空分别处理）→ 严格工作区状态；脏仓库一律跳过（不发任何写操作）。
+2. 本地领先（`ahead>0, behind==0`）：
+   - 调用 `relay.preview(repo, children, identity, sync=False, take_snapshot=False)` 实时复核（其自身再次 `inspect`/`fetch`/计算；若远端已变化抛 `远端有未整合的提交` 或 `仓库已变化` → 按跳过处理）；取得 `plan`，调用 `large_files.check_committed_large_files(plan.repo, plan.upstream)`（含首次推送 `upstream=""`、中途添加后删除）；命中 → 跳过并中文给出仓库/提交/路径/大小/建议；检查异常 → 失败；
+   - 通过后调用 `large_files`/`relay.publish(plan, children, identity, message, sync=False, take_snapshot=False)`：`publish` 内部再次 `fetch` 核对远端未变化（变化抛 `远端已更新，请重新预览` → 按跳过处理，远端不变）、再次检查 `inspect`/`write-tree`、对实际 head 再做大文件复核、执行 `push --no-follow-tags --recurse-submodules=no`（无 force）、`ls-remote` 核对远端并再次 `inspect`；成功 →「成功」动作「推送」，`remote_verified=True`。
+3. 远端领先（`behind>0, ahead==0`）：
+   - 使用自实现的安全快进 `_fast_forward_only(repo, upstream, children)`：在执行前重新 `inspect`/`check_children`/复核 `rev-list --left-right --count` 必须为 `ahead==0, behind>0`（否则跳过，绝不交给会合并的 `relay.integrate`）、检查远端新增路径与本地文件/关联工作树重叠（等价 `relay.integrate` 的安全保护）、复核工作区干净、`inspect` 不变，执行 `git -c rerere.enabled=false -c branch.<branch>.mergeOptions= merge --ff-only --no-edit --commit --no-autostash --no-overwrite-ignore --no-rerere-autoupdate <upstream>`；核对 `HEAD==upstream` 并 `ls-remote` 核对远端分支仍为 upstream；成功 →「成功」动作「快进」，`remote_verified=True`；任何失败/冲突 → 按 §4.2 分类并保留现场。
+4. 两端一致（`0/0`）：「无需同步」动作「无操作」；空仓库（本地与远端均无提交）同样「无需同步」。
+5. 分叉（`ahead>0 and behind>0`）、无共同历史、未出生分支远端已有提交、目标变化 → 跳过，无合并、无推送、无强推、远端与本地引用不变。
+
+### 4.4 自动快照再同步模式（`auto_snapshot=True`）
+
+1. 干净的仓库按 §4.3 默认规则处理。
+2. 脏仓库先看 fetch 后的远端：
+   - `behind>0`（含分叉）、无共同历史、冲突/待提交合并 → 跳过，**不产生快照、合并或快照分叉**；
+   - 目标/远端不一致 → 跳过；
+   - 调用 `relay.preview_snapshot(repo, children, identity)` 复用既有快照规则（Git 忽略、构建产物、密钥、>10 MiB、图片规则、链接、二进制、部分暂存/已暂存排除项、父子边界/关联工作树等）；阻止条件按 §4.2 → 跳过并给中文原因与建议；`Plan.upstream` 为空且 `ahead=0`，后续必须使用本轮实际 fetch 到的 `upstream`；
+   - 无合规改动（`plan.changes` 为空）：不产生空提交；若已有待推提交且 `behind==0`，按 §4.3 第 2 步推送既有提交（`changed_count=0, excluded_count=len(skipped)`）；否则「无需同步」并注明排除项数量；
+   - 有合规改动：
+     - 调用 `relay.save_snapshot(plan, children, identity, message)` 提交到当前分支（仅本地；提交说明固定中文如 `RepoRelay 定时自动同步 YYYY-MM-DD HH:MM:SS`，不含路径/凭据；仅提交合规变更，不含排除项；绝不强推/改写历史）；提交后重新 `relay.inspect` 取实际新 head 并核对分支/远端/目标未变；
+     - 用新 head 的 `Repo` 与 `upstream` 调 `large_files.check_committed_large_files` 复核；命中 → 不推送、保留本地快照、跳过并给完整明细/建议（`action=仅快照（未推送）`、`snapshot_commit=new_head`、`commit=new_head`）；检查异常 → 失败并注明保留哈希；
+     - 推送前重新 `fetch` 核对远端：若返回值不等于本轮 `upstream`（含远端前进、分叉、分支被删为空）→ 不推送、保留本地快照、跳过并说明（原/现远端哈希）；随后再 `inspect` 核对目标分支/远端未变；
+     - 保持远端未变时调用 `relay.preview(new_repo, children, identity, sync=False, take_snapshot=False)` 与 `relay.publish(plan_after, children, identity, message, sync=False, take_snapshot=False)`：`publish` 再次 fetch 核对、复核 write-tree/大文件、普通推送并 `ls-remote` 核对、再次 inspect；成功 →「成功」动作「快照并推送」，`snapshot_commit=commit=new_head`，`remote_verified=True`，详情包含变更数、排除数、快照哈希、推送/核对哈希；若 publish 因推送前复核发现大文件/远端已更新失败，按 §4.2 归为跳过/失败并保留本地快照；
+     - `save_snapshot`/`publish` 的 `Stop` 按 §4.2 的关键字映射分类；若提交已产生（如钩子复核异常）保留本地提交并报告哈希，不推送。
+
+## 5. 逐仓结果、批次摘要与核心 API
+
+### 5.1 结果语义
+
+- 分类与现有五类一致：`成功`/`无需同步`/`跳过`/`冲突`/`失败`。动作：`推送`/`快进`/`快照并推送`/`仅快照（未推送）`/`无操作`/`跳过`/`失败`（冲突项动作记 `跳过`，分类仍为冲突）。阶段：`执行阶段`。
+- `ScheduledRepoResult` 字段：`repo_key`、`path`（`Path`）、`name`、`mode`（`sync`/`sync_snapshot`）、`operation`（`一键同步`/`一键提交本地快照并同步`，与 `MODE_OPERATIONS` 一致）、`branch`、`remote`、`target`、`category`、`action`、`stage`、`reason`、`suggestion`、`detail`、`commit`、`upstream`、`snapshot_commit`、`remote_verified`、`ahead`、`behind`、`changed_count`、`excluded_count`、`started_at`、`finished_at`；只读属性 `preview_failed=False`、`execution_failed`（`category in (冲突, 失败)`）、`preview_result=""`、`execution_result`（如 `分类 · 动作 · 原因首行`）、`to_app_dict()`。
+- `commit` 语义：推送/快照并推送为新的 head；快进为远端 head；仅快照（未推送）为本地快照 head；跳过/失败/无需同步为当前已知本地 head（未知为空串）。`upstream` 为本轮 fetch 得到的远端哈希（未知为空串）。`remote_verified=True` 仅当远端分支经 fetch/ls-remote 与该结果对应哈希核对一致（成功推送/快进/无需同步）；其余为 False。`changed_count`/`excluded_count` 在默认模式为 0/0，在自动快照模式为实际合规/排除项数量（无合规改动时 0/排除数）。
+- `ScheduledBatchResult` 字段：`plan_id`、`mode`（默认 `sync`，自动快照 `sync_snapshot`）、`operation`、`trigger`（`scheduled`/`manual`）与 `trigger_label`（`定时`/`立即试跑`）、`root`（`Path`）、`started_at`、`finished_at`（epoch 浮点秒）、`items`、`unselected`、`message`、`slot_id`、`generation`、`lease_id`；属性 `total`、`counts`（五类字典）、`success_count`（`成功`）、`noop_count`、`skipped_count`、`conflict_count`、`failed_count`（仅 `失败`）、`problem_count`（跳过+冲突+失败）、`unselected_count`、`all_success`（`total>0` 且无 `unselected` 且所有项为成功/无需同步才为真）、`summary_text()`、`to_app_dict()`。
+- 摘要中文给出模式/触发方式、五类计数、总数、未选定数（若有）；部分失败/跳过/冲突绝不显示为全部成功。批次 `message` 可含触发与时间说明。
+- 供 app.py 映射：`to_app_dict()` 输出 `mode`、`operation`、`trigger`、`trigger_label`、`started_at`、`finished_at`、`root`（`Path`）、`summary`、`counts`、`total`、`unselected`、`items`；每个 item 的 dict 含 `path`（`Path`）、`name`、`mode`、`operation`、`stage`、`category`、`reason`、`suggestion`、`detail`、`preview_result`、`execution_result`、`preview_failed`、`execution_failed`、`commit`。`ScheduledRepoResult` 同时提供同名只读属性，可被 app `_external_fields` 识别；`mode` 直接对应 `MODE_OPERATIONS` 的 `sync`/`sync_snapshot`，失败项可经现有 `retry_failed_batches()`/`retry_failed_item()` 以原模式重新预览确认；跳过/冲突项不可自动重试。
+
+### 5.2 核心 API（供阶段 2 直接接线）
+
+- 常量：`RESULT_*`/`RESULT_CATEGORIES`、`ACTION_*`、`STAGE_EXECUTE`、`MODE_SYNC`/`MODE_SYNC_SNAPSHOT`、`TRIGGER_SCHEDULED`/`TRIGGER_MANUAL`、`APP_OPERATIONS`（映射 `sync`/`sync_snapshot` 到中文操作名）、`RUN_WHILE_OPEN_NOTICE`、`AUTO_SNAPSHOT_RISK_NOTICE`、`PLAN_STORE_VERSION`、`DEFAULT_SNAPSHOT_MESSAGE_PREFIX`。
+- 模型与持久化：`ScheduleError(Stop)`、`ScheduledPlan`、`new_plan(root, repos, branch, remote="origin", **options)`、`validate_plan(plan)`、`plan_to_dict`/`plan_from_dict`、`serialize_plans(plans, document_extra=None)`、`deserialize_plans(data)`、`PlanLoadResult(plans, errors, document_extra)`、`PlanFileStore(path)`（`load()`/`save(plans, overwrite_load_errors=False)`/`clear_load_errors()`/`load_errors`）、`MemoryPlanStore(initial=None)`、`default_plan_path()`。
+- 时间：`SystemClock`（`now()`）、`LocalTime(tz=None)`（`to_local_datetime(ts)`、`next_daily_timestamp(now, hhmm)`）；`next_interval_time(now, anchor, interval_seconds)`、`next_daily_time(now, hhmm, local_time=None)`、`compute_next_run(plan, now, local_time=None)`。
+- 作用域与执行：`WorkspaceScope(root, children=(), ignored=frozenset(), workspace_repos=None)`、`RunContext(plan_id, trigger, due_at, slot_id, generation, lease_id, now=0.0)`、`execute_plan(plan, *, trigger, now=None, clock=None, local_time=None, identity_for=None, scope=None, context=None, message_prefix=...) -> ScheduledBatchResult`。
+- 引擎：`ScheduledSyncEngine(store, *, clock=None, local_time=None, identity_for=None, scope_for=None, manual_busy=None, runner=None)`：
+  - 构造时加载 `store` 并调用启动恢复（处理错过槽位/崩溃租约）；`start(now=None) -> StartReport(now, missed, recovered, persist_error)` 可显式重跑启动恢复；`stop()`；`status(now=None) -> EngineStatus(busy, stopped, manual_busy, manual_reason, active_lease, plan_count, last_error, persist_error)`；`is_busy()`；`active_lease() -> RunLease | None`；
+  - 计划管理：`plans()`、`get(plan_id)`、`add_plan(plan)`、`update_config(plan_id, **changes)`（保留运行时字段 `last_*`/`generation`/`last_slot`，活动计划重排下一次）、`remove_plan(plan_id)`、`set_auto_snapshot(plan_id, enabled, *, acknowledged=False)`；
+  - 状态机：`enable(plan_id, *, now=None, acknowledge_auto_snapshot=False)`、`disable(plan_id)`、`pause(plan_id, *, now=None)`、`resume(plan_id, *, now=None)`；
+  - 执行：`tick(now=None) -> TickReport(now, outcomes)`，`TickOutcome(plan_id, action, started, reason, batch, due_at, slot_id, generation, lease_id, persist_error)`（action：`ran`/`skipped`/`error`）；`run_now(plan_id, now=None) -> RunOutcome(plan_id, started, reason, batch, slot_id, generation, lease_id, persist_error)`；`runner` 契约：`runner(plan, context, scope) -> ScheduledBatchResult`（提供时替代 `execute_plan`，引擎仍负责调度/租约/持久化）。
+
+## 6. 阶段 2 app.py 集成契约（本阶段不实现）
+
+- 设置与存储：计划 JSON 交给 `PlanFileStore(default_plan_path())` 或注入临时路径；默认关闭，不自动启用；菜单 `同步 → 定时自动同步…`（建议）打开计划对话框，展示固定 `RUN_WHILE_OPEN_NOTICE`；自动快照开关启用前展示 `AUTO_SNAPSHOT_RISK_NOTICE` 并在确认后传 `acknowledged=True`；持久化不保存凭据；计划文件损坏/旧版本时展示中文错误，禁止静默覆盖（需用户确认后调用 `save(..., overwrite_load_errors=True)`）。
+- 引擎生命周期：主窗口启动时创建 `ScheduledSyncEngine(store, identity_for=lambda repo: self.accounts.identity(repo.path, repo.url), scope_for=..., manual_busy=..., runner=None)`；构造已做启动恢复，可再调用 `engine.start()`；仅应用运行期间生效，`closeEvent` 在 `engine.is_busy()` 时拒绝关闭并提示“定时同步正在执行，请等待完成后退出”或等待租约释放后再停止；正常退出调用 `engine.stop()` 后停止 Ticker，退出后停止（不保留后台进程）。不新增常驻服务/系统计划任务。
+- 作用域 provider（按计划 `root`，不绑定当前窗口单一根目录）：`scope_for(root)` 需返回包含该根目录 `children`（`self.boundaries` + `self.worktrees`，按根目录过滤/扫描得到）、`ignored`（`self.ignored` 绝对路径，引擎接受绝对路径并规范化）、`workspace_repos`（`self.repos` 中位于该根目录内、未忽略的相对键集合）的 `WorkspaceScope`。若 `root` 不是当前已扫描工作区、扫描尚未完成或无法取得边界 → 返回 `None` 或抛中文异常（引擎拒绝执行并记录中文跳过原因），绝不以“当前根”的边界/忽略集代替其他计划根目录；外部目录项目/同级仓库不进入相对键计划。建议阶段 2 对非当前根计划按需只读扫描该根目录后缓存其边界，或提示用户先切换到该工作区扫描。
+- Ticker：推荐 `QTimer` 周期（如每 30 秒）在后台 `QThread`/`Worker` 调用 `engine.tick()`，不得在 UI 线程阻塞；`tick` 返回 `TickReport`，对 `ran` 的结果用信号回主线程写入日志与现有 `SyncResultCenter`，对 `skipped` 记录中文原因（同一跳过原因避免每 tick 刷屏），`error`/`persist_error` 显示中文警告。扫描/预览/执行/确认/下载中由 `manual_busy` 报告为占用（lambda 包含 `self.busy or bool(self.worker) or bool(self.download_worker) or bool(self.scan_token) or self.confirming`），定时触发自动跳过不并发写仓库。
+- 手动忙锁：手动操作（预览/执行/确认/下载/规则同步/扫描写操作等）通过现有忙状态报告为 `manual_busy`；手动操作入口（`operate`/`rescan_single`/规则同步/设备设置等）启动前检查 `engine.is_busy()` 或 `engine.status()`，若定时任务正在执行则中文提示并拒绝并发写仓库（或禁用按钮）；`engine.status()` 提供当前执行计划、租约、触发方式、手动忙状态与最近错误。
+- 结果映射：`batch.mode` → `MODE_OPERATIONS` 生成 `BatchResult(operation=MODE_OPERATIONS[batch.mode], mode=batch.mode, status="completed", message=..., items=[RepoResult(...)], root=Plan根目录或当前根)`；逐仓用 `item.to_app_dict()` 显式构造 `RepoResult`（`path`/`name`/`mode`/`operation`/`stage`/`category`/`reason`/`suggestion`/`detail`/`preview_result`/`execution_result`/`preview_failed`/`execution_failed`/`commit`），也可利用同名只读属性经 `_external_fields`。日志/结果中心可附加显示触发方式 `batch.trigger_label`、开始/结束时间与 `batch.summary_text()`；结果中心按现有五类显示与重试逻辑工作（失败可重试、冲突人工处理、跳过无重试）。
+- 手动重试映射：定时批次写入 `BatchResult.mode = "sync"`（默认模式）或 `"sync_snapshot"`（自动快照模式），`op` 与 `MODE_OPERATIONS` 一致；现有 `retry_failed_batches()`/`retry_failed_item()` 将按该模式重新走 `operate_mode(mode)` 完整预览确认（默认模式重试不再自动快照；自动快照模式重试仍执行快照预览确认），不直接重放定时批次；跳过/冲突项不会进入失败重试。重试前的 `batch.root` 若与当前根不同沿用现有中文警告。
+- 立即试跑：对话框/菜单在后台线程调用 `engine.run_now(plan_id)`；`started=False` 的中文原因直接提示（暂停/忙/手动占用/已停止/作用域不可用），`started=True` 的结果按批次写入日志与结果中心；不改变未启用计划的启用状态，不弹交互授权。
+- 逐仓详情：保留 `reason`/`suggestion`/`detail`（含提交哈希、远端核对、跳过原因、大文件明细、排除项统计、保留本地快照说明），不截断诊断。
+- 与并行文档 worker 的文件边界：`README.md`/`docs/`/`CONTEXT.md`/`version.py` 由其维护；本阶段只提交 `scheduled_sync.py`、`test_scheduled_sync.py`、本规格。
+
+## 7. 测试与验收
+
+- 测试文件 `test_scheduled_sync.py`，使用临时目录、临时 Git 配置（`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_NOSYSTEM`）、本地裸仓、假时钟/假本地时区；结束后清理临时目录；不访问网络/真实仓库；`PlanFileStore` 始终使用临时路径；大文件用 `truncate` 稀疏文件。
+- 覆盖矩阵：
+  1. 计划默认值、持久化/重载、未知字段（含嵌套）保留、原子写、损坏/旧版本/校验错误中文原因且阻止覆盖、凭据字段（含嵌套）拒绝与不落盘、自动快照默认关闭/风险文案/启用确认、严格类型与选项注入校验；
+  2. 间隔/每日下次时间（注入时区与系统本地）：跨午夜、周末、闰年 2 月 29 日、DST 春季不存在时刻与秋季重复时刻（第二个 01:15 之后取第二次 01:30，再次过去顺延次日）；启用/禁用/暂停/恢复幂等；暂停不触发、恢复不补跑；
+  3. 可控时钟：未到点不触发、到点触发、重复 tick/唤醒不重复、休眠跨多槽位只跑一次且 next 严格未来、每日同日多次不重复、时钟回拨不双跑、关闭期间错过不自动补跑（构造/`start` 恢复）、重启后仅排未来、槽位预留持久化与崩溃恢复、预留写失败不产生 Git 副作用、结果写失败保留内存状态、执行中暂停/禁用不被完成回写覆盖；
+  4. 单飞/防重入/租约：两线程同时 tick/run_now 屏障同步只执行一次、执行中 tick/run_now/其他计划跳过不排队、手动忙锁跳过并记录中文原因、provider 异常按占用、异常释放租约、`status`/`is_busy`/`active_lease` 查询、generation/slot/lease 标识与 `stop()`；
+  5. 真实双端隔离仓：本地领先推送成功并核远端；远端领先安全快进；一致无需同步；分叉跳过且无强推/无合并/远端不变；MERGE_HEAD 冲突与待提交跳过；目标分支/远端变化跳过；>10 MiB 已提交文件（首次推送、中途添加后删除、10 MiB 边界）跳过并给仓库/提交/路径/大小/建议且远端不变、历史不改写；认证失败/网络异常按仓失败/跳过、其他仓继续且无交互；缺失/忽略/未选定/符号链接越界仓库不静默成功；父子嵌套子仓先于父仓；`scope_for` 缺失/抛异常拒绝执行；命令审计无 `--force`/`reset --hard`/`clean`/`stash`/`rebase`/`pull`/自动 `merge --ff`（仅 `--ff-only`）；
+  6. 自动快照模式：脏仓库远端未领先时快照并推送，排除忽略/构建/密钥/>10 MiB/图片规则（合规图片可提交、超限图片排除）/部分暂存与已暂存排除项阻止；远端领先/分叉/冲突不产生快照或合并；快照后远端变化跳过并保留本地快照；快照后已提交大文件复核阻止推送；无合规改动不产生空提交；干净仓库按默认规则；未出生/空远端首次快照推送；钩子/提交后异常保留本地提交且不推送；
+  7. 结果分类/计数/摘要/开始结束时间/触发方式/模式映射与 `to_app_dict()` 键与 `RepoResult` 字段一致，部分成功/空批次/`unselected` 不误报全部成功；手动 `relay.preview_snapshot`/`save_snapshot`/`preview`/`publish` 路径未受影响。
+- 验证命令：`~/.venvs/reporelay/bin/python -m py_compile *.py`、`git -c core.whitespace=cr-at-eol diff --check`、`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（含基线 204 项与新增测试，记录总数/通过/跳过/耗时）。
+
+## 8. 代码前规格预审记录
+
+- 预审范围：`AGENTS.md`/`CLAUDE.md` 第 5 节、`CONTEXT.md`、`README.md`、`docs/开发状态.md` 顶部、`scheduled-sync.md` 草案、`spec.md`、`performance.md`、`batch-results.md`、`retry-failures.md`、`committed-large-files.md`、`device-status.md` 相关段落，以及 `relay.py`、`large_files.py`、`accounts.py`、`app.py` 中 `RepoResult`/`BatchResult`/`SyncResultCenter`/`_external_fields`/`operate`/`approve`/`retry_*`/`closeEvent` 相关实现、`test_relay.py`/`test_large_files.py` 测试模式。
+- 审查来源：环境无 `spawn_teammate`，按 AGENTS 第 5 节降级为只读子智能体 `spec-reviewer`（Explore，只读审查、未修改任何文件；结论已注明限制）。
+- 审查结论：规格方向与阶段边界正确、需求覆盖较全，但初稿存在 6 项阻塞：①执行路径与 `relay.publish`/`integrate` 真实行为不一致（自写 push 缺安全复核、`integrate` 在 `left>0` 会合并）；②每日时区/DST 不可测试且重复时刻可能生成过去时间；③槽位/租约/结果持久化顺序与执行中暂停禁用回写未定义；④provider 绑定当前窗口根目录、跨工作区/未扫描丢失边界保护；⑤异常到五类结果缺少固定映射；⑥引擎/持久化/返回值 API 表面未定义。
+- 冲突处理决定（已全部纳入正文）：
+  1. 推送统一复用 `relay.preview` + `large_files.check_committed_large_files` + `relay.publish`（含推送前复 fetch、实际 head 大文件复核、无 force、ls-remote 核对、推送后 inspect）；快进改为自实现 `_fast_forward_only`（复核 `ahead==0,behind>0`、复用 `relay.integrate` 的路径/工作树/重叠保护、命令固定 `merge --ff-only`，绝不调用会合并的 `relay.integrate` 分支）；自动快照用 `relay.preview_snapshot` + `relay.save_snapshot`（取实际新 head）+ 大文件复核 + 远端复核 + `relay.preview`/`publish`，`preview_snapshot` 的空 `upstream` 由本轮 fetch 哈希替换。
+  2. 新增可注入 `LocalTime` 适配器与 `fold=0/1` 双候选算法，保证每日调度严格未来、可移植测试 DST；默认系统本地时区。
+  3. 副作用前原子预留 `last_slot`/`generation`/运行租约/推进 next 并持久化；预留失败不执行；完成按最新计划状态回写，不覆盖执行中暂停/禁用；崩溃恢复消费未完成槽位并记录中文跳过；UI 配置修改走 `update_config` 保留运行时字段。
+  4. 引擎改为按计划 `root` 的 `scope_for(root) -> WorkspaceScope | None` 获取 children/ignored/workspace_repos；缺失/异常拒绝执行并记录中文原因；明确外部/同级仓库不在相对键模型内。
+  5. 新增 §4.2 异常/阻止条件到分类/动作/建议的固定映射表，区分可跳过阻止条件与真实故障，以及认证/网络/拒推关键字；冲突动作记为跳过、分类为冲突。
+  6. 新增 §5.2 完整 API 表面（构造函数、状态机、tick/run_now 返回值、runner、status/lease、持久化损坏阻止覆盖等），§6 补充 Ticker 后台信号、扫描/关闭时手动忙与关闭语义、重试映射与 `to_app_dict()` 字段。
+- 采纳的其余建议：默认模式严格干净定义及差异说明；脏仓库自动快照遇远端领先/分叉一律跳过；允许自动快照在远端为空时首次提交推送；无合规改动的结果表达与计数；间隔采用锚点网格避免执行耗时漂移；enable/disable/pause/resume 幂等与状态不变量；严格类型/选项注入/符号链接/凭据递归校验；未知文档/嵌套字段保留与损坏文件阻止保存；结果字段语义与空批次/`unselected` 的 `all_success=False`；子仓先于父仓排序；忽略项不进入 `unselected`；测试隔离与大文件稀疏化；补充并发屏障、执行中暂停/禁用、留存恢复、DST、工作区隔离、命令审计与手动路径回归测试。
+- 未决冲突：无；验证入口见 §7（py_compile、diff --check、离屏全量 unittest）。
+
+
+## 9. 阶段 1 实现与验证记录（2026-12-28）
+
+- 新增文件：`scheduled_sync.py`（计划模型与校验、JSON 原子持久化/可注入存储、本地时区与 DST 友好的下次时间计算、状态机、副作用前槽位/代次/租约预留与崩溃恢复、单飞/手动忙守卫、默认模式与自动快照执行策略、逐仓结果与批次摘要、app.py 映射字段）、`test_scheduled_sync.py`（20 项隔离测试）、本规格。
+- 未修改 `app.py`、`relay.py`、`large_files.py`、`accounts.py`、`README.md`、`docs/`、`CONTEXT.md`、`version.py`、`test_app.py`、`test_relay.py` 及其他既有规格；未构建、未打 tag、未发布 Release、未触发 `Windows Release`、未操作用户真实仓库或真实计划。
+- 关键落地点：推送复用 `relay.preview` + `large_files.check_committed_large_files` + `relay.publish`（推送前复 fetch、实际 head 大文件复核、无 force、ls-remote 核对与推送后 inspect）；快进使用自实现 `_fast_forward_only`（复核 `ahead==0, behind>0`、复用 `relay.check_children`/`guard_worktrees`/路径重叠与干净检查，命令固定 `merge --ff-only`）；自动快照使用 `relay.preview_snapshot` + `relay.save_snapshot`（取实际新 head 复核大文件）+ 重新 fetch 核对远端 + `relay.preview`/`publish`；`scope_for(root)` 按计划根目录提供 `WorkspaceScope`，缺失/不匹配拒绝执行并记录中文原因；结果五类与动作、`sync`/`sync_snapshot` 模式及 `to_app_dict()` 供阶段 2 直接映射 `BatchResult`/`RepoResult` 与手动重试。
+- 新增测试要点：
+  1. `ModelAndTimeTests`（5 项）：默认关闭/自动快照风险确认、严格类型与选项注入校验、凭据键（含嵌套）拒绝且不落盘、未知字段与文档扩展字段保留、原子文件存储与符号链接/损坏/旧版本阻止覆盖、间隔/每日跨午夜/周末/闰年与 DST 不存在/重复时刻、暂停不排期。
+  2. `EngineSchedulingTests`（7 项）：默认关闭、启用/禁用/暂停/恢复幂等与持久化重载、到点/未到点/重复 tick/休眠跨多槽位只跑一次且 next 严格未来、时钟回拨不双跑、每日同日不重复、重启错过不补跑、崩溃租约恢复、立即试跑（未启用/启用/暂停/停止）、并发双线程单飞、执行中 tick/立即试跑/其他计划互斥不排队、手动忙锁（含 provider 异常）、执行异常释放租约、预留写失败无副作用、结果写失败保留内存、执行中暂停/禁用不被覆盖、作用域不可用/根不一致跳过、`update_config` 保留运行时字段与删除计划。
+  3. `GitExecutionTests`（8 项）：本地领先普通推送并核对远端、远端领先安全快进、一致无需同步、分叉跳过且远端/本地/历史不变、冲突与 `MERGE_HEAD` 待提交跳过、目标分支变化跳过、默认模式脏仓库跳过、缺失/忽略/未选定不静默成功、子仓先于父仓、已提交大文件首次推送/中途增后删/10 MiB 边界/自动快照后复核保留本地快照、认证失败与远端不可达按仓失败且其他仓继续、自动快照排除忽略/构建/密钥/>10 MiB/合规图片、部分暂存与已暂存排除项阻止、仅有排除项不产生空提交、脏仓库远端领先/分叉跳过、快照后远端变化保留本地快照、自动快照冲突跳过、干净仓库默认推送、未出生分支首次快照推送、手动快照/同步路径可用、`to_app_dict()` 字段与空批次/部分失败不误报全部成功、命令审计无 `--force`/`reset --hard`/`clean`/`stash`/`rebase`/`pull` 且仅 `--ff-only`。
+- 验证命令与结果（macOS，Python 3.10.20，Git 2.50.1）：
+  - `~/.venvs/reporelay/bin/python -m py_compile *.py`：通过。
+  - `git -c core.whitespace=cr-at-eol diff --check`：通过。
+  - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`：全量 224 项（基线 204 项 + 新增 20 项），223 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 196.606 秒，OK。
+- 已知限制与待验证：真实 GitHub 网络（SSH/gh 授权、私有远端）、Windows 实机与大型仓库/大文件历史耗时待现场验证；阶段 2 需将 `app.py` 接入 `PlanFileStore`/计划对话框/Ticker/手动忙锁/结果中心映射并处理跨根目录作用域扫描与关闭语义；本阶段未改版本与文档入口。
