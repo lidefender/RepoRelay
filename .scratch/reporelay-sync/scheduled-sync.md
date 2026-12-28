@@ -1,6 +1,6 @@
-# RepoRelay 0.26.0 · 定时自动同步（阶段 1：核心引擎、持久化、策略与隔离测试）
+# RepoRelay 0.26.0 · 定时自动同步（核心引擎、持久化、策略与主窗口集成）
 
-状态：阶段 1 已实现并完成离线回归（目标版本 `0.26.0`）；阶段 2 `app.py` 接入待后续 worker。（本阶段不修改 `version.py`、`README.md`、`docs/`、`CONTEXT.md`、`app.py`、`relay.py`、`large_files.py`、`accounts.py`、`test_app.py`、`test_relay.py`；版本与文档收口由并行文档 worker 与后续阶段负责）。
+状态：阶段 1 核心引擎/持久化/策略与隔离测试、阶段 2 `app.py` 主窗口接入与集成测试均已实现并集成；目标版本 `0.26.0`，版本与文档收口完成；独立复验已完成（报告基线与结论以 `docs/开发状态.md` 与 `docs/开发记录.md` 为准）。真实 GitHub 网络（SSH/gh 授权、私有远端）、Windows 实机与大型仓库、真实睡眠/唤醒与跨设备表现仍待现场验证。（阶段 1 当时未修改 `version.py`、`README.md`、`docs/`、`CONTEXT.md`、`app.py`、`relay.py`、`large_files.py`、`accounts.py`、`test_app.py`、`test_relay.py`；版本与文档收口已由后续阶段与文档 worker 完成，历史范围与验收记录见下。）
 
 ## 1. 范围与硬约束
 
@@ -49,7 +49,7 @@
   - `RUN_WHILE_OPEN_NOTICE = "定时自动同步仅在 RepoRelay 应用运行期间生效，退出应用后停止；重新启动后按已保存的计划恢复计时。"`
   - `AUTO_SNAPSHOT_RISK_NOTICE`：说明自动快照会提交符合规则的工作区改动到当前分支后尝试推送、排除项规则以及需要人工核对的风险。
   - `Engine.set_auto_snapshot(plan_id, True, acknowledged=False)` 未确认风险时拒绝并返回中文提示；`plan.risk_notice()` 在自动快照开启时返回风险文案。
-- 持久化：`serialize_plans`/`deserialize_plans` 处理 JSON dict（`{"version": 1, "plans": [...]}`），保留未知文档顶层字段与计划 `extra`；`PlanFileStore` 原子写（同目录临时文件 + `fsync` + `os.replace`，POSIX 权限 `0o600`，拒绝符号链接计划文件），加载不存在文件返回空计划；`MemoryPlanStore` 可注入测试。损坏 JSON、根类型错误、版本不支持/缺失、单计划校验失败分别返回中文原因；文件级损坏/版本不支持/符号链接记录为加载错误并**阻止后续保存**（`save` 抛中文 `ScheduleError`，需显式 `overwrite_load_errors=True` 才允许覆盖），避免下次保存覆盖原文件；单计划校验错误同样记录并阻止静默覆盖；加载失败不崩溃。**`PlanFileStore` 构造不读写默认路径；`default_plan_path()` 仅在阶段 2 显式调用时使用。**
+- 持久化：`serialize_plans`/`deserialize_plans` 处理 JSON dict（`{"version": 1, "plans": [...]}`），保留未知文档顶层字段与计划 `extra`；`PlanFileStore` 原子写（同目录临时文件 + `fsync` + `os.replace`，POSIX 权限 `0o600`，拒绝符号链接计划文件），加载不存在文件返回空计划；`MemoryPlanStore` 可注入测试。损坏 JSON、根类型错误、版本不支持/缺失、单计划校验失败分别返回中文原因；文件级损坏/版本不支持/符号链接记录为加载错误并**阻止后续保存**（`save` 抛中文 `ScheduleError`，需显式 `overwrite_load_errors=True` 才允许覆盖），避免下次保存覆盖原文件；单计划校验错误同样记录并阻止静默覆盖；加载失败不崩溃。**`PlanFileStore` 构造不读写默认路径；`default_plan_path()` 仅在阶段 2 集成显式调用时使用（阶段 2 已实现，见 §10）。**
 
 ## 3. 调度计算与守卫
 
@@ -151,7 +151,7 @@
 - 摘要中文给出模式/触发方式、五类计数、总数、未选定数（若有）；部分失败/跳过/冲突绝不显示为全部成功。批次 `message` 可含触发与时间说明。
 - 供 app.py 映射：`to_app_dict()` 输出 `mode`、`operation`、`trigger`、`trigger_label`、`started_at`、`finished_at`、`root`（`Path`）、`summary`、`counts`、`total`、`unselected`、`items`；每个 item 的 dict 含 `path`（`Path`）、`name`、`mode`、`operation`、`stage`、`category`、`reason`、`suggestion`、`detail`、`preview_result`、`execution_result`、`preview_failed`、`execution_failed`、`commit`。`ScheduledRepoResult` 同时提供同名只读属性，可被 app `_external_fields` 识别；`mode` 直接对应 `MODE_OPERATIONS` 的 `sync`/`sync_snapshot`，失败项可经现有 `retry_failed_batches()`/`retry_failed_item()` 以原模式重新预览确认；跳过/冲突项不可自动重试。
 
-### 5.2 核心 API（供阶段 2 直接接线）
+### 5.2 核心 API（阶段 2 已按此接线，见 §10）
 
 - 常量：`RESULT_*`/`RESULT_CATEGORIES`、`ACTION_*`、`STAGE_EXECUTE`、`MODE_SYNC`/`MODE_SYNC_SNAPSHOT`、`TRIGGER_SCHEDULED`/`TRIGGER_MANUAL`、`APP_OPERATIONS`（映射 `sync`/`sync_snapshot` 到中文操作名）、`RUN_WHILE_OPEN_NOTICE`、`AUTO_SNAPSHOT_RISK_NOTICE`、`PLAN_STORE_VERSION`、`DEFAULT_SNAPSHOT_MESSAGE_PREFIX`。
 - 模型与持久化：`ScheduleError(Stop)`、`ScheduledPlan`、`new_plan(root, repos, branch, remote="origin", **options)`、`validate_plan(plan)`、`plan_to_dict`/`plan_from_dict`、`serialize_plans(plans, document_extra=None)`、`deserialize_plans(data)`、`PlanLoadResult(plans, errors, document_extra)`、`PlanFileStore(path)`（`load()`/`save(plans, overwrite_load_errors=False)`/`clear_load_errors()`/`load_errors`）、`MemoryPlanStore(initial=None)`、`default_plan_path()`。
@@ -163,7 +163,7 @@
   - 状态机：`enable(plan_id, *, now=None, acknowledge_auto_snapshot=False)`、`disable(plan_id)`、`pause(plan_id, *, now=None)`、`resume(plan_id, *, now=None)`；
   - 执行：`tick(now=None) -> TickReport(now, outcomes)`，`TickOutcome(plan_id, action, started, reason, batch, due_at, slot_id, generation, lease_id, persist_error)`（action：`ran`/`skipped`/`error`）；`run_now(plan_id, now=None) -> RunOutcome(plan_id, started, reason, batch, slot_id, generation, lease_id, persist_error)`；`runner` 契约：`runner(plan, context, scope) -> ScheduledBatchResult`（提供时替代 `execute_plan`，引擎仍负责调度/租约/持久化）。
 
-## 6. 阶段 2 app.py 集成契约（本阶段不实现）
+## 6. 阶段 2 app.py 集成契约（阶段 1 预定义；阶段 2 已实现，见 §10/§11）
 
 - 设置与存储：计划 JSON 交给 `PlanFileStore(default_plan_path())` 或注入临时路径；默认关闭，不自动启用；菜单 `同步 → 定时自动同步…`（建议）打开计划对话框，展示固定 `RUN_WHILE_OPEN_NOTICE`；自动快照开关启用前展示 `AUTO_SNAPSHOT_RISK_NOTICE` 并在确认后传 `acknowledged=True`；持久化不保存凭据；计划文件损坏/旧版本时展示中文错误，禁止静默覆盖（需用户确认后调用 `save(..., overwrite_load_errors=True)`）。
 - 引擎生命周期：主窗口启动时创建 `ScheduledSyncEngine(store, identity_for=lambda repo: self.accounts.identity(repo.path, repo.url), scope_for=..., manual_busy=..., runner=None)`；构造已做启动恢复，可再调用 `engine.start()`；仅应用运行期间生效，`closeEvent` 在 `engine.is_busy()` 时拒绝关闭并提示“定时同步正在执行，请等待完成后退出”或等待租约释放后再停止；正常退出调用 `engine.stop()` 后停止 Ticker，退出后停止（不保留后台进程）。不新增常驻服务/系统计划任务。
@@ -174,7 +174,7 @@
 - 手动重试映射：定时批次写入 `BatchResult.mode = "sync"`（默认模式）或 `"sync_snapshot"`（自动快照模式），`op` 与 `MODE_OPERATIONS` 一致；现有 `retry_failed_batches()`/`retry_failed_item()` 将按该模式重新走 `operate_mode(mode)` 完整预览确认（默认模式重试不再自动快照；自动快照模式重试仍执行快照预览确认），不直接重放定时批次；跳过/冲突项不会进入失败重试。重试前的 `batch.root` 若与当前根不同沿用现有中文警告。
 - 立即试跑：对话框/菜单在后台线程调用 `engine.run_now(plan_id)`；`started=False` 的中文原因直接提示（暂停/忙/手动占用/已停止/作用域不可用），`started=True` 的结果按批次写入日志与结果中心；不改变未启用计划的启用状态，不弹交互授权。
 - 逐仓详情：保留 `reason`/`suggestion`/`detail`（含提交哈希、远端核对、跳过原因、大文件明细、排除项统计、保留本地快照说明），不截断诊断。
-- 与并行文档 worker 的文件边界：`README.md`/`docs/`/`CONTEXT.md`/`version.py` 由其维护；本阶段只提交 `scheduled_sync.py`、`test_scheduled_sync.py`、本规格。
+- 与并行文档 worker 的文件边界：`README.md`/`docs/`/`CONTEXT.md`/`version.py` 由其维护；本阶段只提交 `scheduled_sync.py`、`test_scheduled_sync.py`、本规格。（阶段 1 边界记录；阶段 2 与最终文档收尾已完成。）
 
 ## 7. 测试与验收
 
@@ -218,7 +218,7 @@
   - `~/.venvs/reporelay/bin/python -m py_compile *.py`：通过。
   - `git -c core.whitespace=cr-at-eol diff --check`：通过。
   - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`：全量 224 项（基线 204 项 + 新增 20 项），223 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 196.606 秒，OK。
-- 已知限制与待验证：真实 GitHub 网络（SSH/gh 授权、私有远端）、Windows 实机与大型仓库/大文件历史耗时待现场验证；阶段 2 需将 `app.py` 接入 `PlanFileStore`/计划对话框/Ticker/手动忙锁/结果中心映射并处理跨根目录作用域扫描与关闭语义；本阶段未改版本与文档入口。
+- 已知限制与待验证：真实 GitHub 网络（SSH/gh 授权、私有远端）、Windows 实机与大型仓库/大文件历史耗时待现场验证；阶段 2 已完成 `app.py` 接入 `PlanFileStore`/计划对话框/Ticker/手动忙锁/结果中心映射并处理跨根目录作用域与关闭语义（见 §10/§11）；本阶段当时未改版本与文档入口（后续阶段与文档收尾已完成）。
 
 
 ## 10. 阶段 2 集成方案与规格预审记录（2026-12-28）
@@ -226,7 +226,7 @@
 ### 10.1 集成分支与合并
 
 - 在当前 worktree 从 `0b66d6f`（`SYNTEC-20104411/reporelay-026-core`）创建/保持 `SYNTEC-20104411/reporelay-026-integration`，并 `git merge --no-ff origin/SYNTEC-20104411/reporelay-026-docs` 合并 docs/版本提交 `8f87f51`（无冲突；带入 `version.py=0.26.0` 与 0.26.0 README/docs 目标说明）。不覆盖原 core 分支与 PR #12，不回退 0.25/0.26 文档或核心提交。
-- 本次不改动 `README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md`、`relay.py`、`large_files.py`、`updater.py`、`build_win.py`、`.github/workflows/release.yml`；文档最终收尾由后续 worker 负责。
+- 本次不改动 `README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md`、`relay.py`、`large_files.py`、`updater.py`、`build_win.py`、`.github/workflows/release.yml`；文档最终收尾由后续文档 worker 负责（已完成，见 `docs/开发状态.md` 与 `docs/开发记录.md`）。
 
 ### 10.2 预审范围、来源与结论
 
