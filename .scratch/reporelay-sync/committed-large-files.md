@@ -57,4 +57,4 @@ macOS、Git 2.50.1，项目虚拟环境 py_compile 和 git diff --check（含暂
   - `git -c core.whitespace=cr-at-eol diff --check`：通过。
   - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`：全量 164 项，163 通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 156.619 秒，OK。
 - 预审来源与续做核对：前序已在规格保留只读 spec-reviewer 预审结论（环境无 spawn_teammate，降级只读子智能体）并逐条落实到实现；本次续做逐项核对预览暂停、分类映射、确认框、结果中心详情、执行复核与重试协同，与既有预审结论一致，无新增阻塞。补充只读复核子智能体未在时限内返回，已停止，不改变既有预审结论。
-- 待后续文档 worker 处理：`README.md` 第 118 行「已提交历史会原样传输，包括其中的大文件」及 0.24.0 目标行为说明；`retry-failures.md` 第 86、107 行「P0③ 尚未接入」旧描述；`batch-results.md` 分类映射表可补充「已提交大文件命中」行（跳过/预览阶段）。本轮未改这些文件。
+- 后续文档收尾已处理（2026-12-28）：README 已说明待推送历史中的大文件会暂停该仓并提供提交、路径、大小与建议；`retry-failures.md` 保留 P0③ 接入后的重试协同说明；`batch-results.md` 分类映射表已列出「已提交大文件命中」（跳过/预览阶段）。此注记用于记录原待办的处理结果，不改变本规格主体与验收历史。
