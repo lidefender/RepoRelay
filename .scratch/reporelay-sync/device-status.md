@@ -1,6 +1,6 @@
 # RepoRelay 0.25.0 · 多设备同步状态总览（阶段 1：核心与独立 UI 模块）
 
-状态：`ready-for-agent`。目标版本 0.25.0（本阶段不修改 `version.py`，不打包、不发版；本次明确分工优先于默认发版规则，阶段 2 必须完成 0.25.0 版本收口与文档更新）。
+状态：阶段 1 核心/UI 与阶段 2 主窗口接入已实现并集成；0.25.0 离线回归完成，真实双设备/远端与 Windows 实机待验。目标版本 0.25.0（不修改 `version.py`，不打包、不发版）。
 
 ## 1. 范围与边界
 
@@ -262,11 +262,11 @@ view = device_ui.DeviceStatusView(
 - 双设备隔离验证要点：设备 A/B 共用同一本地裸业务远端 URL、各自独立工作区与独立裸快照远端；A 上报后 B 拉取看到来源「设备最后上报」与上报/核验时间且注明非实时，B 自己仓库为「远端实测」；业务裸远端 refs/config/HEAD/log 与工作区不变（允许 `FETCH_HEAD` 更新），快照远端仅含 `devices/<device_id>.json`，并拒绝将快照远端配置为业务远端；未开启时创建存储即断言失败、无网络/缓存/远端写入；离线/空存储/过期/授权失败/损坏快照/未来时间均不显示为已同步。
 - 快照最小化验证：原始 JSON 与远端 blob 断言不含文件内容、文件名、绝对路径、工作区路径、远端路径、凭据/token/私钥路径、个人提交身份；字段集合严格为约定最小集合；`reason` 与异常诊断不进入快照。
 
-### 9.4 已知限制与待办
+### 9.4 历史阶段 1 说明与仍待现场验证
 
-- 阶段 1 未修改 `app.py`/`relay.py`：主窗口菜单（建议 `同步 → 多设备状态总览…`、`同步 → 多设备状态设置…`）、设置项接入、`on_open_preview` 联调与结果中心复用留待阶段 2（需在扫描性能改动合并后的最新 main 或叠加 PR 上完成）。
-- 真实 GitHub 私有快照远端、SSH/gh 双授权真实网络、两台真实设备跨机验证与 Windows 实机待现场验证；当前仅本地裸仓 + Qt 离屏验证。
-- 本次未改 `version.py`（仍 0.24.0）、未改 README/docs/CONTEXT、未构建、未打 tag、未创建或更新 Release、未触发 `Windows Release` 工作流；阶段 2 需完成 0.25.0 版本收口与文档更新。
+- 历史阶段 1 未修改 `app.py`/`relay.py`；菜单、设置项、`on_open_preview` 联调及结果中心接入已由阶段 2 完成，详见本规格 §10/§11。该阶段边界不是当前待办。
+- 真实 GitHub 私有快照远端、SSH/gh 双授权真实网络、两台真实设备跨机验证与 Windows 实机仍待现场验证；当前验收证据为隔离本地裸仓与 Qt 离屏测试。
+- 阶段 1 执行时 `version.py` 为 0.24.0，且该阶段未改版本、README/docs/CONTEXT、未构建、未打 tag、未创建或更新 Release、未触发 `Windows Release` 工作流；阶段 2 后续已完成 0.25.0 版本与文档收口。以上仅为历史阶段记录，不表示当前版本或文档仍未完成。
 
 ## 10. 阶段 2 集成：增量规格预审与实施约定（2026-12-27）
 
@@ -287,7 +287,7 @@ view = device_ui.DeviceStatusView(
 7. 采纳（凭证）：`DeviceSettingsDialog` 增加可选 `accounts` 与 `credential_path` 关键字参数，显示访问凭证下拉（`accounts.options/bind`），保存设置成功后才绑定选择，取消不绑定；主窗口通过同一 `store_dir`（`window._device_store_dir()`）传入设置对话框与 provider，provider 使用 `accounts.identity(store_dir, active.remote)`。无命名账号配置时沿用 `accounts` 现有默认凭证规则；显式选择未配置账号或不适用的 gh 身份时由 `Identity.check()` 归为 `auth_failed` 中文原因，不静默降级、不落盘 token。
 8. 采纳（脱敏）：本机测量行原因使用 `device_status.redact(..., secret_paths=...)` 脱敏（覆盖 token、带凭据 URL、私钥路径/文件名）；发布失败信息使用 `PublishResult.message` 追加到总览 `message`，不阻断本机行。
 9. 采纳（刷新时机）：总览打开/刷新按钮/设置保存成功后/`rescan_single` 成功后刷新；主窗口 `finish()` 在 `set_busy(False)`、`worker=None` 且 `after()` 执行后，对标题 `扫描`/`保存快照`/`推送`/`同步`/`拉取` 且总览可见时刷新；扫描取消后刷新使旧行失效；总览刷新不复用扫描缓存，同步预览/执行继续实时复核。
-10. 采纳（阶段边界）：本次仅完成阶段 2 的“主窗口接入与集成验证”代码子阶段；`README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md` 不在本次文件边界内，最终 0.25.0 文档收口留待后续 Copilot worker；合并后 `version.py` 已为 `0.25.0`，本次不再修改版本号、不构建、不打 tag、不发布、不触发工作流。
+10. 采纳（阶段边界）：本次仅完成阶段 2 的“主窗口接入与集成验证”代码子阶段；`README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md` 不在本次文件边界内，最终 0.25.0 文档收口交由后续 Copilot worker（该后续收口已完成）；合并后 `version.py` 已为 `0.25.0`，本次不再修改版本号、不构建、不打 tag、不发布、不触发工作流。
 
 ### 10.3 冲突处理与验证入口
 
@@ -328,6 +328,6 @@ view = device_ui.DeviceStatusView(
 
 ### 11.4 已知限制与后续
 
-- 本次只完成阶段 2 的代码集成与离线集成验证；`README.md`/`docs/开发状态.md`/`docs/开发记录.md` 的 0.25.0 最终文档收口按文件边界由后续 Copilot worker 负责；本次未改版本号、未构建、未打 tag、未发布、未触发 `Windows Release` 工作流、未合并/批准 PR。
+- 本次只完成阶段 2 的代码集成与离线集成验证；`README.md`/`docs/开发状态.md`/`docs/开发记录.md` 的 0.25.0 最终文档收口按文件边界交由后续 Copilot worker（该后续收口已完成）；本次未改版本号、未构建、未打 tag、未发布、未触发 `Windows Release` 工作流、未合并/批准 PR。
 - 总览关闭沿用阶段 1 视图的 3 秒等待预算；真实网络下超过 3 秒的 Git 子进程仍可能继续到结束，后续可评估在关闭时更细粒度取消。
 - 真实 GitHub 私有快照远端、SSH/gh 双授权真实网络、两真实设备跨机同步与 Windows 实机仍待现场验证；当前集成测试仅使用临时本地裸仓与 Qt 离屏。
