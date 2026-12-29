@@ -1010,8 +1010,22 @@ class Window(QMainWindow):
         clone.legacy = self.accounts.legacy
         return clone
 
-    def _device_provider_factory(self):
+    def _device_provider_factory(self, guard=None):
         """在主线程快照工作区、设置与凭证，返回供后台线程执行的数据源。"""
+        def is_current():
+            return guard is None or guard.is_current()
+
+        def stale_overview(active_settings, message=None):
+            detail = message or device_status.PUBLISH_STALE_MESSAGE
+            overview = device_status.build_overview(
+                active_settings, (),
+                pull_result=device_status.PullResult(
+                    False, device_status.DEVICE_UNKNOWN, message=detail))
+            if detail not in overview.message:
+                overview = replace(
+                    overview, message=overview.message + "；" + detail)
+            return overview
+
         root = self.root
         settings = device_status.DeviceSettings.load(self.settings)
         busy_now = self._device_busy()
@@ -1076,9 +1090,13 @@ class Window(QMainWindow):
             states = []
             if paths:
                 for p in paths:
+                    if not is_current():
+                        return sanitized(states)
                     states.append(device_status.measure_repo(
                         p, identities.get(p, ""), fetch=fetch))
             elif fallback is not None:
+                if not is_current():
+                    return sanitized(states)
                 fb_root, fb_skip, fb_extras, fb_accounts = fallback
 
                 def identity_for(p):
@@ -1090,7 +1108,7 @@ class Window(QMainWindow):
 
                 measurement = device_status.measure_workspace(
                     fb_root, identity_for=identity_for, fetch=fetch,
-                    exclude=fb_skip)
+                    exclude=lambda p: fb_skip(p) or not is_current())
                 seen = set()
                 for state in measurement.repos:
                     if state.repo_path is None:
@@ -1101,6 +1119,8 @@ class Window(QMainWindow):
                     seen.add(p)
                     states.append(state)
                 for ext in fb_extras:
+                    if not is_current():
+                        return sanitized(states)
                     if fb_skip(ext):
                         continue
                     if ext not in seen:
@@ -1109,8 +1129,12 @@ class Window(QMainWindow):
             return sanitized(states)
 
         def provider():
+            if not is_current():
+                return stale_overview(settings)
             if not settings.enabled:
                 states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(settings)
                 overview = device_status.collect_overview(settings, states)
                 if busy_now:
                     overview = replace(
@@ -1119,6 +1143,8 @@ class Window(QMainWindow):
                 return overview
             if busy_now:
                 states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(settings)
                 pull = device_status.PullResult(
                     False, device_status.DEVICE_UNKNOWN,
                     message="工作区扫描或任务进行中，本次未核验远端也未上报快照（其他设备状态未知）")
@@ -1131,6 +1157,8 @@ class Window(QMainWindow):
                 active = normalized.ensure_device()
             except device_status.DeviceSettingsError as exc:
                 states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(settings)
                 return device_status.build_overview(
                     settings, states,
                     pull_result=device_status.PullResult(
@@ -1142,20 +1170,33 @@ class Window(QMainWindow):
                 store.validate_config()
             except device_status.DeviceSettingsError as exc:
                 states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(active)
                 return device_status.build_overview(
                     active, states,
                     pull_result=device_status.PullResult(
                         False, device_status.DEVICE_INVALID, message=str(exc)))
             states = measure_local(fetch=True)
+            if not is_current():
+                return stale_overview(active)
             publish_note = ""
             if states:
                 published = device_status.report_snapshot(
                     active, states, key=store_key, store=store,
-                    protected_remotes=protected_remotes, protected_paths=protected_paths)
+                    protected_remotes=protected_remotes, protected_paths=protected_paths,
+                    is_current=is_current)
+                if published.state == device_status.PUBLISH_STALE or (
+                        not published.ok and not is_current()):
+                    return stale_overview(
+                        active,
+                        published.message
+                        if published.state == device_status.PUBLISH_STALE else None)
                 if not published.ok:
                     publish_note = f"本机快照上报未完成：{published.message}"
             else:
                 publish_note = "本机暂无可上报仓库，未上报本机快照"
+            if not is_current():
+                return stale_overview(active)
             overview = device_status.collect_overview(
                 active, states, key=store_key, store=store,
                 protected_remotes=protected_remotes, protected_paths=protected_paths)

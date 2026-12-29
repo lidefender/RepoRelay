@@ -1093,6 +1093,401 @@ class DeviceStatusCoreTests(unittest.TestCase):
         self.assertEqual(failed.repos, ())
         self.assertEqual(failed.errors, ("模拟扫描错误",))
 
+    # ---------- 同仓库同分支多副本聚合与过期上报保护 ----------
+
+    def test_duplicate_repo_branch_consistent_clones_aggregate_snapshot(self):
+        pair = self.make_pair()
+        dup = pair["ws_a"] / "项目一副本"
+        clone_of(pair["biz"], dup)
+        states = ds.measure_workspace(
+            pair["ws_a"], identity_for=lambda p: "", now=self.t0).repos
+        self.assertEqual(len(states), 2)
+        self.assertEqual(len({s.repo_key for s in states}), 1)
+        self.assertEqual({s.status for s in states}, {ds.STATUS_SYNCED})
+        self.assertEqual({s.repo_path for s in states}, {pair["repo_a"], dup})
+        merged_key = states[0].repo_key
+        other = ds.RepoState(
+            repo_key="github:alice/other", branch="main", status=ds.STATUS_SYNCED,
+            verified_at=ds.utc_now_iso(self.t0))
+        snapshot = ds.DeviceSnapshot.from_states(
+            (*states, other), device_id=pair["settings_a"].device_id,
+            device_name=pair["settings_a"].device_name, now=self.t0)
+        self.assertEqual([s.repo_key for s in snapshot.repos],
+                         [merged_key, "github:alice/other"])
+        merged = snapshot.repos[0]
+        self.assertEqual(merged.status, ds.STATUS_SYNCED)
+        self.assertEqual(merged.summary, "与远端一致，本地干净")
+        self.assertFalse(merged.dirty)
+        self.assertEqual(ds.DeviceSnapshot.from_dict(snapshot.to_dict()).repos[0], merged)
+
+        # 混合偏移时间按 UTC 解析取最早
+        offset_states = [
+            ds.RepoState(repo_key="github:alice/shared", branch="main",
+                         status=ds.STATUS_UNKNOWN, verified_at="2026-12-27T10:00:00+08:00"),
+            ds.RepoState(repo_key="github:alice/shared", branch="main",
+                         status=ds.STATUS_UNKNOWN, verified_at="2026-12-27T03:00:00Z"),
+        ]
+        mixed = ds.DeviceSnapshot.from_states(
+            offset_states, device_id="mixdevice00000001", device_name="混合时间", now=self.t0)
+        self.assertEqual(len(mixed.repos), 1)
+        self.assertEqual(mixed.repos[0].verified_at, "2026-12-27T10:00:00+08:00")
+        self.assertEqual(mixed.repos[0].summary, "状态未知")
+
+        # 一致多副本 summary 由状态重建，不受首个 state.summary 影响
+        unknown_states = [
+            ds.RepoState(repo_key="github:alice/unknown", branch="main",
+                         status=ds.STATUS_UNKNOWN, verified_at=ds.utc_now_iso(self.t0),
+                         summary=ds.MULTI_COPY_SUMMARY),
+            ds.RepoState(repo_key="github:alice/unknown", branch="main",
+                         status=ds.STATUS_UNKNOWN, verified_at=ds.utc_now_iso(self.t0),
+                         summary="任意文本"),
+        ]
+        canonical = ds.DeviceSnapshot.from_states(
+            unknown_states, device_id="canon00000000001", device_name="规范摘要", now=self.t0)
+        self.assertEqual(canonical.repos[0].summary, "状态未知")
+
+        # 不同 branch 不聚合
+        branches = ds.DeviceSnapshot.from_states(
+            [ds.RepoState(repo_key=merged_key, branch="main", status=ds.STATUS_SYNCED,
+                          verified_at=ds.utc_now_iso(self.t0)),
+             ds.RepoState(repo_key=merged_key, branch="dev", status=ds.STATUS_SYNCED,
+                          verified_at=ds.utc_now_iso(self.t0))],
+            device_id="branch0000000001", device_name="分支", now=self.t0)
+        self.assertEqual(len(branches.repos), 2)
+
+        duplicate_payload = snapshot.to_dict()
+        duplicate_payload["repos"].append(dict(duplicate_payload["repos"][0]))
+        with self.assertRaises(ds.SnapshotFormatError):
+            ds.DeviceSnapshot.from_dict(duplicate_payload)
+
+        published = ds.report_snapshot(
+            pair["settings_a"], (*states, other), workdir=pair["store_a"],
+            protected_remotes=[pair["biz"]], protected_paths=[pair["ws_a"], pair["ws_b"]],
+            now=self.t0)
+        self.assertTrue(published.ok, published.message)
+        self.assertEqual(published.state, ds.DEVICE_OK)
+        raw = snapshot_blob(pair["snap"], f"devices/{pair['settings_a'].device_id}.json")
+        self.assertEqual(len(json.loads(raw)["repos"]), 2)
+        for forbidden in (str(pair["ws_a"]), str(pair["repo_a"]), str(dup),
+                          "项目一副本", "base.txt"):
+            self.assertNotIn(forbidden, raw)
+        local_overview = ds.build_overview(
+            pair["settings_a"], states,
+            pull_result=ds.PullResult(True, ds.DEVICE_EMPTY), now=self.t0)
+        local_rows = [r for r in local_overview.rows if r.is_local]
+        self.assertEqual(len(local_rows), 2)
+        self.assertEqual({r.repo_path for r in local_rows}, {pair["repo_a"], dup})
+        self.assertTrue(all(r.status == ds.STATUS_SYNCED for r in local_rows))
+        overview = ds.collect_overview(
+            pair["settings_b"], [], workdir=pair["store_b"],
+            protected_remotes=[pair["biz"]], protected_paths=[pair["ws_b"]],
+            now=self.t0 + timedelta(seconds=60))
+        self.assertEqual(overview.state, ds.DEVICE_OK)
+        reported = [r for r in overview.rows
+                    if r.source == ds.SOURCE_REPORTED and r.repo_key == merged_key]
+        self.assertEqual(len(reported), 1)
+        self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+        self.assertIsNone(reported[0].repo_path)
+        other_row = [r for r in overview.rows
+                     if r.repo_key == "github:alice/other" and r.source == ds.SOURCE_REPORTED]
+        self.assertEqual(len(other_row), 1)
+        self.assertEqual(other_row[0].status, ds.STATUS_SYNCED)
+
+    def test_duplicate_repo_branch_inconsistent_clones_aggregate_unknown(self):
+        pair = self.make_pair()
+        dup = pair["ws_a"] / "项目一副本"
+        clone_of(pair["biz"], dup)
+        (pair["repo_a"] / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        states = ds.measure_workspace(
+            pair["ws_a"], identity_for=lambda p: "", now=self.t0).repos
+        self.assertEqual(len(states), 2)
+        self.assertEqual({s.status for s in states}, {ds.STATUS_DIRTY, ds.STATUS_SYNCED})
+        merged_key = states[0].repo_key
+        other = ds.RepoState(
+            repo_key="github:alice/other", branch="main", status=ds.STATUS_SYNCED,
+            verified_at=ds.utc_now_iso(self.t0))
+        snapshot = ds.DeviceSnapshot.from_states(
+            (*states, other), device_id=pair["settings_a"].device_id,
+            device_name=pair["settings_a"].device_name, now=self.t0)
+        merged = [s for s in snapshot.repos if s.repo_key == merged_key][0]
+        self.assertEqual(merged.status, ds.STATUS_UNKNOWN)
+        self.assertFalse(merged.dirty or merged.dirty_count or merged.ahead
+                         or merged.behind or merged.diverged or merged.conflict)
+        self.assertEqual(merged.summary, ds.MULTI_COPY_SUMMARY)
+        self.assertIn("多个本地副本", merged.summary)
+        self.assertIn("不一致", merged.summary)
+        self.assertEqual(snapshot.repos[-1].repo_key, "github:alice/other")
+        self.assertEqual(snapshot.repos[-1].status, ds.STATUS_SYNCED)
+
+        payload = snapshot.to_dict()
+        merged_payload = [r for r in payload["repos"] if r["key"] == merged_key][0]
+        merged_payload["summary"] = "SECRET /home/private/path"
+        parsed = ds.DeviceSnapshot.from_dict(payload)
+        self.assertEqual(
+            [r for r in parsed.repos if r.repo_key == merged_key][0].summary, "状态未知")
+        payload2 = snapshot.to_dict()
+        merged_payload2 = [r for r in payload2["repos"] if r["key"] == merged_key][0]
+        merged_payload2["dirty"] = True
+        merged_payload2["dirty_count"] = 1
+        parsed2 = ds.DeviceSnapshot.from_dict(payload2)
+        self.assertEqual(
+            [r for r in parsed2.repos if r.repo_key == merged_key][0].summary, "状态未知")
+        parsed_valid = ds.DeviceSnapshot.from_dict(snapshot.to_dict())
+        self.assertEqual(
+            [r for r in parsed_valid.repos if r.repo_key == merged_key][0].summary,
+            ds.MULTI_COPY_SUMMARY)
+
+        published = ds.report_snapshot(
+            pair["settings_a"], (*states, other), workdir=pair["store_a"],
+            protected_remotes=[pair["biz"]], protected_paths=[pair["ws_a"], pair["ws_b"]],
+            now=self.t0)
+        self.assertTrue(published.ok, published.message)
+        raw = snapshot_blob(pair["snap"], f"devices/{pair['settings_a'].device_id}.json")
+        for forbidden in (str(pair["ws_a"]), "dirty.txt", "项目一副本", "SECRET"):
+            self.assertNotIn(forbidden, raw)
+        local_overview = ds.build_overview(
+            pair["settings_a"], states,
+            pull_result=ds.PullResult(True, ds.DEVICE_EMPTY), now=self.t0)
+        local_rows = [r for r in local_overview.rows if r.is_local]
+        self.assertEqual(len(local_rows), 2)
+        self.assertEqual({r.status for r in local_rows}, {ds.STATUS_DIRTY, ds.STATUS_SYNCED})
+        overview = ds.collect_overview(
+            pair["settings_b"], [], workdir=pair["store_b"],
+            protected_remotes=[pair["biz"]], protected_paths=[pair["ws_b"]],
+            now=self.t0 + timedelta(seconds=60))
+        reported = [r for r in overview.rows
+                    if r.source == ds.SOURCE_REPORTED and r.repo_key == merged_key]
+        self.assertEqual(len(reported), 1)
+        self.assertEqual(reported[0].status, ds.STATUS_UNKNOWN)
+        self.assertIn(ds.MULTI_COPY_SUMMARY, reported[0].reason)
+        self.assertNotIn("已同步", reported[0].status_label)
+        other_row = [r for r in overview.rows
+                     if r.repo_key == "github:alice/other" and r.source == ds.SOURCE_REPORTED]
+        self.assertEqual(other_row[0].status, ds.STATUS_SYNCED)
+
+    def test_report_snapshot_and_publish_skip_when_not_current(self):
+        pair = self.make_pair()
+        states = ds.measure_workspace(pair["ws_a"], now=self.t0).repos
+        result = ds.report_snapshot(
+            pair["settings_a"], states, workdir=pair["store_a"],
+            protected_remotes=[pair["biz"]], protected_paths=[pair["ws_a"]],
+            now=self.t0, is_current=lambda: False)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.state, ds.PUBLISH_STALE)
+        self.assertIn("已过期或已取消", result.message)
+        self.assertFalse(pair["store_a"].exists())
+        self.assertEqual(cli(pair["snap"], "for-each-ref"), "")
+
+        checks = []
+
+        def toggling():
+            checks.append(1)
+            return len(checks) == 1
+
+        with patch.object(ds.relay, "run", side_effect=AssertionError("过期代不应访问 Git")):
+            result2 = ds.report_snapshot(
+                pair["settings_a"], states, workdir=pair["store_a"],
+                protected_remotes=[pair["biz"]], protected_paths=[pair["ws_a"]],
+                now=self.t0, is_current=toggling)
+        self.assertFalse(result2.ok)
+        self.assertEqual(result2.state, ds.PUBLISH_STALE)
+        self.assertGreaterEqual(len(checks), 2)
+        self.assertFalse(pair["store_a"].exists())
+
+        snapshot = ds.DeviceSnapshot.from_states(
+            states, device_id=pair["settings_a"].device_id,
+            device_name=pair["settings_a"].device_name, now=self.t0)
+        for trigger in ("fetch", "commit-tree"):
+            store_dir = self.base / f"store-cancel-{trigger}"
+            store = ds.SnapshotStore(
+                pair["settings_a"], store_dir, protected_remotes=[pair["biz"]],
+                protected_paths=[pair["ws_a"]])
+            canceled = {"flag": False}
+            orig_run = ds.relay.run
+            pushes = []
+
+            def wrapper(path, *args, **kwargs):
+                if args and args[0] == "push":
+                    pushes.append(args)
+                if args and args[0] == trigger:
+                    canceled["flag"] = True
+                return orig_run(path, *args, **kwargs)
+
+            with patch.object(ds.relay, "run", side_effect=wrapper):
+                published = store.publish(
+                    snapshot, is_current=lambda: not canceled["flag"])
+            self.assertFalse(published.ok, trigger)
+            self.assertEqual(published.state, ds.PUBLISH_STALE, trigger)
+            self.assertEqual(pushes, [], trigger)
+            self.assertEqual(cli(pair["snap"], "for-each-ref"), "", trigger)
+
+    def test_measure_repo_rechecks_state_after_fetch(self):
+        pair = self.make_pair()
+        orig_fetch = relay.fetch
+
+        def run_scenario(name, mutate, *, prepare=None):
+            repo = pair["ws_a"] / name
+            clone_of(pair["biz"], repo)
+            gate = threading.Event()
+            entered = threading.Event()
+
+            def blocking_fetch(repo_obj, key, **kwargs):
+                if prepare is not None:
+                    prepare()
+                upstream = orig_fetch(repo_obj, key, **kwargs)
+                entered.set()
+                gate.wait(10)
+                return upstream
+
+            result = {}
+            with patch.object(relay, "fetch", side_effect=blocking_fetch):
+                worker = threading.Thread(
+                    target=lambda: result.setdefault(
+                        "state", ds.measure_repo(repo, now=self.t0)))
+                worker.start()
+                self.assertTrue(entered.wait(5), name)
+                try:
+                    mutate(repo)
+                finally:
+                    gate.set()
+                worker.join(10)
+            self.assertFalse(worker.is_alive(), name)
+            return repo, result["state"]
+
+        _, unchanged = run_scenario("前无变化", lambda repo: None)
+        self.assertEqual((unchanged.status, unchanged.dirty), (ds.STATUS_SYNCED, False))
+
+        _, edited = run_scenario(
+            "编辑已跟踪",
+            lambda repo: (repo / "base.txt").write_text("edited\n", encoding="utf-8"))
+        self.assertEqual((edited.status, edited.dirty, edited.dirty_count),
+                         (ds.STATUS_DIRTY, True, 1))
+        self.assertIn("本机未提交 1 项", edited.summary)
+
+        _, committed = run_scenario(
+            "本地提交", lambda repo: commit_file(repo, "local.txt", "local\n"))
+        self.assertEqual((committed.status, committed.ahead, committed.behind, committed.dirty),
+                         (ds.STATUS_AHEAD, 1, 0, False))
+        self.assertIn("待推送 1 个提交", committed.summary)
+
+        _, branched = run_scenario(
+            "切换分支", lambda repo: cli(repo, "switch", "-c", "other-branch"))
+        self.assertEqual(branched.status, ds.STATUS_UNKNOWN)
+        self.assertEqual(branched.branch, "other-branch")
+        self.assertEqual((branched.ahead, branched.behind), (0, 0))
+        self.assertIn("分支或远端配置发生变化", branched.reason)
+        self.assertEqual(branched.repo_key, ds.repo_key(str(pair["biz"])))
+
+        other_remote = bare_remote(self.base, "other-remote")
+        _, remote_changed = run_scenario(
+            "改远端", lambda repo: cli(repo, "remote", "set-url", "origin", str(other_remote)))
+        self.assertEqual(remote_changed.status, ds.STATUS_UNKNOWN)
+        self.assertEqual(remote_changed.repo_key, ds.repo_key(str(other_remote)))
+        self.assertIn("分支或远端配置发生变化", remote_changed.reason)
+        self.assertNotIn(str(other_remote), remote_changed.reason)
+
+        def make_conflict(repo):
+            cli(repo, "switch", "-c", "other")
+            (repo / "base.txt").write_text("other\n", encoding="utf-8")
+            cli(repo, "add", "base.txt")
+            cli(repo, "commit", "-m", "other")
+            cli(repo, "switch", "main")
+            (repo / "base.txt").write_text("main\n", encoding="utf-8")
+            cli(repo, "add", "base.txt")
+            cli(repo, "commit", "-m", "main")
+            subprocess.run(["git", "-C", str(repo), "merge", "other"],
+                           capture_output=True, text=True, check=False)
+
+        _, conflicted = run_scenario("改为冲突", make_conflict)
+        self.assertEqual((conflicted.status, conflicted.conflict),
+                         (ds.STATUS_CONFLICT, True))
+        self.assertIn("冲突", conflicted.summary)
+
+        def make_merge_pending(repo):
+            cli(repo, "switch", "-c", "other")
+            commit_file(repo, "other.txt", "other\n")
+            cli(repo, "switch", "main")
+            subprocess.run(["git", "-C", str(repo), "merge", "--no-commit", "--no-ff", "other"],
+                           capture_output=True, text=True, check=False)
+
+        _, pending = run_scenario("改为合并待提交", make_merge_pending)
+        self.assertEqual(pending.status, ds.STATUS_UNKNOWN)
+        self.assertEqual(pending.summary, "合并待提交")
+        self.assertIn("合并待提交", pending.reason)
+
+        _, locked = run_scenario(
+            "index.lock", lambda repo: (repo / ".git" / "index.lock").touch())
+        self.assertEqual(locked.status, ds.STATUS_UNKNOWN)
+        self.assertIn("index.lock", locked.reason)
+        self.assertIn("状态未知", locked.reason)
+
+        repo = pair["ws_a"] / "fetch-fail-edit"
+        clone_of(pair["biz"], repo)
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def failing_fetch(repo_obj, key, **kwargs):
+            entered.set()
+            gate.wait(10)
+            raise relay.Stop("模拟远端不可达")
+
+        failure = {}
+        with patch.object(relay, "fetch", side_effect=failing_fetch):
+            worker = threading.Thread(
+                target=lambda: failure.setdefault(
+                    "state", ds.measure_repo(repo, now=self.t0)))
+            worker.start()
+            self.assertTrue(entered.wait(5))
+            try:
+                (repo / "base.txt").write_text("edited on failure\n", encoding="utf-8")
+            finally:
+                gate.set()
+            worker.join(10)
+        failed = failure["state"]
+        self.assertEqual(failed.status, ds.STATUS_UNKNOWN)
+        self.assertTrue(failed.dirty)
+        self.assertEqual(failed.dirty_count, 1)
+        self.assertIn("远端核验失败", failed.reason)
+
+        remote_worker = self.base / "remote-worker"
+        clone_of(pair["biz"], remote_worker)
+        _, diverged = run_scenario(
+            "分叉",
+            lambda repo: commit_file(repo, "local.txt", "local\n"),
+            prepare=lambda: (
+                commit_file(remote_worker, "remote.txt", "remote\n"),
+                cli(remote_worker, "push", "origin", "main")))
+        self.assertEqual(diverged.status, ds.STATUS_DIVERGED)
+        self.assertGreaterEqual(diverged.ahead, 1)
+        self.assertGreaterEqual(diverged.behind, 1)
+
+        other_biz = bare_remote(self.base, "other-biz")
+        other_seed = self.base / "other-seed"
+        init_repo(other_seed)
+        cli(other_seed, "remote", "add", "origin", str(other_biz))
+        cli(other_seed, "push", "-u", "origin", "main")
+        other_repo = pair["ws_a"] / "其他仓"
+        clone_of(other_biz, other_repo)
+        other_state = ds.measure_repo(other_repo, now=self.t0)
+        self.assertEqual(other_state.status, ds.STATUS_SYNCED)
+        published = ds.report_snapshot(
+            pair["settings_a"], [edited, other_state], workdir=pair["store_a"],
+            protected_remotes=[pair["biz"], other_biz],
+            protected_paths=[pair["ws_a"], pair["ws_b"]], now=self.t0)
+        self.assertTrue(published.ok, published.message)
+        raw = snapshot_blob(pair["snap"], f"devices/{pair['settings_a'].device_id}.json")
+        payload = {row["key"]: row for row in json.loads(raw)["repos"]}
+        self.assertEqual(payload[edited.repo_key]["status"], ds.STATUS_DIRTY)
+        self.assertEqual(payload[edited.repo_key]["dirty"], True)
+        self.assertEqual(payload[other_state.repo_key]["status"], ds.STATUS_SYNCED)
+        overview = ds.collect_overview(
+            pair["settings_b"], [], workdir=pair["store_b"],
+            protected_remotes=[pair["biz"], other_biz], protected_paths=[pair["ws_b"]],
+            now=self.t0 + timedelta(seconds=60))
+        reported = {r.repo_key: r for r in overview.rows if r.source == ds.SOURCE_REPORTED}
+        self.assertEqual(reported[edited.repo_key].status, ds.STATUS_DIRTY)
+        self.assertEqual(reported[other_state.repo_key].status, ds.STATUS_SYNCED)
+
 
 if __name__ == "__main__":
     unittest.main()

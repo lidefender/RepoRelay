@@ -29,6 +29,7 @@
 - 每行同时记录 `dirty`、`dirty_count`、`ahead`、`behind`、`diverged`、`conflict`，用于中文摘要与筛选，不记录任何文件路径或文件名。
 - 时间语义：`verified_at` 为仓库最后核验时间（UTC ISO 8601，带 `Z` 或偏移）；本机每次实测更新为本次测量时间，失败行记录尝试核验时间；其他设备行保留其仓库 `verified_at` 与设备快照上报时间 `reported_at`（等于快照 `generated_at`）。本机行 `reported_at` 为空字符串，界面显示「—」。解析必须兼容 Python 3.10（不依赖 3.11 的 `Z` 后缀支持），拒绝无时区时间。
 - 过期判定：快照 `generated_at` 超过 `expiry_seconds` 时整台设备过期；即使快照新鲜，单仓 `verified_at` 超过阈值也按该行过期处理（`unknown` + `expired=True`，保留最后核验/上报时间与来源）。未来时间超过 300 秒容差视为无效/未知（见 §3.3）。
+- 多本地副本（2026-12-29 第 5 条）：同一远端同一分支存在多个本地副本时，本机测量/总览保留各副本行与各自路径；快照生成端按 `(repo_key, branch)` 聚合：各副本状态/计数/标志完全一致时去重为单条一致状态（规范摘要由状态重建，`verified_at` 取 UTC 最早值），不一致时聚合为单条 `unknown`、计数/标志归零、固定中文摘要「同仓库同分支存在多个本地副本且状态不一致，状态未知」，不得报已同步；详见 §14。
 
 ### 2.2 来源显式标注
 
@@ -122,12 +123,13 @@
 - 仓库键稳定且不含本机路径：标准 GitHub 远端（仅 `relay.ssh_url` 支持的四种形式：`git@github.com:`、`https://github.com/`、`ssh://git@github.com/`、`ssh://git@ssh.github.com:443/`）使用 `github:<owner>/<repo>`（小写，去 `.git`）；其他远端用于比较的规范化文本去凭据/末尾斜杠，本地路径 `resolve()`，计算 SHA-256 得到 `remote-sha256:<hex>`；无远端仓库按需求使用本机解析路径的不可逆 SHA-256 `path-sha256:<hex>`（仅本机熵来源，不同设备路径不同时无法匹配，且绝不写入原始路径）。原始 URL、绝对路径、工作区路径不进入快照。
 - 明确禁止采集：文件内容、文件路径/文件名列表、凭据/私钥路径/token/密码、绝对路径/工作区本地路径、Git 提交说明或 diff。`summary` 仅由状态和计数生成固定中文短句，不含错误文本、路径或仓库名；`reason`（含 `MergeConflict` 可能携带的文件名、fetch 错误等诊断）仅保存在本机内存/界面，不序列化进快照。
 - 读取时严格校验：字段类型（bool 与 int 严格区分、计数为非负整数）、时间带时区且可解析、`status` 合法、重复 `key+branch` 拒绝、`device_id`/文件名匹配、字符串长度上限（`key` 256、`branch` 255、`summary` 200、`device.name` 80）、语义一致性（`synced` 必须不 dirty/ahead/behind/diverged/conflict；`conflict` 须 `conflict=true`；`diverged` 须 `diverged=true` 且 ahead/behind > 0；`ahead` 须 ahead>0 且 behind=0；`behind` 须 behind>0 且 ahead=0；`dirty` 须 `dirty=true` 且 `dirty_count>0`）。未知附加字段忽略、不展示、不回写。时间无时区/非法/未来超过 300 秒：快照级记为损坏；单仓 `verified_at` 未来超过 300 秒时该行 `unknown` 并说明原因。
+- 生成端多副本策略（2026-12-29 第 5 条）：`DeviceSnapshot.from_states` 按 `(repo_key, branch)` 分组聚合，不再因同键多副本让整份快照失败；一致副本去重单条，不一致副本生成 `unknown` + 固定中文摘要 `MULTI_COPY_SUMMARY`（flags/counts 全零）。读取端 `from_dict` 仍严格拒绝重复 `key+branch`（畸形快照不因生成端兼容而放宽）；`summary` 仅允许既有状态规范短句或固定 `MULTI_COPY_SUMMARY`（且仅 `unknown` 且计数/标志全零时保留），任意其他文本/路径不进入快照。详见 §14。
 
 ### 3.4 本机远端实测
 
 - `measure_repo(path, key="", *, now=None, fetch=True) -> RepoState`：`relay.inspect` 读取分支/远端/HEAD；冲突（`MergeConflict`）归 `conflict`；`MergePending` 归 `unknown` 并保留「合并待提交」原因；其他 `Stop`（游离 HEAD、无远端、Git 操作未结束、链接/工作树等）归 `unknown` 并保留中文原因。`inspect` 失败时分支取 `symbolic-ref --short -q HEAD`（空则 `""`），远端取 `git config --get remote.origin.url`（无则按无远端/路径哈希生成键）。
 - 未提交计数：`git status --porcelain=v1 -z --no-renames --untracked-files=normal --ignore-submodules=none` 条目数（已暂存/未暂存/未跟踪均计入，只保存数量，不保存名称）。
-- `fetch=True` 时调用 `relay.fetch(repo, key, allow_new=True)` 取得上游提交，再按 §2.1 计算 `ahead/behind`：上游为空且本地有提交时 `ahead=rev-list --count HEAD`；上游有提交且本地无提交（unborn HEAD）时 `ahead=0`、`behind=rev-list --count upstream`；两者均有提交时 `rev-list --left-right --count head...upstream`；上游为空且本地为空时 `synced`。远端分支被删除时按 `ahead`（远端尚无该分支）处理。`fetch` 或计数失败归 `unknown`，不沿用旧值。允许 Git 更新对象库/`FETCH_HEAD`，但不得修改业务仓库分支、远端配置、HEAD 或提交历史。
+- `fetch=True` 时调用 `relay.fetch(repo, key, allow_new=True)` 取得上游提交，完成后重新 `relay.inspect(path)` 读取 HEAD/当前分支/remote/target/url 并重新 `_dirty_count(path)`；之后全部计算、`merge-base` 检查、`repo_key`/`branch`/dirty/摘要/原因均使用 fetch 后最新状态（`after`/`after_dirty`），不再使用 fetch 前 `repo.head`/`dirty`（2026-12-29 第 7 条，详见 §14）。`branch/remote/target/url` 任一变化时返回 `unknown`（使用最新身份/分支/计数，旧 ahead/behind 归零并带中文原因）；仅 HEAD 或工作区变化时按 fetch 后最新值重算（修改已跟踪文件→dirty、fetch 期间创建本地提交→ahead 等，不误报 synced）。fetch 后重读遇 `MergeConflict`→`conflict`、`MergePending`→`unknown` +「合并待提交」原因、其他 `Stop`/`OSError`→`unknown` + 中文诊断；fetch 失败仍为 `unknown` 并重读最新身份/dirty。`fetch` 前读取的 `dirty` 仅作为 fetch 失败时重读的回退。fetch 或计数失败归 `unknown`，不沿用旧值。允许 Git 更新对象库/`FETCH_HEAD`，但不得修改业务仓库分支、远端配置、HEAD 或提交历史。
 - `fetch=False`（未开启快照交换时使用，禁止网络请求）：只做 `inspect` + 本地状态计数；冲突归 `conflict`，`MergePending` 归 `unknown`，`inspect` 失败归 `unknown`；本地有未提交改动归 `dirty`（摘要注明未核验远端）；本地干净归 `unknown`（原因「未开启多设备状态交换且未核验远端，状态未知」）；绝不产生「已同步」。
 - `measure_workspace(root, *, key="", identity_for=None, now=None, fetch=True, exclude=None) -> WorkspaceMeasurement(repos, errors)`：复用 `relay.scan(root)` 逐仓调用 `measure_repo`；`identity_for(path) -> key` 可为各仓解析凭证（缺省使用统一 `key`）；`exclude(path) -> bool` 可选，仅作用于 `relay.scan` 发现的路径，在调用 `identity_for` 与 `measure_repo` 之前过滤（排除项零凭证解析、零测量、零 fetch）；默认 `None` 行为与返回结构不变，`scan` 错误仍保留中文信息。仓库本地路径仅保存在内存/界面的 `RepoState.repo_path`（不序列化）。（2026-12-29 第 4 条审查修复新增 `exclude` 参数，详见 §13。）
 - `suggested_preview_mode(status)`：`dirty -> "snapshot"`，`ahead -> "push"`，`behind/diverged/conflict/unknown -> "sync"`。未知或错误情况下由主窗口现有预览流程再次核验并给出中文原因。
@@ -145,11 +147,13 @@
 | 配置无效（快照远端=业务远端/缓存目录非法） | 总览 `invalid`，拒绝 Git 操作 | 「设备快照设置无效：快照远端不能与业务代码远端相同…」 | 不向业务远端推送快照，不触碰业务仓库 |
 | 远端实测失败 | 对应本机仓库行 `unknown`，说明失败原因与尝试核验时间 | 「远端核验失败：…；状态未知，未沿用旧值」 | 不沿用旧值冒充当前已同步 |
 | 合并待提交（`MERGE_HEAD` 无未合并项） | 本机行 `unknown`（非冲突），中文原因保留 | 「合并待提交，请核对后执行 git merge --continue」 | 不误报为冲突，不显示为已同步 |
+| 同仓库同分支多本地副本（快照生成端） | 本机行保留各副本；一致副本聚合单条一致状态；不一致聚合 `unknown` + 固定中文摘要 | 「同仓库同分支存在多个本地副本且状态不一致，状态未知」 | 不拖累整份快照/其他仓库，不泄露路径，不报已同步 |
+| 过期刷新/取消/关闭迟到上报 | 跳过远端写入与读取，返回中文跳过原因；不覆盖新代快照 | 「刷新已过期或已取消，已跳过旧快照上报（未写入旧状态）」 | 不写旧快照、不倒序覆盖、不阻断已完成的更新 |
 | 快照上报失败 | `PublishResult.ok=False`，中文原因；本机行不受影响 | 「设备快照推送失败：…（未覆盖其他设备文件）」 | 不覆盖其他设备、不 force push、不把失败当成功 |
 
 ## 5. 独立 UI 模块（`device_ui.py`）
 
-- `DeviceStatusView(QWidget)`：中文总览面板。构造默认 `auto_load=False`，不调用 provider、不访问网络/真实仓库/QSettings。数据由注入 provider（无参可调用对象或带 `load()` 方法的对象）返回 `DeviceOverview`；`refresh()` 递增令牌并在后台 `QThread` 调用 provider，不冻结界面；旧刷新结果或旧异常晚到一律忽略（不覆盖新结果、不弹出旧错误）；`cancel_refresh()` 递增令牌使在途结果失效（不终止线程，但结果被丢弃）；`has_pending_workers` 以 `_workers` 非空（含刚结束但尚未在界面线程收尾的线程）判定是否仍有未收尾线程，`worker.finished` 通过 QObject 绑定槽回到界面线程收尾，最后一个 worker 移除时发射一次 `workers_idle`；关闭或关闭对话框时取消刷新、不隐藏子面板，若仍有未收尾线程则 `ignore()` 并在界面显示中文等待提示（「后台刷新仍在进行，等待结束后自动关闭…」、刷新按钮禁用、`refresh()` 返回 0），待 `workers_idle` 后在界面线程自动关闭并清理 `deleteLater()`，避免 `QThread: Destroyed while thread is still running`；`showEvent`/`reopen()` 恢复面板显示并清除关闭挂起状态。独立视图直接 `close()` 同样遵循上述延迟关闭。`DeviceStatusDialog.showEvent` 显式调用 `view.show()`，`reopen()` 显式恢复显示、清挂起并刷新。
+- `DeviceStatusView(QWidget)`：中文总览面板。构造默认 `auto_load=False`，不调用 provider、不访问网络/真实仓库/QSettings。数据由注入 provider（无参可调用对象或带 `load()` 方法的对象）返回 `DeviceOverview`；`refresh()` 递增令牌并创建 `RefreshGuard(token)`（线程安全、可取消）；旧刷新结果或旧异常晚到一律忽略（不覆盖新结果、不弹出旧错误）；`cancel_refresh()` 递增令牌使在途结果失效并取消当前 guard；`set_overview()`、关闭视图/对话框与主窗口关闭也取消当前 guard（2026-12-29 第 6 条，详见 §14）。`provider_factory` 契约保持兼容：仅当签名可接收关键字 `guard`（`POSITIONAL_OR_KEYWORD`/`KEYWORD_ONLY`）或存在 `**kwargs` 时以 `guard=` 调用，`POSITIONAL_ONLY`/无参工厂/签名探测失败时不传；普通 `provider`/`load()` 对象不接收 guard。`has_pending_workers` 以 `_workers` 非空（含刚结束但尚未在界面线程收尾的线程）判定是否仍有未收尾线程，`worker.finished` 通过 QObject 绑定槽回到界面线程收尾，最后一个 worker 移除时发射一次 `workers_idle`；关闭或关闭对话框时取消刷新、不隐藏子面板，若仍有未收尾线程则 `ignore()` 并在界面显示中文等待提示（「后台刷新仍在进行，等待结束后自动关闭…」、刷新按钮禁用、`refresh()` 返回 0），待 `workers_idle` 后在界面线程自动关闭并清理 `deleteLater()`，避免 `QThread: Destroyed while thread is still running`；`showEvent`/`reopen()` 恢复面板显示并清除关闭挂起状态。独立视图直接 `close()` 同样遵循上述延迟关闭。`DeviceStatusDialog.showEvent` 显式调用 `view.show()`，`reopen()` 显式恢复显示、清挂起并刷新。
 - 控件：`device_filter`（全部设备/各设备）、`status_filter`（全部状态/仅风险仓/各状态码）、`search`（仓库/分支/设备/原因/摘要中文过滤）、`refresh_button`（刷新，不因加载中禁用，允许触发新刷新）、`banner`（总览状态与中文提示）、`summary_label`（总行数、可见数、风险数、刷新时间）、`table`（列：仓库、分支、设备、状态、来源、最后核验时间、上报时间、原因、操作）。空状态与错误/过期/未开启/离线/授权失败/损坏提示均为简体中文。
 - 过滤：`risk_only`/状态码/设备/关键字（大小写不敏感）由 `filter_rows(rows, ...)` 实现并供 UI 使用；风险筛选覆盖 `conflict/diverged/dirty/ahead/behind/unknown`（含过期），`synced` 非风险；无结果显示中文空状态行。
 - 风险行操作：仅本机（`is_local=True`、`repo_path` 存在且为目录）风险仓显示「进入预览」按钮；点击触发 `on_open_preview(repo_path, mode)` 回调并发射 `preview_requested = Signal(object, str)`（`Path`, `mode`），`mode` 来自 `suggested_preview_mode`；回调异常捕获并在横幅显示中文错误，不崩溃。其他设备行、非风险行、占位行不提供本机预览入口（显示「仅本机可操作」或空）。
@@ -161,8 +165,8 @@
 - 设置：复用主窗口 `QSettings`（`DeviceSettings.load(self.settings)` / `.save(self.settings)`，键 `device_status_v1`），字段为开关 `enabled`、快照远端 `remote`、分支 `branch`、目录 `directory`、设备名 `device_name`、过期阈值 `expiry_seconds`；设备 ID 自动生成并持久化。
 - 凭证：复用 `self.accounts`。快照存储操作使用 `self.accounts.identity(store_dir, settings.remote)`（标准 GitHub 远端按所有者自动匹配；所有者未配置时按现有规则返回未配置身份，展示授权失败中文原因，不静默降级；也可显式选择登录名）；业务仓库实测继续按现有逐仓 `self.accounts.identity(path, repo.url, self.accounts.selected(path, repo.url))`；不保存 token、不改全局账号。
 - 本机仓库范围：优先复用主窗口当前 `self.repos` 中已加载仓库（含外部目录项目，不含已忽略/缺失/关联工作树）的本地路径与凭证；无现成状态时回退：先用 `relay.scan(self.root)` 发现路径并按主线程快照的忽略集（精确路径匹配）与关联工作树排除，再对未排除路径解析凭证并调用 `measure_repo(..., fetch=settings.enabled)`（即 `measure_workspace(..., identity_for=..., fetch=..., exclude=...)`）；外部目录项目同样先过滤忽略/关联工作树，忽略路径零凭证解析、零测量、零远端 fetch。总览口径与主表当前扫描结果保持一致；外部目录、忽略、缺失、工作树按主窗口现有规则处理并在总览说明。（2026-12-29 第 4 条审查修复前移过滤顺序，详见 §13。）
-- 刷新时机：打开总览时、点击「刷新」时、批量同步/推送/拉取完成并已有新仓库状态后（非繁忙时）、启用或修改设备快照设置后。刷新流程（provider，在后台线程执行，配置与身份在主线程快照）：`enabled` 时先 `measure_workspace(..., fetch=True)`，再 `report_snapshot(...)` 上报本机快照，再 `collect_overview(..., pull_result=store.pull(key))`；未启用时仅 `collect_overview(..., pull_result=None)`，传入已有本机状态或 `fetch=False` 本地测量，不调用 `SnapshotStore`、不发网络请求。
-- 上报 API：`report_snapshot(settings, local_statuses, *, key="", store=None, workdir=None, protected_remotes=(), protected_paths=(), now=None) -> PublishResult`；未启用立即返回 `disabled` 且不触网；失败原因中文展示，不阻断本机总览。
+- 刷新时机：打开总览时、点击「刷新」时、批量同步/推送/拉取完成并已有新仓库状态后（非繁忙时）、启用或修改设备快照设置后。刷新流程（provider，在后台线程执行，配置与身份在主线程快照）：`enabled` 时先 `measure_workspace(..., fetch=True)`，再 `report_snapshot(..., is_current=...)` 上报本机快照，再 `collect_overview(..., pull_result=store.pull(key))`；未启用时仅 `collect_overview(..., pull_result=None)`，传入已有本机状态或 `fetch=False` 本地测量，不调用 `SnapshotStore`、不发网络请求。provider 捕获本次刷新 `RefreshGuard`（`_device_provider_factory(self, guard=None)`）：入口、paths/extras 每仓前、测量后、上报前后均检查 `is_current()`；过期/取消/关闭的代次返回不含旧本机行的中文 skip overview，跳过 `report_snapshot` 与远端 collect（2026-12-29 第 6 条，详见 §14）。
+- 上报 API：`report_snapshot(settings, local_statuses, *, key="", store=None, workdir=None, protected_remotes=(), protected_paths=(), now=None, is_current=None) -> PublishResult`；未启用立即返回 `disabled` 且不触网；配置/快照格式校验优先，随后 `is_current` 为假返回 `PUBLISH_STALE`（中文原因、不创建 store/不写不推）；`is_current` 传入 `SnapshotStore.publish`，在 store 锁内立即检查并在 fetch 后、commit 后、push 前与重试轮复核，过期返回 `PUBLISH_STALE` 不写入；已开始的 `git push` 无法撤回，若发生则由随后持同一锁的新代覆盖。失败原因中文展示，不阻断本机总览。
 - 预览回调：`on_open_preview(repo_path, mode)`；主窗口实现校验路径在当前 `self.repos`/`self.rows` 且未忽略（不在列表中时提示先重新扫描，不暗中改主表），随后调用现有 `self.operate_mode(mode, paths=[Path(repo_path)], repo_states=...)`；后续确认、结果中心、失败重试全部复用现有 `SyncResultCenter` 与 `operate()` 流程，不新增结果模型。`self.root` 为空时提示先选择工作目录。
 
 ## 7. 测试与验收
@@ -174,12 +178,14 @@
   4. 快照最小化：仓库含 `SECRET_TOKEN`、敏感文件名、敏感工作区/绝对路径、带凭据远端 URL、私钥路径；断言原始 JSON 与远端 blob 不含文件内容、文件名、路径、绝对路径、工作区路径、原始 URL、凭据/token/密码、私钥路径、提交说明/diff；包含版本、设备 ID/名、UTC 时间、仓库键/分支/最小状态与固定摘要；`reason`/异常诊断不进入快照；提交身份/说明固定无个人信息。
   5. 存储与并发：首次发布到空裸仓；无全局 Git 身份可提交；重复发布幂等；两设备推送各自文件并存且保留远端既有其他文件；push 被拒后重新 fetch 重建提交并重试一次；持续拒绝返回中文冲突且不 force push；缓存目录/分支/目录/设备 ID 非法、缓存符号链接或位于受保护工作区、快照远端等于业务远端均被拒绝；同一 workdir 并发操作不损坏。
   6. 配置/时间/导入：`DeviceSettings` 往返、默认关闭、损坏 JSON 安全回退、未知字段保留、启用但 remote 空拒绝、禁用可空、`expiry_seconds` 校验、ID 自动生成与持久化、取消不生成；Python 3.10 的 `Z` 时间解析、UTC/偏移/无时区/未来时间；`repo_key` GitHub/非 GitHub/无远端；`measure_workspace` 多级仓库、扫描错误、`identity_for`；`filter_rows` 与 `suggested_preview_mode`。
+  7. 多副本与刷新保护（§14）：同 `repo_key+branch` 多副本一致聚合/不一致 unknown+固定中文摘要、其他仓库保留、读取端重复仍拒绝、本机保留各副本、第二设备读取；`report_snapshot`/`publish` 的 `is_current` 过期零写入零裸仓/零 push；fetch 后可重读覆盖编辑/本地提交/分支与远端变化/冲突/MergePending/index.lock/fetch 失败/分叉/无变化且不误报 synced。
 - `test_device_ui.py`（Qt 离屏，临时 QSettings/临时目录/清理线程）：
   1. 构造不调用 provider；刷新后台加载并渲染中文列、来源、时间与原因；provider 异常显示中文横幅且旧数据不冒充新结果；连续刷新/旧结果晚到不覆盖新结果；`cancel_refresh` 使在途结果失效；关闭时线程退出无警告。
   2. 筛选：仅风险仓、设备、状态码、仓库/分支/原因关键字；空结果中文提示；风险筛选覆盖各风险状态且不含 `synced`。
   3. 未开启/离线/空存储/过期/授权失败/损坏快照的中文横幅与行占位，断言对应场景不出现「已同步」。
   4. 本机风险仓「进入预览」触发 `on_open_preview(Path, mode)` 回调与 `preview_requested` 信号，参数正确；非风险/其他设备/占位行不触发；回调异常显示中文错误。
   5. `DeviceSettingsDialog` 默认关闭与默认值、启用必须填远端、分支/目录/过期小时校验中文错误、保存调用 `DeviceSettings.save()`、取消不改设置不生成 ID、启用生成 16 位十六进制 ID 并持久化、重新打开回填。
+  6. `RefreshGuard` 取消幂等与并发、provider_factory 传 guard 签名兼容/旧无参契约、新刷新/set_overview/cancel 取消旧 guard、工厂异常/无 provider 取消新 guard。
 - 隔离与清理：所有测试使用临时目录、临时 QSettings 与本地裸仓，测试结束清理并等待线程退出；不连接真实 GitHub、不读写用户真实仓库或 `~/.reporelay`。
 - 验证命令：`~/.venvs/reporelay/bin/python -m py_compile *.py`、`git -c core.whitespace=cr-at-eol diff --check`、`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（全量，含既有 164 项与新增测试）。
 
@@ -278,6 +284,8 @@ view = device_ui.DeviceStatusView(
 
 ### 10.2 审查结论与处理决定
 
+> 注：本段为阶段 2 当时记录；其中 provider/关闭等待等描述已被 §12/§14 修订（现行契约见 §5、§6、§14）。
+
 1. 采纳（API 现状）：`collect_overview` 实际签名为 `collect_overview(settings, local_statuses=(), *, key="", store=None, workdir=None, protected_remotes=(), protected_paths=(), now=None)`，内部调用 `store.pull(key)`，无 `pull_result` 参数；§6 中 `collect_overview(..., pull_result=store.pull(key))` 的伪代码以实际接口为准，集成使用 `collect_overview(active, local_states, key=key, store=store, ...)`，不改动 `device_status.py` 公共 API。
 2. 采纳（诚实语义）：配置无效（启用但远端为空、分支/目录/过期阈值非法、设备 ID 未生成、快照远端等于业务远端、缓存目录非法）统一产出 `state=invalid` 的中文总览，不提前抛异常退化为“保留上次结果”，配置无效时本机测量使用 `fetch=False`，不执行快照 Git 操作；本机无可测量仓库时不调用 `report_snapshot` 上报空快照，避免覆盖本机已有快照；主窗口正在扫描/执行/等待确认时总览刷新仅做本机 `fetch=False` 测量并提示“任务进行中，未核验远端/未上报快照”，不发布部分快照。
 3. 采纳（未开启隔离）：`Window.device_store_dir` 默认仅保存 `None`，仅在 `enabled` 分支或设置对话框显式路径需求时解析 `device_status.default_store_dir()`；默认关闭时 provider 不构造 `SnapshotStore`、不调用 `report_snapshot`/`store.pull`、不调用 `relay.fetch`、不创建缓存/远端目录；无扫描行时的 `measure_workspace` 回退遵循忽略集与关联工作树排除，并补充外部目录项目。
@@ -306,6 +314,8 @@ view = device_ui.DeviceStatusView(
 
 ### 11.2 主窗口接入实现
 
+> 注：本段为阶段 2 当时实现记录；后续已由 §12（总览生命周期/慢刷新延迟关闭）、§13（忽略过滤）、§14（多副本聚合、刷新代次上报保护、fetch 后重读本地状态）修订，旧描述以最新章节为准。
+
 - `app.py`：
   - `同步` 菜单新增 **多设备状态总览…** 与 **多设备状态设置…**；`Window` 新增可选 `device_store_dir` 关键字参数（默认 `None`，惰性解析 `device_status.default_store_dir()`，便于测试/集成隔离）。
   - 设置：`open_device_settings()` 打开 `DeviceSettingsDialog`（传入 `self.accounts` 与同一 `store_dir` 作为访问凭证绑定路径），读取/写入 `QSettings` 键 `device_status_v1`；默认关闭；取消不写设置、不生成 ID、不绑定凭证；保存后记中文日志并在总览可见时刷新。`DeviceSettingsDialog` 增加访问凭证下拉（`accounts.options/bind`），保存成功后才绑定。
@@ -333,6 +343,8 @@ view = device_ui.DeviceStatusView(
 - 真实 GitHub 私有快照远端、SSH/gh 双授权真实网络、两真实设备跨机同步与 Windows 实机仍待现场验证；当前集成测试仅使用临时本地裸仓与 Qt 离屏。
 
 ## 12. 第 1/2 轮：PR #10 未解决审查修复、复现验证与基准迁移（2026-12-29）
+
+> 注：本节记录第 1-3 条审查修复；provider 刷新代次上报保护、fetch 后重读与多副本聚合等后续增量见 §14（取代本节中仅忽略 UI 令牌/旧 provider 流程的描述）。
 
 ### 12.1 代码前规格预审
 
@@ -381,6 +393,8 @@ view = device_ui.DeviceStatusView(
 
 ## 13. 第 1/2 轮返工：PR #10 第 4 条审查（忽略仓库不可触发远端访问，2026-12-29）
 
+> 注：本节记录第 4 条忽略过滤修复；§13.4 所述正常仓 inspect 次数因 §14 新增 fetch 后重读而增加（fetch 前后各一次 inspect 及 dirty 重读），其余以 §14 为准。
+
 ### 13.1 代码前增量规格预审
 
 - 审查来源：环境无 `spawn_teammate`，按 `AGENTS.md` 第 5 节降级为只读子智能体 `spec-reviewer`（Explore，只读，未修改任何文件）；未传入模型覆盖参数，沿用父会话原模型配置（`ccs-claude-syntecdsh--szit/deepseek-v4.1-flash[1m]`）。
@@ -426,3 +440,71 @@ view = device_ui.DeviceStatusView(
 - 新增定向：`test_measure_workspace_exclude_filters_before_identity_and_measure` 通过（0.398 s）；4 项新增集成测试全部通过（2.702 s）。
 - 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 215 项，214 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 213.722 s，OK；正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`，日志无 `QThread: Destroyed` 告警；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能与前三/第 4 条审查回归。
 - 范围边界：仅修改 `app.py`、`device_status.py`、`test_device_status.py`、`test_device_integration.py` 与本规格；未改 README.md、docs/开发状态.md、docs/开发记录.md、version.py、CONTEXT.md、relay.py、large_files.py、tools/scan_bench.py、scheduled_sync.py、updater.py、build_win.py、.github/workflows/release.yml 及其他规格；未碰 PR #13（仍 `cf6597a`）/main，未合并、未批准、未打 tag、未发布；文档收尾留给后续 Copilot worker，真实在线/实机由独立盲验 worker 负责。
+
+## 14. 第 1/2 轮返工补充：PR #10 第 5/6/7 条审查修复（2026-12-29）
+
+### 14.1 代码前增量规格预审（第 5/6/7 条合并）
+
+- 审查来源：环境无 `spawn_teammate`，按 `AGENTS.md` 第 5 节降级为只读子智能体 `spec-reviewer`（Explore，只读，未修改任何文件）；未传入模型覆盖参数，沿用父会话原模型配置（`ccs-claude-syntecdsh--szit/deepseek-v4.1-flash[1m]`）。第 5/6 条预审完成后，因产品经理追加第 7 条审查，向同一 `spec-reviewer` 续发增量预审请求，沿用它已读上下文。
+- 预审范围：`AGENTS.md`/`CLAUDE.md`、`README.md`、`CONTEXT.md`、`docs/开发状态.md`、`docs/开发记录.md` 最近记录、本规格（§2.1/§3.2/§3.3/§3.4/§4/§5/§6/§7/§10-§13）、`app.py`、`device_status.py`、`device_ui.py`、`test_device_status.py`、`test_device_integration.py`、`test_device_ui.py`。
+- 第 5 条审查结论（多副本聚合，采纳并细化）：
+  1. 生成端 `DeviceSnapshot.from_states` 按 `(repo_key, branch)` 分组、保持首次出现顺序；单条保持原规范化；多条按签名 `(status, dirty, dirty_count, ahead, behind, diverged, conflict)` 判断一致/不一致。
+  2. 一致时去重为单条，summary 由状态/计数重建（不依赖首次 `state.summary`，避免未知混合文本顺序依赖）；`verified_at` 按 `parse_utc` 解析后的最早值（空值按现有规则补 `stamp`；解析失败保守处理且不产生可用时间），两种聚合均如此。
+  3. 不一致时生成 `STATUS_UNKNOWN`、所有 flags/counts 归零、summary 为固定中文常量 `MULTI_COPY_SUMMARY`（不含路径/数量/仓库名）；本机测量/总览保持各本地副本行与 `repo_path`。
+  4. 读取端 `from_dict` 仍严格拒绝重复 `key+branch`；仅生成端聚合。`MULTI_COPY_SUMMARY` 仅当 `status == unknown`、`summary` 精确匹配且 flags/counts 全零时保留，其余回落「状态未知」；任意文本/路径绝不回写，JSON 最小化继续检查原始字符串。
+  5. 测试补齐：一致/不一致多副本、其他仓库保留、本机两行、第二设备读取、混合偏移时间、一致混合 summary、不同 branch 不聚合、白名单/重复读取拒绝、JSON 无路径与敏感内容。
+- 第 6 条审查结论（慢刷新代次与上报副作用，采纳并细化）：
+  1. `RefreshGuard(token)` 使用独立锁与 active 标志，worker 只读取 guard 自身状态，不访问 Qt 对象；`cancel()` 幂等。`DeviceStatusView.refresh()` 在非 `_closing` 时统一先推进 `_token`、取消旧 guard，再创建新 guard；无 provider / 工厂异常 / provider 为 None 时取消新 guard（保持既有返回 0 或 token 预期）；`cancel_refresh()`、`set_overview()`、视图/对话框关闭与主窗口关闭均取消 guard。
+  2. `provider_factory` 保持旧无参契约：仅当签名参数 `guard` 可按关键字传入（`POSITIONAL_OR_KEYWORD`/`KEYWORD_ONLY`）或存在 `**kwargs` 时传 `guard=`；`POSITIONAL_ONLY` 不传；签名探测失败安全回退无参；普通 `provider`/`load()` 对象不传 guard。
+  3. `app.py` 的 `_device_provider_factory(self, guard=None)` 捕获 guard；provider 入口、路径循环每仓前、measure 后、上报前/后检查 `is_current()`；过期代返回中文 skip overview（不含旧本机行），跳过 `report_snapshot` 与远端 collect；未开启/忙碌/无效分支同样在过期时走统一 skip。
+  4. `device_status.py` 新增独立 `PUBLISH_STALE`（不复用 `DEVICE_STALE`）与 `PUBLISH_STALE_MESSAGE`；配置/快照格式校验优先，其次在 `report_snapshot` 创建 store 前检查 `is_current`，并传入 `SnapshotStore.publish(..., is_current=...)`；`publish` 取得 store 锁后立即检查（不执行 `_check_key`/`_ensure_bare`），在 fetch 后、commit 后、push 前及重试轮均复核，过期返回 stale 且不写不推；锁内复核与单次串行 push 避免旧代覆盖新代。已开始的 git push 无法撤回，若发生则在锁释放后由后续新代覆盖；规格/测试明确该边界。
+  5. 测试补齐：`RefreshGuard` 并发/幂等、factory 签名兼容、`set_overview`/取消/刷新取消 guard、无 provider/工厂异常代次、`report_snapshot`/`publish` 过期零写入零裸仓初始化、fetch/commit 后取消跳过 push、两刷新 gate 交错（B 先上报新状态、A 解除后不覆盖、head 不变、第二设备读新、UI 新结果、调用次数）、取消与主窗口关闭慢刷新不写旧快照且延迟关闭无 QThread 告警、disabled/invalid 过期代。
+- 第 7 条审查结论（fetch 后重读本地状态，采纳并细化）：
+  1. `measure_repo(fetch=True)` 在 `relay.fetch` 成功后重新 `relay.inspect(path)` 读取 HEAD/当前分支/remote/target/url，并重新 `_dirty_count(path)`；之后所有计算、`_ahead_behind(path, after.head, upstream)`、diverged `merge-base`、`repo_key`/`branch`/dirty/summary/reason 均使用 after 与 after_dirty，不再使用 fetch 前的 `repo.head`/`dirty`。
+  2. 身份四字段（`branch/remote/target/url`）显式比较：任一变化时 upstream 可能对应旧分支/远端，返回 `STATUS_UNKNOWN`、使用 after 的最新 `repo_key`/`branch`/`after_dirty`，`ahead/behind/diverged/conflict` 归零并带中文原因；`HEAD` 变化（新提交/amend/reset/unborn）但身份四字段未变时，不一律 unknown，用 after.head 与已有 upstream 重算（ahead/diverged/behind/synced）。
+  3. fetch 后重读遇 `MergeConflict` 返回 `STATUS_CONFLICT`（`conflict=True`、最新 dirty、中文原因）；遇 `MergePending` 返回 `STATUS_UNKNOWN` 并保留「合并待提交，请核对后执行 git merge --continue」；遇其他 `Stop`/`OSError` 返回 `STATUS_UNKNOWN` 保留中文诊断（当前分支/远端用 `_local_identity_info` 取最新，dirty 尽力重读）。fetch 失败分支保持 unknown，并重读最新身份/dirty；`verified_at` 仍用起始尝试时间偏保守；`after inspect → after_dirty → _ahead_behind` 非原子残余窗口记录在规格中（不再退回 fetch 前值）。
+  4. 与忽略过滤（§13）、多副本聚合、RefreshGuard 上报保护无冲突；`record_repo_calls` 额外 inspect 调用不影响其成员断言，§13.4 中“正常仓两次 inspect”描述由本节更新（实现为 fetch 前后各一次 inspect + 可能 dirty 重读）。
+  5. 测试补齐：可控 gate 包装 `relay.fetch`：修改已跟踪文件→`dirty=True/dirty_count=1` 非 synced；创建本地提交→`STATUS_AHEAD`/`ahead=1`；切换分支/改 remote/改 target→unknown、最新 branch/repo_key、旧 ahead/behind 不残留；冲突/MergePending/index.lock→对应状态与中文原因；fetch 失败后本地变化仍 unknown；无变化→synced；本地提交+远端前进→diverged；report_snapshot/第二设备读取中变化仓库不为 synced、其他仓库仍 synced。
+- 冲突处理：无无法安全判断的阻塞冲突；历史段落中旧 provider 流程/取消仅忽略 UI/关闭等待等描述由 §14.5 起的新实现取代，本次同步更新 §2.1/§3.3/§3.4/§4/§5/§6/§7 的现行契约。
+- 文件边界：仅 `app.py`、`device_status.py`、`device_ui.py`、相关测试与本规格；不改 README/docs/版本/打包/其他规格，不碰 PR #13/main，不构建、不打 tag、不发布。
+
+### 14.2 第 5/6/7 条审查复现证据（修复前，head `9883b9a`）
+
+- 第 5 条（多副本导致整份快照失效）：隔离临时裸仓 + 两个 main 分支独立克隆（repoA/repoB 同远端同分支，均 synced）测得两条状态 `repo_key` 相同、`branch=main`、`status=synced`；调用 `report_snapshot` 返回 `ok=False, state=invalid, message="设备快照设置无效：快照包含重复的仓库键与分支：remote-sha256:… / main"`；快照远端 `for-each-ref` 为空，整份设备快照（含其他仓库）均未上报。
+- 第 6 条（慢刷新旧代倒序覆盖新快照）：窗口含 repoA/repoB（两个不同远端以保证快照有效）并开启状态交换；包装 `device_status.measure_repo`，首次刷新 A 在测量 repoA 得到旧 synced 后阻塞于 gate；期间修改 repoA、repoB 工作区为 dirty；触发刷新 B，B 先完成并上报（view 显示两行 dirty，`report_snapshot` 调用 1 次成功）；释放 A 后 A 又调用 `report_snapshot` 1 次（累计 2 次成功），最终快照 repoA 回退为旧 `synced/dirty=false`、repoB 为 `dirty`，快照远端 head 发生倒序变更（本应保持 B 的新快照）。
+- 第 7 条（fetch 后未重读本地状态）：包装 `relay.fetch` 为可控 gate（先执行真实本地 fetch，再等待 gate），在 gate 期间分别修改已跟踪文件、创建本地提交、切换新分支；修复前三种场景 `measure_repo()` 全部返回 `status=synced, dirty=False, dirty_count=0, ahead=0, branch=main, summary="与远端一致，本地干净"`，确认可能发布错误的已同步状态。
+
+### 14.3 实现摘要
+
+- `device_status.py`：
+  - 新增 `PUBLISH_STALE = "stale_refresh"`、`PUBLISH_STALE_MESSAGE = "刷新已过期或已取消，已跳过旧快照上报（未写入旧状态）"`、`MULTI_COPY_SUMMARY = "同仓库同分支存在多个本地副本且状态不一致，状态未知"`。
+  - `DeviceSnapshot.from_states` 按 `(repo_key, branch)` 分组并保持首次顺序：单条保持原规范化；多条副本签名 `(status, dirty, dirty_count, ahead, behind, diverged, conflict)` 全一致时去重单条，`summary` 由规范状态重建（不取首次 `state.summary`），`verified_at` 按 `parse_utc` 取 UTC 最早值；不一致时聚合为 `STATUS_UNKNOWN`、flags/counts 全零、固定 `MULTI_COPY_SUMMARY`，`verified_at` 同样取 UTC 最早值。读取端 `from_dict` 仍拒绝重复 `key+branch`；`snapshot_summary` 仅对 `unknown` 且 flags/counts 全零且 `summary == MULTI_COPY_SUMMARY` 保留固定提示，`_repo_state_from_snapshot_dict` 按此重建 summary，任意文本/路径回落「状态未知」。
+  - `SnapshotStore.publish(..., *, is_current=None)`：取得 store 锁后立即检查（早于 `_check_key`/`_ensure_bare`），并在每轮 fetch 前/后、commit 后、push 前复核；过期返回 `PUBLISH_STALE` 且不写不推。`report_snapshot(..., is_current=None)` 在未开启/配置/快照格式校验之后、创建 store 之前检查 `is_current`；默认 `None` 兼容既有调用与行为。
+  - `measure_repo(fetch=True)`：fetch 成功后重新 `relay.inspect(path)` 并重新 `_dirty_count(path)`；之后所有计算与字段使用 `after`/`after_dirty`。`branch/remote/target/url` 任一变化（或 fetch 后重读失败）返回 `STATUS_UNKNOWN`，使用最新身份/分支/计数、旧 ahead/behind/diverged/conflict 归零并带中文原因；HEAD 或工作区变化但身份未变时用 fetch 后最新状态重算（修改已跟踪文件→dirty、创建本地提交→ahead、本地提交+远端前进→diverged、无变化→synced）；fetch 后重读遇 `MergeConflict`→`conflict`、`MergePending`→`unknown`+「合并待提交」、其他 `Stop`/`OSError`→`unknown`+中文诊断；fetch 失败保持 `unknown` 并重读最新身份/dirty。
+- `device_ui.py`：新增线程安全 `RefreshGuard(token)`（`cancel()` 幂等、`is_current()` 加锁读取）；`DeviceStatusView.refresh()` 统一先推进令牌并取消旧 guard，再创建新 guard；无 provider / 工厂异常 / provider 为 None 时取消新 guard；`cancel_refresh()`、`set_overview()`、视图/对话框关闭与主窗口关闭均取消 guard；`_create_provider` 仅在 `provider_factory` 签名可接收关键字 `guard` 或 `**kwargs` 时传 `guard=`，无参/仅位置/签名探测失败回退无参调用。
+- `app.py`：`_device_provider_factory(self, guard=None)` 捕获 guard 并提供 `is_current()` 与中文 skip overview；provider 入口、paths/extras 每仓前、measure 后、上报前/后检查；过期代跳过 `report_snapshot` 与远端 collect，未开启/忙碌/无效分支同样在过期时返回中文 skip overview；`report_snapshot` 返回 `PUBLISH_STALE` 时同样中断后续 collect。
+- 规格与历史标注：更新 §2.1、§3.3、§3.4、§4、§5、§6 现行契约（§7 测试项补充见下）；§10.2、§11.2、§12、§13 顶部加注由 §12/§14 修订取代旧描述。
+
+### 14.4 新增/扩展测试
+
+- `test_device_status.py`：
+  - `test_duplicate_repo_branch_consistent_clones_aggregate_snapshot`：两个同远端同分支 synced 克隆 + 其他仓库生成单条聚合快照且不 invalid；混合偏移 `verified_at` 取 UTC 最早；一致多副本 summary 由状态重建；不同 branch 不聚合；生成端不抛重复错而读取端 `from_dict` 重复仍拒绝；发布成功、原始 JSON 无路径/副本名/文件内容、其他仓库保留、本机 overview 保留两行副本、第二设备读到聚合 synced 行。
+  - `test_duplicate_repo_branch_inconsistent_clones_aggregate_unknown`：一脏一净副本聚合为 `unknown`、flags/counts 全零、固定 `MULTI_COPY_SUMMARY`；任意文本/非零 flags 的未知 summary 回落「状态未知」；合法多副本摘要 roundtrip 保留；发布成功且其他仓库正常、本机保留两行、第二设备读到 unknown 与中文不一致提示、不显示已同步。
+  - `test_report_snapshot_and_publish_skip_when_not_current`：`is_current=False` 的 `report_snapshot` 返回 `PUBLISH_STALE`、零写入、不创建 store；首次检查通过锁内复核失败时不执行任何 Git 操作；`publish` 在 fetch 后/commit-tree 后取消均跳过 push、远端 refs 为空。
+  - `test_measure_repo_rechecks_state_after_fetch`：可控 gate 包装 fetch 覆盖无变化→synced、编辑已跟踪文件→dirty/dirty_count=1、本地提交→ahead=1、切换分支/修改 origin URL→unknown（最新 branch/repo_key、旧 ahead/behind 归零、不泄露路径）、冲突→conflict、MergePending→unknown+「合并待提交」、index.lock→unknown+中文诊断、fetch 失败期间修改→unknown 且 dirty 最新、本地提交+远端前进→diverged；`report_snapshot` 与第二设备读取中变化仓库为 dirty（非 synced），另一仓库仍 synced。
+- `test_device_ui.py`：
+  - `test_refresh_guard_and_factory_guard_contract`：`RefreshGuard` 取消幂等与并发读取；新刷新取消旧 guard、`set_overview`/`cancel_refresh` 取消 guard；支持 `guard` 关键字工厂、`**kwargs` 工厂收到 guard、仅位置参数工厂不传、无参工厂与签名探测失败回退无参；工厂异常取消新 guard；无 provider 时 refresh 推进令牌返回 0。
+- `test_device_integration.py`：
+  - `test_duplicate_clones_and_external_clone_keep_local_rows_and_aggregate_snapshot`：根目录克隆 + 外部目录克隆同远端同分支；本机总览保留两行与路径；快照聚合单条 synced 且无路径/名称；第二设备读到聚合行；一个副本变脏后总览仍两行、快照聚合 unknown + `MULTI_COPY_SUMMARY`。
+  - `test_slow_refresh_interleaving_does_not_overwrite_newer_snapshot`：A 测到旧状态后 gate 阻塞，文件变更后 B 刷新先上报新 dirty 快照（report 1 次、head 变化）；释放 A 后 `report_snapshot` 仍仅 1 次、快照 head 不变、最终快照两仓均 dirty、第二设备读到新状态、UI 保持 B 新结果。
+  - `test_cancel_and_close_slow_refresh_skip_stale_snapshot_write`：`cancel_refresh()` 后释放慢刷新，`report_snapshot` 零调用、快照 head 不变；主窗口关闭期间慢刷新被取消并延迟关闭（保留 `_close_pending` 与运行线程），释放后主窗口与对话框安全关闭、零上报、head 不变、无 QThread 告警。
+  - `test_stale_guard_provider_returns_skip_without_measure_or_report`：直接以失效 guard 构造 provider，不测量工作区/仓库、不 fetch、不上报，返回无本机行的中文 skip overview。
+
+### 14.5 验证结果（macOS 26.3 arm64，Python 3.10.20，Git 2.50.1，PySide6 6.10.3）
+
+- `~/.venvs/reporelay/bin/python -m py_compile *.py tools/scan_bench.py`：通过。
+- `git -c core.whitespace=cr-at-eol diff --check`：通过。
+- 定向：新增核心测试 4 项全部通过（3.940 s）；`test_refresh_guard_and_factory_guard_contract` 通过（0.178 s）；新增 4 项集成测试全部通过（3.404 s）。
+- 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 224 项，223 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 220.822 s，OK；正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`，日志无 `QThread: Destroyed` 告警；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能、第 1-4 条与第 5/6/7 条审查回归，未弱化既有断言。
+- 范围边界：仅修改 `app.py`、`device_status.py`、`device_ui.py`、`test_device_status.py`、`test_device_ui.py`、`test_device_integration.py` 与本规格；未改 README.md、docs/开发状态.md、docs/开发记录.md、version.py、CONTEXT.md、relay.py、large_files.py、tools/scan_bench.py、scheduled_sync.py、updater.py、build_win.py、.github/workflows/release.yml 及其他规格；未碰 PR #13（保持 `cf6597a`）/main，未合并、未批准、未打 tag、未发布；文档收尾留给后续 Copilot worker，真实在线/实机由独立盲验 worker 负责。
+- 残余边界：`measure_repo` 的 fetch 后 `inspect → dirty → _ahead_behind` 非原子，期间再次变化仍存在极小竞态窗口（使用 fetch 后最新值，不退回 fetch 前值）；已开始的 `git push` 无法撤回，若取消发生在最后一次检查与 push 之间可能完成该次旧推送，但锁内后续新代或重试可覆盖，测试覆盖取消在 fetch/commit 后及 app 测量后拦截路径。

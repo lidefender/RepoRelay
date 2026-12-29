@@ -1,6 +1,8 @@
 """RepoRelay · 多设备同步状态总览界面（可独立集成到主窗口）。"""
 from __future__ import annotations
 
+import inspect
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -22,6 +24,23 @@ def _plain(text, name="hint", *, wrap=True):
     label.setObjectName(name)
     label.setWordWrap(wrap)
     return label
+
+
+class RefreshGuard:
+    """单次刷新代次的线程安全有效标记；新刷新、取消或关闭会使旧代失效。"""
+
+    def __init__(self, token):
+        self.token = token
+        self._lock = threading.Lock()
+        self._active = True
+
+    def cancel(self):
+        with self._lock:
+            self._active = False
+
+    def is_current(self):
+        with self._lock:
+            return self._active
 
 
 class _OverviewWorker(QThread):
@@ -68,6 +87,7 @@ class DeviceStatusView(QWidget):
         self._token = 0
         self._pending_token = 0
         self._workers = set()
+        self._guard = None
         self._closing = False
         self._close_pending = False
         self.last_error = ""
@@ -148,21 +168,50 @@ class DeviceStatusView(QWidget):
         """当前筛选后可见的状态行列表。"""
         return list(self._visible_rows)
 
+    def _cancel_guard(self):
+        guard = self._guard
+        self._guard = None
+        if guard is not None:
+            guard.cancel()
+
+    def _create_provider(self, guard):
+        factory = self.provider_factory
+        try:
+            signature = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return factory()
+        accepts_guard = False
+        for parameter in signature.parameters.values():
+            if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+                accepts_guard = True
+                break
+            if (parameter.name == "guard"
+                    and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                           inspect.Parameter.KEYWORD_ONLY)):
+                accepts_guard = True
+                break
+        return factory(guard=guard) if accepts_guard else factory()
+
     def refresh(self):
         """后台刷新；返回本次刷新令牌（供测试/集成判断旧结果）。"""
         if self._closing:
             return 0
+        self._token += 1
+        token = self._token
+        self._cancel_guard()
         if self.provider is None and self.provider_factory is None:
+            self._pending_token = 0
+            self.refresh_button.setText("刷新")
             self.last_error = "尚未配置设备状态数据源"
             self.banner.setText("尚未配置设备状态数据源，无法刷新")
             return 0
-        self._token += 1
-        token = self._token
+        guard = RefreshGuard(token)
         provider = self.provider
         if self.provider_factory is not None:
             try:
-                provider = self.provider_factory()
+                provider = self._create_provider(guard)
             except Exception as exc:
+                guard.cancel()
                 self._pending_token = 0
                 self.refresh_button.setText("刷新")
                 self.last_error = redact(exc)
@@ -170,11 +219,13 @@ class DeviceStatusView(QWidget):
                 self.summary_label.setText("刷新失败，未更新设备状态")
                 return token
         if provider is None:
+            guard.cancel()
             self._pending_token = 0
             self.refresh_button.setText("刷新")
             self.last_error = "尚未配置设备状态数据源"
             self.banner.setText("尚未配置设备状态数据源，无法刷新")
             return token
+        self._guard = guard
         self._pending_token = token
         self.refresh_button.setText("刷新中…")
         worker = _OverviewWorker(token, provider)
@@ -186,6 +237,7 @@ class DeviceStatusView(QWidget):
 
     def cancel_refresh(self):
         """使在途刷新结果失效（不阻塞等待线程结束）。"""
+        self._cancel_guard()
         self._token += 1
         self._pending_token = 0
         self.refresh_button.setText("刷新")
@@ -207,6 +259,7 @@ class DeviceStatusView(QWidget):
 
     def set_overview(self, overview):
         """直接从核心接口注入总览（不触网、不调用 provider）。"""
+        self._cancel_guard()
         self._token += 1
         self._pending_token = 0
         self.refresh_button.setText("刷新")

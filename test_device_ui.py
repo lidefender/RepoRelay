@@ -757,6 +757,107 @@ class DeviceStatusUiTests(unittest.TestCase):
         self.assertFalse(stored["enabled"])
         self.assertEqual(stored["device_id"], "")
 
+    def test_refresh_guard_and_factory_guard_contract(self):
+        guard = device_ui.RefreshGuard(7)
+        self.assertEqual(guard.token, 7)
+        self.assertTrue(guard.is_current())
+        results = []
+        start = threading.Event()
+
+        def reader():
+            start.wait(2)
+            results.append(guard.is_current())
+
+        threads = [threading.Thread(target=reader) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        guard.cancel()
+        guard.cancel()
+        start.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(result is False for result in results))
+        self.assertFalse(guard.is_current())
+
+        overview = self.make_overview()
+        guards = []
+
+        def factory(guard=None):
+            guards.append(guard)
+            return lambda: overview
+
+        view = self.track(device_ui.DeviceStatusView(provider_factory=factory))
+        view.refresh()
+        self.wait_idle(view)
+        self.assertEqual(len(guards), 1)
+        self.assertIsInstance(guards[0], device_ui.RefreshGuard)
+        self.assertTrue(guards[0].is_current())
+        view.refresh()
+        self.wait_idle(view)
+        self.assertEqual(len(guards), 2)
+        self.assertFalse(guards[0].is_current())
+        self.assertTrue(guards[1].is_current())
+        view.set_overview(overview)
+        self.assertFalse(guards[1].is_current())
+
+        kwargs_guards = []
+
+        def kwargs_factory(**kwargs):
+            kwargs_guards.append(kwargs.get("guard"))
+            return lambda: overview
+
+        view2 = self.track(device_ui.DeviceStatusView(provider_factory=kwargs_factory))
+        view2.refresh()
+        self.wait_idle(view2)
+        self.assertEqual(len(kwargs_guards), 1)
+        self.assertIsInstance(kwargs_guards[0], device_ui.RefreshGuard)
+        view2.cancel_refresh()
+        self.assertFalse(kwargs_guards[0].is_current())
+
+        pos_seen = []
+
+        def posonly_factory(guard="default", /):
+            pos_seen.append(guard)
+            return lambda: overview
+
+        view3 = self.track(device_ui.DeviceStatusView(provider_factory=posonly_factory))
+        view3.refresh()
+        self.wait_idle(view3)
+        self.assertEqual(pos_seen, ["default"])
+
+        plain_calls = []
+
+        def plain_factory():
+            plain_calls.append(1)
+            return lambda: overview
+
+        view4 = self.track(device_ui.DeviceStatusView(provider_factory=plain_factory))
+        view4.refresh()
+        self.wait_idle(view4)
+        self.assertEqual(plain_calls, [1])
+        with patch("device_ui.inspect.signature", side_effect=TypeError("no signature")):
+            view5 = self.track(device_ui.DeviceStatusView(provider_factory=plain_factory))
+            view5.refresh()
+            self.wait_idle(view5)
+        self.assertEqual(plain_calls, [1, 1])
+
+        bare = self.track(device_ui.DeviceStatusView())
+        token_before = bare._token
+        self.assertEqual(bare.refresh(), 0)
+        self.assertEqual(bare._token, token_before + 1)
+        self.assertFalse(bare.is_loading)
+        broken_guards = []
+
+        def broken_factory(guard=None):
+            broken_guards.append(guard)
+            raise RuntimeError("模拟工厂失败")
+
+        broken = self.track(device_ui.DeviceStatusView(provider_factory=broken_factory))
+        broken.refresh()
+        self.assertEqual(len(broken_guards), 1)
+        self.assertFalse(broken_guards[0].is_current())
+
 
 if __name__ == "__main__":
     unittest.main()

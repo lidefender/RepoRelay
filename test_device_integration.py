@@ -1192,6 +1192,254 @@ class DeviceIntegrationTests(unittest.TestCase):
                 self.assertEqual((row.source, row.status),
                                  (ds.SOURCE_LIVE, ds.STATUS_SYNCED))
 
+    def test_duplicate_clones_and_external_clone_keep_local_rows_and_aggregate_snapshot(self):
+        case = self.base / "dup-clones"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        repo_a, remote = self.clone_repo(case, root, "仓库A")
+        external_dir = case / "外部" / "组"
+        external_dir.mkdir(parents=True)
+        repo_b = external_dir / "仓库B"
+        run(case, "clone", str(remote), str(repo_b))
+        run(repo_b, "config", "user.name", "测试")
+        run(repo_b, "config", "user.email", "test@example.invalid")
+        snap = case / "snapshots.git"
+        run(case, "init", "--bare", "-b", "main", snap.name)
+        store_dir = case / "device-store"
+        settings = QSettings(str(case / "window.ini"), QSettings.IniFormat)
+        settings.setValue(
+            "extra_v1/" + app.hashlib.sha256(str(root.resolve()).encode()).hexdigest(),
+            json.dumps([str(external_dir.resolve())]))
+        w = app.Window(str(root), settings, check_updates=False,
+                       device_store_dir=store_dir)
+        w.show()
+        self.windows.append(w)
+        self.wait_window(w)
+        self.assertIn(repo_a, w.rows)
+        self.assertIn(repo_b, w.rows)
+        self.save_device_settings(
+            settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id="dupdevice0000001")
+        w.open_device_status()
+        self.wait_view(w)
+        view = w.device_dialog.view
+        local_rows = [r for r in view.visible_rows() if r.is_local]
+        self.assertEqual(len(local_rows), 2)
+        self.assertEqual({r.repo_path for r in local_rows}, {repo_a, repo_b})
+        self.assertTrue(all(r.status == ds.STATUS_SYNCED and r.source == ds.SOURCE_LIVE
+                            for r in local_rows))
+        blob = run(snap, "show", "main:devices/dupdevice0000001.json")
+        payload = json.loads(blob)
+        self.assertEqual(len(payload["repos"]), 1)
+        self.assertEqual(payload["repos"][0]["status"], ds.STATUS_SYNCED)
+        for forbidden in (str(case), str(repo_a), str(repo_b), "仓库A", "仓库B"):
+            self.assertNotIn(forbidden, blob)
+        other_settings = ds.DeviceSettings(
+            enabled=True, remote=str(snap), branch="main", directory="devices",
+            device_id="seconddevice0001", device_name="另一台", expiry_seconds=3600)
+        overview = ds.collect_overview(
+            other_settings, [], workdir=case / "other-store",
+            protected_remotes=[str(remote)], protected_paths=[root, external_dir])
+        reported = [r for r in overview.rows if r.source == ds.SOURCE_REPORTED]
+        self.assertEqual(len(reported), 1)
+        self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+        (repo_a / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        view.refresh_button.click()
+        self.wait_view(w)
+        local_rows = [r for r in view.visible_rows() if r.is_local]
+        self.assertEqual(len(local_rows), 2)
+        self.assertEqual({r.repo_path: r.status for r in local_rows},
+                         {repo_a: ds.STATUS_DIRTY, repo_b: ds.STATUS_SYNCED})
+        payload = json.loads(run(snap, "show", "main:devices/dupdevice0000001.json"))
+        self.assertEqual(len(payload["repos"]), 1)
+        self.assertEqual(payload["repos"][0]["status"], ds.STATUS_UNKNOWN)
+        self.assertEqual(payload["repos"][0]["summary"], ds.MULTI_COPY_SUMMARY)
+
+    def test_slow_refresh_interleaving_does_not_overwrite_newer_snapshot(self):
+        case = self.base / "interleave"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        repo_a, _ = self.clone_repo(case, root, "repoA")
+        repo_b, _ = self.clone_repo(case, root, "repoB")
+        snap = case / "snapshots.git"
+        run(case, "init", "--bare", "-b", "main", snap.name)
+        store_dir = case / "device-store"
+        w, settings = self.make_window(root, "interleave", store_dir=store_dir)
+        self.save_device_settings(
+            settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id="refreshdevice001")
+        w.open_device_status()
+        self.wait_view(w)
+        view = w.device_dialog.view
+        device_file = "devices/refreshdevice001.json"
+        initial_head = run(snap, "rev-parse", "main")
+        orig_measure = ds.measure_repo
+        orig_report = ds.report_snapshot
+        lock = threading.Lock()
+        calls = {"measure_a": 0, "report": []}
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def slow_measure(path, key="", **kwargs):
+            state = orig_measure(path, key, **kwargs)
+            if Path(path).resolve() == repo_a.resolve():
+                with lock:
+                    calls["measure_a"] += 1
+                    number = calls["measure_a"]
+                if number == 1:
+                    entered.set()
+                    gate.wait(10)
+            return state
+
+        def track_report(*args, **kwargs):
+            result = orig_report(*args, **kwargs)
+            with lock:
+                calls["report"].append(result)
+            return result
+
+        ds.measure_repo = slow_measure
+        ds.report_snapshot = track_report
+        try:
+            view.refresh_button.click()
+            self.assertTrue(entered.wait(5))
+            (repo_a / "new.txt").write_text("dirty\n", encoding="utf-8")
+            (repo_b / "new.txt").write_text("dirty\n", encoding="utf-8")
+            view.refresh_button.click()
+            self.until(lambda: view.overview is not None and not view.is_loading
+                       and all(r.status == ds.STATUS_DIRTY
+                               for r in view.overview.rows if r.is_local))
+            self.until(lambda: len(calls["report"]) == 1)
+            self.assertTrue(view.has_pending_workers)
+            self.assertFalse(gate.is_set())
+            head_after_b = run(snap, "rev-parse", "main")
+            self.assertNotEqual(head_after_b, initial_head)
+            gate.set()
+            self.wait_view(w)
+        finally:
+            gate.set()
+            ds.measure_repo = orig_measure
+            ds.report_snapshot = orig_report
+        self.assertEqual(len(calls["report"]), 1)
+        self.assertTrue(calls["report"][0].ok)
+        self.assertEqual(run(snap, "rev-parse", "main"), head_after_b)
+        payload = json.loads(run(snap, "show", f"main:{device_file}"))
+        self.assertEqual(len(payload["repos"]), 2)
+        self.assertTrue(all(row["status"] == ds.STATUS_DIRTY for row in payload["repos"]))
+        self.assertTrue(all(row["dirty"] and row["dirty_count"] == 1
+                            for row in payload["repos"]))
+        other_settings = ds.DeviceSettings(
+            enabled=True, remote=str(snap), branch="main", directory="devices",
+            device_id="readerdevice0001", device_name="读取方", expiry_seconds=3600)
+        overview = ds.collect_overview(
+            other_settings, [], workdir=case / "reader-store",
+            protected_remotes=[str(case / "repoA.git"), str(case / "repoB.git")],
+            protected_paths=[root])
+        reported = [r for r in overview.rows if r.source == ds.SOURCE_REPORTED]
+        self.assertEqual(len(reported), 2)
+        self.assertTrue(all(r.status == ds.STATUS_DIRTY for r in reported))
+        local_rows = [r for r in view.visible_rows() if r.is_local]
+        self.assertEqual({r.status for r in local_rows}, {ds.STATUS_DIRTY})
+
+    def test_cancel_and_close_slow_refresh_skip_stale_snapshot_write(self):
+        case = self.base / "cancel-close"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        repo, _ = self.clone_repo(case, root, "repoA")
+        snap = case / "snapshots.git"
+        run(case, "init", "--bare", "-b", "main", snap.name)
+        store_dir = case / "device-store"
+        w, settings = self.make_window(root, "cancel-close", store_dir=store_dir)
+        self.save_device_settings(
+            settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id="canceldevice001")
+        w.open_device_status()
+        self.wait_view(w)
+        view = w.device_dialog.view
+        initial_head = run(snap, "rev-parse", "main")
+        orig_measure = ds.measure_repo
+        orig_report = ds.report_snapshot
+        reports = []
+        state = {"gate": None, "entered": None}
+
+        def slow_measure(path, key="", **kwargs):
+            result = orig_measure(path, key, **kwargs)
+            if Path(path).resolve() == repo.resolve():
+                gate = state["gate"]
+                entered = state["entered"]
+                if gate is not None and not gate.is_set():
+                    entered.set()
+                    gate.wait(10)
+            return result
+
+        def track_report(*args, **kwargs):
+            result = orig_report(*args, **kwargs)
+            reports.append(result)
+            return result
+
+        ds.measure_repo = slow_measure
+        ds.report_snapshot = track_report
+        try:
+            state["gate"] = threading.Event()
+            state["entered"] = threading.Event()
+            view.refresh_button.click()
+            self.assertTrue(state["entered"].wait(5))
+            view.cancel_refresh()
+            self.assertFalse(view.is_loading)
+            (repo / "edited1.txt").write_text("x\n", encoding="utf-8")
+            state["gate"].set()
+            self.wait_view(w)
+            self.assertEqual(reports, [])
+            self.assertEqual(run(snap, "rev-parse", "main"), initial_head)
+
+            state["gate"] = threading.Event()
+            state["entered"] = threading.Event()
+            view.refresh_button.click()
+            self.assertTrue(state["entered"].wait(5))
+            w.close()
+            self.assertTrue(w.isVisible())
+            self.assertTrue(view.has_pending_workers)
+            self.assertTrue(w.device_dialog._close_pending)
+            state["gate"].set()
+            self.until(lambda: not w.isVisible() and not view.has_pending_workers)
+        finally:
+            if state["gate"] is not None:
+                state["gate"].set()
+            ds.measure_repo = orig_measure
+            ds.report_snapshot = orig_report
+        self.assertEqual(reports, [])
+        self.assertEqual(run(snap, "rev-parse", "main"), initial_head)
+
+    def test_stale_guard_provider_returns_skip_without_measure_or_report(self):
+        case = self.base / "stale-guard"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        self.clone_repo(case, root, "repoA")
+        snap = case / "snapshots.git"
+        run(case, "init", "--bare", "-b", "main", snap.name)
+        store_dir = case / "device-store"
+        w, settings = self.make_window(root, "stale-guard", store_dir=store_dir)
+        self.save_device_settings(
+            settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id="staledevice00001")
+
+        class StaleGuard:
+            def is_current(self):
+                return False
+
+        provider = w._device_provider_factory(guard=StaleGuard())
+        with patch.object(ds, "measure_workspace",
+                          side_effect=AssertionError("过期代不应测量工作区")), \
+                patch.object(ds, "measure_repo",
+                             side_effect=AssertionError("过期代不应测量仓库")), \
+                patch.object(ds, "report_snapshot",
+                             side_effect=AssertionError("过期代不应上报快照")), \
+                patch.object(relay, "fetch",
+                             side_effect=AssertionError("过期代不应访问远端")):
+            overview = provider()
+        self.assertEqual(overview.rows, ())
+        self.assertIn(ds.PUBLISH_STALE_MESSAGE, overview.message)
+        self.assertEqual(overview.state, ds.DEVICE_UNKNOWN)
+
 
 if __name__ == "__main__":
     unittest.main()
