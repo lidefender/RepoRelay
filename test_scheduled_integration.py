@@ -1357,3 +1357,483 @@ class ScheduledEndToEndTests(BaseCase):
         self.assertEqual(run(self.base, "ls-remote", str(r_b), "refs/heads/main").split()[0], b_head)
         self.assertEqual(w.batch_result.mode, "sync")
         self.assertEqual(w.batch_result.items[0].category, "成功")
+
+    def test_catalog_mismatch_ready_scope_skips_default_and_auto_snapshot(self):
+        import catalog
+        root = self.make_workspace("catalog-mismatch")
+        repo, remote = self.init_repo(root, "p1")
+        ahead_head = self.write_commit(repo, "ahead.txt", "ahead\n")
+        remote_before = run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0]
+        (root / catalog.FILENAME).write_text(
+            json.dumps({"owner": {"repositories": {"p1": "https://github.com/owner/p1"}}}),
+            encoding="utf-8")
+        w = self.make_window(root)
+        self.assertIn(repo, w.rows)
+        self.assertNotIn(repo, w.repos)
+        self.assertIn("需要核对", w.table.item(w.rows[repo], 4).text())
+        scope = w._scheduled_scope_for(w.root)
+        self.assertNotIn("p1", scope.workspace_repos)
+
+        plan = ss.new_plan(root, ["p1"], "main", plan_id="catalog-plan",
+                           schedule_kind="interval", interval_minutes=1)
+        w.scheduled_engine.add_plan(plan)
+        w.scheduled_engine.enable("catalog-plan", now=self.clock.now())
+        self.clock.set(w.scheduled_engine.get("catalog-plan").next_run_at)
+        w._scheduled_tick()
+        self.wait_tick(w)
+        self.assertIsNotNone(w.batch_result)
+        self.assertEqual(w.batch_result.items[0].category, "跳过")
+        self.assertIn("就绪仓库列表", w.batch_result.items[0].reason)
+        self.assertEqual(run(repo, "rev-parse", "HEAD"), ahead_head)
+        self.assertEqual(run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0],
+                         remote_before)
+
+        (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        w.scheduled_engine.disable("catalog-plan")
+        auto_plan = ss.new_plan(root, ["p1"], "main", plan_id="catalog-auto",
+                                schedule_kind="interval", interval_minutes=1, auto_snapshot=True)
+        w.scheduled_engine.add_plan(auto_plan)
+        w.scheduled_engine.enable("catalog-auto", now=self.clock.now(),
+                                  acknowledge_auto_snapshot=True)
+        self.clock.set(w.scheduled_engine.get("catalog-auto").next_run_at)
+        w._scheduled_tick()
+        self.wait_tick(w)
+        raw = {item.repo_key: item for item in w.scheduled_last_batch.items}
+        self.assertEqual(raw["p1"].category, "跳过")
+        self.assertIn("就绪仓库列表", raw["p1"].reason)
+        self.assertEqual(run(repo, "rev-parse", "HEAD"), ahead_head)
+        self.assertEqual(run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0],
+                         remote_before)
+        self.assertNotIn("dirty.txt", run(repo, "ls-tree", "--name-only", "HEAD"))
+        self.assertTrue((repo / "dirty.txt").exists())
+
+    def test_scheduled_refresh_updates_repo_cache_for_manual_followup(self):
+        root = self.make_workspace("refresh-ff")
+        repo, remote = self.init_repo(root, "p1")
+        other = self.clone_repo(remote, "ff-other")
+        new_head = self.write_commit(other, "remote.txt", "remote\n")
+        run(other, "push", "origin", "HEAD:refs/heads/main")
+        other_repo, other_remote = self.init_repo(root, "other")
+        w = self.make_window(root)
+        old_cached = w.repos[repo].head
+        self.assertNotEqual(old_cached, new_head)
+        other_cached = w.repos[other_repo]
+        selected_before = list(w.selected())
+        rows_before = dict(w.rows)
+        plan = ss.new_plan(root, ["p1"], "main", plan_id="refresh-ff",
+                           schedule_kind="daily", daily_time="09:00")
+        w.scheduled_engine.add_plan(plan)
+        w.scheduled_engine.enable("refresh-ff", now=self.clock.now())
+        self.clock.set(w.scheduled_engine.get("refresh-ff").next_run_at)
+        w._scheduled_tick()
+        self.wait_tick(w)
+        self.assertEqual(run(repo, "rev-parse", "HEAD"), new_head)
+        batch = w.batch_result
+        self.assertEqual(batch.items[0].category, "成功")
+        self.assertEqual(w.scheduled_last_batch.items[0].action, ss.ACTION_FAST_FORWARD)
+        self.assertEqual(w.repos[repo].head, new_head)
+        self.assertIs(w.repos[other_repo], other_cached)
+        self.assertEqual(w.selected(), selected_before)
+        self.assertEqual(w.rows, rows_before)
+        self.assertIs(w.batch_result, batch)
+        self.assertEqual(w.result_center.batch, batch)
+        preview_plan = relay.preview(
+            w.repos[repo], [*w.boundaries, *w.worktrees],
+            w.accounts.identity(repo, w.repos[repo].url))
+        self.assertEqual(preview_plan.repo.head, new_head)
+
+        # 不需要手动重扫即可再次手动预览（不会因旧 Repo 对象报“仓库已变化”）
+        w.prepare()
+        self.wait_window(w)
+        self.assertNotIn("仓库已变化", w.details.toPlainText())
+
+    def test_scheduled_refresh_after_auto_snapshot_and_safe_concurrency(self):
+        from dataclasses import replace as dc_replace
+        root = self.make_workspace("refresh-snap")
+        repo, remote = self.init_repo(root, "p1")
+        base_head = run(repo, "rev-parse", "HEAD")
+        (repo / "new-after.txt").write_text("new\n", encoding="utf-8")
+        other = self.clone_repo(remote, "after-other")
+        w = self.make_window(root)
+        plan = ss.new_plan(root, ["p1"], "main", plan_id="refresh-snap",
+                           schedule_kind="daily", daily_time="09:00", auto_snapshot=True)
+        w.scheduled_engine.add_plan(plan)
+        w.scheduled_engine.enable("refresh-snap", now=self.clock.now(),
+                                  acknowledge_auto_snapshot=True)
+        real_save = relay.save_snapshot
+
+        def save_then_advance(repo_plan, children, key, message):
+            result = real_save(repo_plan, children, key, message)
+            self.write_commit(other, "remote-after.txt", "remote\n")
+            run(other, "push", "origin", "HEAD:refs/heads/main")
+            return result
+
+        self.clock.set(w.scheduled_engine.get("refresh-snap").next_run_at)
+        with patch.object(relay, "save_snapshot", save_then_advance):
+            w._scheduled_tick()
+            self.wait_tick(w)
+        raw = w.scheduled_last_batch.items[0]
+        self.assertEqual(raw.action, ss.ACTION_SNAPSHOT_ONLY)
+        local_head = run(repo, "rev-parse", "HEAD")
+        remote_head = run(other, "rev-parse", "HEAD")
+        self.assertNotEqual(local_head, base_head)
+        self.assertEqual(w.repos[repo].head, local_head)
+        self.assertEqual(run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0],
+                         remote_head)
+        batch = w.batch_result
+        preview_plan = relay.preview_snapshot(
+            w.repos[repo], [*w.boundaries, *w.worktrees],
+            w.accounts.identity(repo, w.repos[repo].url))
+        self.assertEqual(preview_plan.repo.head, local_head)
+
+        # 定时仅快照本地提交后，手动保存快照仍可正常工作且无需重扫
+        (repo / "second.txt").write_text("second\n", encoding="utf-8")
+        with patch("app.confirm", return_value="手动快照"):
+            w.snapshot_only()
+            self.wait_window(w)
+        self.assertNotIn("仓库已变化", w.details.toPlainText())
+        self.assertIn("second.txt", run(repo, "ls-tree", "--name-only", "HEAD"))
+        current_batch = w.batch_result
+        self.assertIsNotNone(current_batch)
+        self.assertEqual(current_batch.items[0].category, "成功")
+
+        # 扫描进行中或 inspect 异常时不覆盖缓存；恢复后仅刷新受影响仓库
+        before_head = w.repos[repo].head
+        w.repos[repo] = dc_replace(w.repos[repo], head=base_head)
+        event = threading.Event()
+        w.scan_token = event
+        try:
+            w._refresh_scheduled_repos(w.scheduled_last_batch)
+            self.assertEqual(w.repos[repo].head, base_head)
+        finally:
+            w.scan_token = None
+        with patch("app.inspect", side_effect=Stop("暂不可读")):
+            w._refresh_scheduled_repos(w.scheduled_last_batch)
+        self.assertEqual(w.repos[repo].head, base_head)
+        w._refresh_scheduled_repos(w.scheduled_last_batch)
+        self.assertEqual(w.repos[repo].head, run(repo, "rev-parse", "HEAD"))
+        self.assertIs(w.batch_result, current_batch)
+        self.assertIs(w.result_center.batch, current_batch)
+
+    def test_dsh_manual_guard_blocks_tick_rejects_lease_and_releases(self):
+        import dsh_pack_ui
+        root = self.make_workspace("dsh-guard")
+        repo, remote = self.init_repo(root, "p1")
+        remote_before = run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0]
+        ahead_head = self.write_commit(repo, "ahead.txt", "ahead\n")
+        w = self.make_window(root)
+        plan = ss.new_plan(root, ["p1"], "main", plan_id="dsh-plan",
+                           schedule_kind="interval", interval_minutes=1)
+        w.scheduled_engine.add_plan(plan)
+        w.scheduled_engine.enable("dsh-plan", now=self.clock.now())
+        observed = {}
+        original_dialog = dsh_pack_ui.DshPackDialog
+
+        class FakeDialog:
+            def __init__(self, parent, worker_cls, **kwargs):
+                self.last_result = None
+                self.worker = None
+
+            def exec(self):
+                observed["depth_enter"] = w._manual_guard_depth
+                observed["flag_enter"] = w.scheduled_engine._manual_flag
+                status = w.scheduled_engine.status()
+                observed["manual_busy"] = status.manual_busy
+                observed["manual_reason"] = status.manual_reason
+                w._scheduled_tick()
+                deadline = time.monotonic() + 10
+                while (w.scheduled_tick_worker is not None
+                       or w.scheduled_engine.is_busy()) and time.monotonic() < deadline:
+                    self.gui_process()
+                observed["skip_reason"] = w.scheduled_engine.get("dsh-plan").last_skip_reason
+                observed["generation"] = w.scheduled_engine.get("dsh-plan").generation
+                observed["batch"] = w.batch_result
+                observed["depth_during"] = w._manual_guard_depth
+                observed["flag_during"] = w.scheduled_engine._manual_flag
+                return 0
+
+            def gui_process(self):
+                QApplication.processEvents()
+                time.sleep(0.002)
+
+            def deleteLater(self):
+                pass
+
+        # 将窗口时钟传入 fake dialog：使用外部 clock
+        w._dsh_pack_dialog = None
+        w.scheduled_engine.clock = self.clock
+        self.clock.set(w.scheduled_engine.get("dsh-plan").next_run_at)
+        try:
+            with patch.object(dsh_pack_ui, "DshPackDialog", FakeDialog):
+                w.open_dsh_pack()
+        finally:
+            self.clock.set(w.scheduled_engine.get("dsh-plan").next_run_at)
+        self.assertEqual(observed["depth_enter"], 1)
+        self.assertIn("DSH 配置打包与同步", observed["flag_enter"])
+        self.assertTrue(observed["manual_busy"])
+        self.assertIn("DSH 配置打包与同步", observed["manual_reason"])
+        self.assertIn("DSH 配置打包与同步", observed["skip_reason"])
+        self.assertIn("不排队", observed["skip_reason"])
+        self.assertEqual(observed["generation"], 0)
+        self.assertIsNone(observed["batch"])
+        self.assertEqual(observed["depth_during"], 1)
+        self.assertIn("DSH 配置打包与同步", observed["flag_during"])
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertFalse(w.scheduled_engine.status().manual_busy)
+        self.assertIsNone(w._dsh_pack_dialog)
+        self.assertIs(original_dialog, dsh_pack_ui.DshPackDialog)
+        self.assertEqual(run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0],
+                         remote_before)
+
+        # 守卫释放后定时同步按新槽位正常执行
+        next_due = w.scheduled_engine.get("dsh-plan").next_run_at
+        self.clock.set(next_due)
+        w._scheduled_tick()
+        self.wait_tick(w)
+        self.assertEqual(w.scheduled_engine.get("dsh-plan").generation, 1)
+        self.assertIsNotNone(w.batch_result)
+        self.assertEqual(w.batch_result.items[0].category, "成功")
+        self.assertEqual(run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0],
+                         ahead_head)
+
+        # 已有定时租约时拒绝打开 DSH 工具，中文提示且不泄漏守卫
+        warnings = []
+        constructed = []
+
+        class TrackingDialog:
+            def __init__(self, *args, **kwargs):
+                constructed.append(True)
+                raise AssertionError("租约活跃时不应构造 DSH 对话框")
+
+        lease = ss.RunLease(plan_id="dsh-plan", lease_id="lease-x", generation=1,
+                            slot_id="slot-x", trigger=ss.TRIGGER_SCHEDULED,
+                            started_at=self.clock.now())
+        w.scheduled_engine._active = lease
+        try:
+            with patch.object(dsh_pack_ui, "DshPackDialog", TrackingDialog), \
+                    patch.object(w, "warn", side_effect=lambda text: warnings.append(str(text))):
+                w.open_dsh_pack()
+        finally:
+            w.scheduled_engine._active = None
+        self.assertEqual(constructed, [])
+        self.assertTrue(any("定时同步" in text and "正在执行" in text or "任务正在执行" in text
+                            for text in warnings))
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertFalse(w.scheduled_engine.status().manual_busy)
+
+        # 对话框异常时可靠释放守卫
+        class ExplodingDialog:
+            def __init__(self, *args, **kwargs):
+                self.last_result = None
+                self.worker = None
+
+            def exec(self):
+                raise RuntimeError("模拟 DSH 对话框异常")
+
+            def deleteLater(self):
+                pass
+
+        with patch.object(dsh_pack_ui, "DshPackDialog", ExplodingDialog):
+            with self.assertRaisesRegex(RuntimeError, "模拟 DSH 对话框异常"):
+                w.open_dsh_pack()
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertIsNone(w._dsh_pack_dialog)
+        self.assertFalse(w.scheduled_engine.status().manual_busy)
+
+        # 早退路径（已有手动 worker）同样释放守卫
+        warnings.clear()
+        w.worker = object()
+        try:
+            with patch.object(w, "warn", side_effect=lambda text: warnings.append(str(text))):
+                w.open_dsh_pack()
+        finally:
+            w.worker = None
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertTrue(any("任务仍在执行" in text for text in warnings))
+
+    def test_dsh_export_worker_active_tick_skips_and_guard_releases(self):
+        import dsh_pack
+        import dsh_pack_ui
+        import test_dsh_pack
+        root = self.make_workspace("dsh-export")
+        repo, remote = self.init_repo(root, "p1")
+        ahead_head = self.write_commit(repo, "ahead.txt", "ahead\n")
+        remote_before = run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0]
+        w = self.make_window(root)
+        plan_id = "dsh-export-plan"
+        plan = ss.new_plan(root, ["p1"], "main", plan_id=plan_id,
+                           schedule_kind="interval", interval_minutes=1)
+        w.scheduled_engine.add_plan(plan)
+        w.scheduled_engine.enable(plan_id, now=self.clock.now())
+        src_dsh = self.base / "dsh-src" / ".dsh"
+        plugin_src = self.base / "dsh-plugin"
+        sync_dir = self.base / "dsh-sync"
+        test_dsh_pack.make_fixture_dsh(src_dsh, plugin_src)
+        started = threading.Event()
+        release = threading.Event()
+        observed = {}
+        original_dialog = dsh_pack_ui.DshPackDialog
+        real_export = dsh_pack.export_dsh_config
+
+        def slow_export(dsh_home, target_dir, **opts):
+            started.set()
+            release.wait(15)
+            return real_export(dsh_home, target_dir, **opts)
+
+        class ScriptedDialog(original_dialog):
+            def exec(self):
+                self._dsh_edit.setText(str(src_dsh))
+                self._sync_edit.setText(str(sync_dir))
+                self._export_btn.click()
+                deadline = time.monotonic() + 10
+                while not started.is_set() and time.monotonic() < deadline:
+                    QApplication.processEvents()
+                    time.sleep(0.005)
+                if not started.is_set():
+                    release.set()
+                    raise TimeoutError("DSH 导出 worker 未启动")
+                observed["worker_active"] = self.worker is not None
+                observed["depth_during"] = w._manual_guard_depth
+                observed["flag_during"] = w.scheduled_engine._manual_flag
+                observed["manual_reason"] = w.scheduled_engine.status().manual_reason
+                self.clock_set = w.scheduled_engine.clock
+                self.clock_set.set(w.scheduled_engine.get(plan_id).next_run_at)
+                w._scheduled_tick()
+                deadline = time.monotonic() + 10
+                while ((w.scheduled_tick_worker is not None or w.scheduled_engine.is_busy())
+                       and time.monotonic() < deadline):
+                    QApplication.processEvents()
+                    time.sleep(0.002)
+                observed["skip_reason"] = w.scheduled_engine.get(plan_id).last_skip_reason
+                observed["generation"] = w.scheduled_engine.get(plan_id).generation
+                observed["batch"] = w.batch_result
+                observed["worker_still_active"] = self.worker is not None
+                release.set()
+                deadline = time.monotonic() + 15
+                while self.worker is not None and time.monotonic() < deadline:
+                    QApplication.processEvents()
+                    time.sleep(0.002)
+                observed["last_result"] = self.last_result
+                return 0
+
+        with patch("dsh_pack.export_dsh_config", slow_export), \
+                patch.object(dsh_pack_ui, "DshPackDialog", ScriptedDialog):
+            w.open_dsh_pack()
+        self.assertEqual(observed["worker_active"], True)
+        self.assertEqual(observed["depth_during"], 1)
+        self.assertIn("DSH 配置打包与同步", observed["flag_during"])
+        self.assertIn("DSH 配置打包与同步", observed["manual_reason"])
+        self.assertIn("DSH 配置打包与同步", observed["skip_reason"])
+        self.assertIn("不排队", observed["skip_reason"])
+        self.assertEqual(observed["generation"], 0)
+        self.assertIsNone(observed["batch"])
+        self.assertTrue(observed["worker_still_active"])
+        self.assertEqual(observed["last_result"][0], "export")
+        self.assertTrue((sync_dir / ".gitignore").is_file())
+        self.assertFalse((sync_dir / "dsh" / ".credentials.yaml").exists())
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertFalse(w.scheduled_engine.status().manual_busy)
+        self.assertIsNone(w._dsh_pack_dialog)
+        self.assertEqual(run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0],
+                         remote_before)
+
+        # 导出结束/对话框关闭后守卫释放，下一槽位定时同步正常执行
+        self.clock.set(w.scheduled_engine.get(plan_id).next_run_at)
+        w._scheduled_tick()
+        self.wait_tick(w)
+        self.assertEqual(w.scheduled_engine.get(plan_id).generation, 1)
+        self.assertIsNotNone(w.batch_result)
+        self.assertEqual(w.batch_result.items[0].category, "成功")
+        self.assertEqual(run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0],
+                         ahead_head)
+
+    def test_device_refresh_mutex_and_delayed_close_timer_pause(self):
+        from types import SimpleNamespace
+        root = self.make_workspace("device-mutex")
+        repo, remote = self.init_repo(root, "p1")
+        w = self.make_window(root, tick_ms=60000)
+        plan = ss.new_plan(root, ["p1"], "main", plan_id="device-plan",
+                           schedule_kind="interval", interval_minutes=1)
+        w.scheduled_engine.add_plan(plan)
+        w.scheduled_engine.enable("device-plan", now=self.clock.now())
+        self.assertTrue(w.scheduled_tick_timer.isActive())
+        due = w.scheduled_engine.get("device-plan").next_run_at
+
+        # 设备总览刷新活跃时定时 tick 跳过并记录中文原因
+        fake_view = SimpleNamespace(is_loading=True, has_pending_workers=False)
+        w.device_dialog = SimpleNamespace(view=fake_view)
+        try:
+            self.clock.set(due)
+            w._scheduled_tick()
+            self.wait_tick(w)
+            skipped = w.scheduled_engine.get("device-plan")
+            self.assertIn("多设备状态总览正在刷新", skipped.last_skip_reason)
+            self.assertEqual(skipped.generation, 0)
+            self.assertIsNone(w.batch_result)
+        finally:
+            w.device_dialog = None
+
+        # 定时租约活跃时设备总览/设置打开被拒并中文提示
+        warnings = []
+        lease = ss.RunLease(plan_id="device-plan", lease_id="lease-d", generation=1,
+                            slot_id="slot-d", trigger=ss.TRIGGER_SCHEDULED,
+                            started_at=self.clock.now())
+        w.scheduled_engine._active = lease
+        try:
+            self.assertTrue(w._device_busy())
+            with patch.object(w, "warn", side_effect=lambda text: warnings.append(str(text))):
+                w.open_device_status()
+                w.open_device_settings()
+        finally:
+            w.scheduled_engine._active = None
+        self.assertEqual(len(warnings), 2)
+        for text in warnings:
+            self.assertIn("定时同步", text)
+            self.assertIn("正在执行", text)
+
+        # 设备延迟关闭期间暂停定时器；重新打开总览取消延迟关闭时恢复定时器
+        class FakeDialog:
+            def __init__(self):
+                self.view = SimpleNamespace(is_loading=True, has_pending_workers=True,
+                                            _closing=False)
+                self.reopen_count = 0
+
+            def close(self):
+                pass
+
+            def isVisible(self):
+                return True
+
+            def reopen(self):
+                self.reopen_count += 1
+                self.view.is_loading = False
+                self.view.has_pending_workers = False
+
+        fake = FakeDialog()
+        w.device_dialog = fake
+        w.close()
+        self.gui.processEvents()
+        self.assertTrue(w.isVisible())
+        self.assertTrue(w._close_after_device_refresh)
+        self.assertTrue(w._scheduled_timer_paused_for_close)
+        self.assertFalse(w.scheduled_tick_timer.isActive())
+        # 再次打开总览（取消延迟关闭）会清除挂起并恢复定时器
+        fake.view.is_loading = False
+        fake.view.has_pending_workers = False
+        w.device_dialog = fake
+        w.open_device_status()
+        self.gui.processEvents()
+        self.assertEqual(fake.reopen_count, 1)
+        self.assertFalse(w._close_after_device_refresh)
+        self.assertFalse(w._scheduled_timer_paused_for_close)
+        self.assertTrue(w.scheduled_tick_timer.isActive())
+        w.device_dialog = None
+        w.close()
+        self.gui.processEvents()
+        self.assertFalse(w.scheduled_tick_timer.isActive())
+        self.assertTrue(w.scheduled_engine.status().stopped)

@@ -1249,6 +1249,15 @@ class _RepoExecutor:
                 RESULT_SKIPPED, ACTION_SKIP, "仓库已被忽略，跳过定时同步",
                 "如需同步，请在「已忽略」中恢复显示并重新扫描后更新计划",
             )
+        if self.scope.workspace_repos is not None:
+            ready_keys = frozenset(self.scope.workspace_repos)
+            if self.key not in ready_keys:
+                return self.finish(
+                    RESULT_SKIPPED, ACTION_SKIP,
+                    "仓库不在当前工作区已扫描就绪仓库列表（缺失、未就绪或地址清单不匹配），已跳过定时同步",
+                    "请重新扫描当前工作区、核对地址清单或更新计划后再试；定时同步不会向未就绪仓库写入",
+                    detail_lines=[f"当前就绪仓库数：{len(ready_keys)}"],
+                )
         if relay.linked(self.path):
             return self.finish(
                 RESULT_SKIPPED, ACTION_SKIP, "仓库路径是链接或重解析点，已跳过",
@@ -2470,7 +2479,7 @@ class ScheduledSyncEngine:
             self._active = None
         return persist_error
 
-    def _process_due(self, plan_id, now_ts):
+    def _process_due(self, plan_id, now_ts, *, other_due=(), skipped_outcomes=None):
         with self._lock:
             if self._stopped:
                 plan = self._plans.get(plan_id)
@@ -2573,11 +2582,36 @@ class ScheduledSyncEngine:
                     persist_error=str(exc))
             self._active = lease
             plan_for_run = reserved
+            if other_due and skipped_outcomes is not None:
+                for other_id, _other_due in other_due:
+                    if other_id == plan_id:
+                        continue
+                    other = self._plans.get(other_id)
+                    if (other is None or not other.enabled or other.paused
+                            or other.next_run_at is None or other.next_run_at > now_ts):
+                        continue
+                    other_due_at = other.next_run_at
+                    other_slot = f"{other_id}@{int(other_due_at)}"
+                    if other.last_slot == other_slot:
+                        outcome = self._consume_skip_locked(
+                            other, other_slot, other_due_at, now_ts,
+                            "重复槽位已忽略，未重复执行")
+                    else:
+                        outcome = self._consume_skip_locked(
+                            other, other_slot, other_due_at, now_ts,
+                            f"已有计划 {plan_id} 在同一轮检查中执行，本次定时同步已跳过，不排队")
+                    skipped_outcomes.append(outcome)
         context = RunContext(
             plan_id=plan_id, trigger=TRIGGER_SCHEDULED, due_at=due_at, slot_id=slot,
             generation=generation, lease_id=lease_id, now=now_ts)
-        batch, engine_error, finished = self._execute_with_lease(
-            plan_for_run, context, scope, now_ts)
+        try:
+            batch, engine_error, finished = self._execute_with_lease(
+                plan_for_run, context, scope, now_ts)
+        except BaseException:
+            with self._lock:
+                if self._active is not None and self._active.lease_id == lease_id:
+                    self._active = None
+            raise
         with self._lock:
             persist_error = self._finish_run_locked(
                 plan_id, lease_id, TRIGGER_SCHEDULED, batch, finished)
@@ -2586,6 +2620,34 @@ class ScheduledSyncEngine:
             plan_id=plan_id, action="ran", started=True, reason=reason, batch=batch,
             due_at=due_at, slot_id=slot, generation=generation, lease_id=lease_id,
             persist_error=persist_error)
+
+    def _advance_skipped_plans(self, skipped_outcomes):
+        try:
+            current = self._now()
+        except Exception:
+            return
+        changed_error = ""
+        with self._lock:
+            for outcome in skipped_outcomes:
+                if outcome.action != "skipped":
+                    continue
+                plan = self._plans.get(outcome.plan_id)
+                if (plan is None or not plan.enabled or plan.paused
+                        or plan.next_run_at is None or plan.next_run_at > current
+                        or plan.last_slot != outcome.slot_id):
+                    continue
+                try:
+                    updated = self._with_next_run(plan, current)
+                except ScheduleError as exc:
+                    changed_error = str(exc)
+                    continue
+                try:
+                    self._replace_and_save(updated, old_plan=plan)
+                except ScheduleError as exc:
+                    changed_error = str(exc)
+            if changed_error:
+                self.persist_error = changed_error
+                self.last_error = changed_error
 
     def tick(self, now=None):
         now_ts = self._now(now)
@@ -2607,10 +2669,18 @@ class ScheduledSyncEngine:
                 return TickReport(now=now_ts, outcomes=outcomes)
         due.sort(key=lambda item: (item[1], item[0]))
         outcomes = []
-        for plan_id, _due in due:
-            outcome = self._process_due(plan_id, now_ts)
+        for index, (plan_id, _due) in enumerate(due):
+            rest = tuple(due[index + 1:])
+            skipped_outcomes = []
+            outcome = self._process_due(
+                plan_id, now_ts, other_due=rest, skipped_outcomes=skipped_outcomes)
             if outcome is not None:
                 outcomes.append(outcome)
+            outcomes.extend(skipped_outcomes)
+            if outcome is not None and outcome.action == "ran":
+                if skipped_outcomes:
+                    self._advance_skipped_plans(skipped_outcomes)
+                break
         return TickReport(now=now_ts, outcomes=tuple(outcomes))
 
     def run_now(self, plan_id, now=None):

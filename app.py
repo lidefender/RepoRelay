@@ -804,6 +804,8 @@ class Window(QMainWindow):
         self.device_store_dir = Path(device_store_dir) if device_store_dir is not None else None
         self.device_dialog = None
         self._close_after_device_refresh = False
+        self._scheduled_timer_paused_for_close = False
+        self._dsh_pack_dialog = None
         self.last_device_overview = None
         self.worker = None
         self.scan_token = None
@@ -1161,6 +1163,12 @@ class Window(QMainWindow):
             return "应用正在等待确认"
         if self.busy or self.worker is not None or self.download_worker is not None:
             return "应用正在执行手动同步或预览操作"
+        dlg = getattr(self, "device_dialog", None)
+        if dlg is not None:
+            view = getattr(dlg, "view", None)
+            if view is not None and (getattr(view, "is_loading", False)
+                                     or getattr(view, "has_pending_workers", False)):
+                return "多设备状态总览正在刷新"
         return ""
 
     def _scheduled_busy_message(self, action="执行手动操作"):
@@ -1312,6 +1320,61 @@ class Window(QMainWindow):
             root=Path(batch.root),
         )
 
+    def _refresh_scheduled_repos(self, batch):
+        if get_ident() != self._main_thread_id:
+            return
+        root = self.root
+        if (root is None or not self.scan_ready or self.scan_token is not None
+                or self.worker is not None or self.download_worker is not None
+                or self.confirming):
+            return
+        dlg = getattr(self, "device_dialog", None)
+        if dlg is not None:
+            view = getattr(dlg, "view", None)
+            if view is not None and (getattr(view, "is_loading", False)
+                                     or getattr(view, "has_pending_workers", False)):
+                return
+        try:
+            batch_root = Path(batch.root)
+        except (TypeError, ValueError):
+            return
+        norm = lambda value: os.path.normcase(os.path.normpath(str(value)))
+        if norm(batch_root) != norm(root):
+            return
+        refresh_actions = {
+            scheduled.ACTION_PUSH, scheduled.ACTION_FAST_FORWARD,
+            scheduled.ACTION_SNAPSHOT_PUSH, scheduled.ACTION_SNAPSHOT_ONLY,
+        }
+        seen = set()
+        for item in batch.items:
+            if getattr(item, "action", "") not in refresh_actions:
+                continue
+            try:
+                path = Path(item.path)
+            except TypeError:
+                continue
+            if path in seen:
+                continue
+            seen.add(path)
+            if path in self.ignored or path not in self.repos or path not in self.rows:
+                continue
+            try:
+                if not (path == root or path.is_relative_to(root)):
+                    continue
+            except (OSError, ValueError):
+                continue
+            previous = self.repos.get(path)
+            if previous is None:
+                continue
+            try:
+                updated = inspect(path)
+            except Exception:
+                continue
+            if (updated.branch == previous.branch and updated.url == previous.url
+                    and updated.remote == previous.remote and updated.target == previous.target):
+                self.repos[path] = updated
+                self.row_states[path] = updated
+
     def _handle_scheduled_batch(self, plan_id, batch, trigger, *, reason="", persist_error=""):
         if not isinstance(batch, scheduled.ScheduledBatchResult):
             self.log(f"定时自动同步返回结果无效 · 计划 {plan_id}")
@@ -1334,6 +1397,7 @@ class Window(QMainWindow):
             self._log_scheduled_persist_error(plan_id, persist_error)
         if isinstance(reason, str) and reason.startswith("定时同步执行异常"):
             self.log(f"定时自动同步警告 · 计划 {plan_id} · {reason}")
+        self._refresh_scheduled_repos(batch)
         if self.scheduled_dialog is not None:
             self.scheduled_dialog.refresh_status()
         return result
@@ -1415,8 +1479,10 @@ class Window(QMainWindow):
         return device_status.default_store_dir()
 
     def _device_busy(self):
+        engine = getattr(self, "scheduled_engine", None)
         return bool(self.busy or self.worker is not None or self.download_worker is not None
-                    or self.confirming or self.scan_token is not None)
+                    or self.confirming or self.scan_token is not None
+                    or (engine is not None and engine.is_busy()))
 
     def _accounts_snapshot(self):
         clone = Accounts.__new__(Accounts)
@@ -1629,9 +1695,18 @@ class Window(QMainWindow):
         self.last_device_overview = overview
 
     def open_device_status(self):
+        scheduled_busy = self._scheduled_busy_message("打开多设备状态总览")
+        if scheduled_busy:
+            return self.warn(scheduled_busy)
         if self._device_busy():
             return self.warn("扫描或任务正在进行，请等待结束后再打开多设备状态总览")
         self._close_after_device_refresh = False
+        if getattr(self, "_scheduled_timer_paused_for_close", False):
+            timer = getattr(self, "scheduled_tick_timer", None)
+            engine = getattr(self, "scheduled_engine", None)
+            if timer is not None and (engine is None or not engine.status().stopped):
+                timer.start()
+            self._scheduled_timer_paused_for_close = False
         if self.device_dialog is not None:
             self.device_dialog.reopen()
             return
@@ -1648,6 +1723,9 @@ class Window(QMainWindow):
     def open_device_settings(self, *, parent=None):
         if self.worker or self.download_worker:
             return self.warn("任务仍在执行，请等待结束后再打开多设备状态设置")
+        scheduled_busy = self._scheduled_busy_message("打开多设备状态设置")
+        if scheduled_busy:
+            return self.warn(scheduled_busy)
         dlg = device_ui.DeviceSettingsDialog(
             self.settings, parent if parent is not None else self,
             accounts=self.accounts, credential_path=self._device_store_dir())
@@ -1698,11 +1776,11 @@ class Window(QMainWindow):
 
         if not self.root:
             reject("请先选择并扫描工作目录，再进入预览")
-        if self._device_busy():
-            reject("扫描或任务正在进行，请等待结束后再进入预览")
         scheduled_busy = self._scheduled_busy_message("进入预览")
         if scheduled_busy:
             reject(scheduled_busy)
+        if self._device_busy():
+            reject("扫描或任务正在进行，请等待结束后再进入预览")
         if mode not in MODE_PREVIEW_TITLES:
             reject(f"不支持的操作模式 · {mode}")
         try:
@@ -1759,9 +1837,18 @@ class Window(QMainWindow):
                 event.ignore()
                 self.warn("定时同步正在检查或执行，请等待完成后退出")
                 return
+        dsh_dlg = getattr(self, "_dsh_pack_dialog", None)
+        if dsh_dlg is not None:
+            event.ignore()
+            self.warn("DSH 配置打包与同步窗口仍打开，请先关闭该窗口后再退出")
+            return
         dlg = self.device_dialog
         if dlg is not None and dlg.view.has_pending_workers:
             dlg.close()
+            timer = getattr(self, "scheduled_tick_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
+                self._scheduled_timer_paused_for_close = True
             if not self._close_after_device_refresh:
                 self._close_after_device_refresh = True
                 self.summary.setText("多设备状态刷新仍在进行，完成后将自动关闭…")
@@ -1785,6 +1872,7 @@ class Window(QMainWindow):
         if self.update_worker and self.update_worker.isRunning():
             self.update_worker.wait(3000)
         self._close_after_device_refresh = False
+        self._scheduled_timer_paused_for_close = False
         event.accept()
 
     def invalidate(self):
@@ -2301,19 +2389,25 @@ class Window(QMainWindow):
             self.manage.setText(f"管理账号 ({len(self.accounts.logins)})")
             self.refresh_keys()
 
+    @_manual_guard("DSH 配置打包与同步")
     def open_dsh_pack(self):
         if self.worker or self.download_worker:
             return self.warn("任务仍在执行，请等待结束后再打开 DSH 配置工具")
         default_sync = (self.root / "dsh-config") if self.root else None
         dlg = dsh_pack_ui.DshPackDialog(self, Worker, default_sync_dir=default_sync)
-        dlg.exec()
-        if dlg.last_result is not None:
-            kind, res = dlg.last_result
-            if kind == "export":
-                self.log(f"DSH 配置导出完成 · 非密钥 {res.file_count} 项 · 密钥包 {'已生成' if res.secrets_zip else '未生成'}")
-            else:
-                self.log(f"DSH 配置导入完成 · 恢复 {res.restored_count} 项 · 保留已有密钥 {len(res.kept_secrets)} 项")
-        dlg.deleteLater()
+        self._dsh_pack_dialog = dlg
+        try:
+            dlg.exec()
+            if dlg.last_result is not None:
+                kind, res = dlg.last_result
+                if kind == "export":
+                    self.log(f"DSH 配置导出完成 · 非密钥 {res.file_count} 项 · 密钥包 {'已生成' if res.secrets_zip else '未生成'}")
+                else:
+                    self.log(f"DSH 配置导入完成 · 恢复 {res.restored_count} 项 · 保留已有密钥 {len(res.kept_secrets)} 项")
+        finally:
+            if self._dsh_pack_dialog is dlg:
+                self._dsh_pack_dialog = None
+            dlg.deleteLater()
 
     @_manual_guard("清理工作树")
     def open_worktree_clean(self):

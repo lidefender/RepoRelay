@@ -127,3 +127,9 @@ macOS 26.3 arm64，Python 3.10.20，Git 2.50.1，PySide6 6.10.3。在项目根�
   2. 将 #13 测试中的 `import scan_bench` 同步改为 `from tools import scan_bench`（或显式按 `tools/scan_bench.py` 路径加载），并把 0.26.0 追加规格/测试入口里的旧根路径与命令同步为 `tools/scan_bench.py`，避免残旧引用或无隔离运行。
   3. 叠加方式：以更新后的 PR #10 为基准整合 #13（合并/变基后重放并在冲突处按上述路径适配），保持 #13 的定时同步执行安全、任务互斥与状态刷新改动与本轮总览延迟关闭/线程收尾修复同时成立；本轮不在 0.25.0 引入 `plan_path`/`scheduled_tick_ms`（本分支尚无定时同步）。
   4. 衔接记录需客观可验证：以 `3142698`（旧 PR #10 head）、本轮 PR #10 新提交、`39ca3bd` 与 `cf6597a`（#13 当前 head）为参照；下轮完成后再据实记录新的提交与验证结果，不预设未知提交哈希。
+
+
+## 2026-12-29 第 2/2 轮合并衔接
+
+- 合并 main `6e4c491` 后现行基准脚本位于 `tools/scan_bench.py`（根目录无 `scan_bench.py`）；已保留 `39ca3bd` 的临时 `plan_path`（每组样本临时目录内 `scheduled-sync-{size}-{n}.json`）与 `scheduled_tick_ms=0` 隔离，`test_scan_performance.py` 的哨兵测试改为 `from tools import scan_bench`，并与 main 的 `test_scan_bench_moved_to_tools_and_runs_isolated`（临时 HOME 子进程 12 行有效、无 `.reporelay`）并存。
+- 合并后隔离复跑：`HOME=$(临时目录) QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python tools/scan_bench.py` 退出码 0，30/100 仓冷热 12 行有效、每轮 Git 调用 3 次；真实 `~/.reporelay` 运行前后均不存在，临时 HOME 未生成 `.reporelay`。三次中位数：30 冷 11.5/64.2/11.5 ms、30 热 24.8/59.0/10.5 ms、100 冷 14.7/178.6/15.4 ms、100 热 31.7/170.3/15.9 ms（首行/完成/最大间隔），与迁移后记录整体持平或略优。详细原始输出与全量回归见 `scheduled-sync.md` §12.4。

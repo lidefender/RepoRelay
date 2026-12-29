@@ -1607,3 +1607,301 @@ class ManualGuardAndOverwriteTests(unittest.TestCase):
             link_engine.overwrite_plans([plan])
         self.assertTrue(link_engine.load_errors)
         self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["version"], 1)
+
+
+class ReviewRound2Tests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        config = self.base / "config"
+        config.write_text("[user]\n name = 本地测试\n email = test@example.invalid\n", encoding="utf-8")
+        env = patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1")
+        env.start()
+        self.addCleanup(env.stop)
+        self.root = self.base / "workspace"
+        self.root.mkdir()
+        self.clock = FakeClock(1_700_000_000.0)
+
+    def init_repo(self, name, *, initial=True):
+        remote = self.base / f"{name}.git"
+        run(self.base, "init", "--bare", "-b", "main", str(remote))
+        path = self.root / name
+        run(self.base, "clone", str(remote), str(path))
+        if initial:
+            (path / "README.md").write_text("v1\n", encoding="utf-8")
+            run(path, "add", "README.md")
+            run(path, "commit", "-m", "init")
+            run(path, "push", "origin", "HEAD:refs/heads/main")
+        return path, remote
+
+    def write_commit(self, path, name, content):
+        target = path / name
+        target.write_text(content, encoding="utf-8")
+        run(path, "add", name)
+        run(path, "commit", "-m", f"update {name}")
+        return run(path, "rev-parse", "HEAD")
+
+    def engine(self, *, runner=None, scope_for=None, clock=None):
+        return ss.ScheduledSyncEngine(
+            ss.MemoryPlanStore(), clock=clock or self.clock, runner=runner,
+            scope_for=scope_for)
+
+    def enable(self, engine, plan_id, now=None):
+        plan = engine.get(plan_id)
+        engine.enable(
+            plan_id, now=self.clock.now() if now is None else now,
+            acknowledge_auto_snapshot=bool(plan.auto_snapshot))
+        return engine.get(plan_id)
+
+    def test_ready_scope_precheck_skips_before_git_side_effects(self):
+        repo, remote = self.init_repo("proj")
+        head = self.write_commit(repo, "ahead.txt", "ahead\n")
+        remote_before = run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0]
+        plan = ss.new_plan(self.root, ["proj"], "main", plan_id="ready-missing",
+                           schedule_kind="daily", daily_time="09:00")
+        scope = ss.WorkspaceScope(root=self.root, workspace_repos=())
+        engine = self.engine(scope_for=lambda root: scope)
+        engine.add_plan(plan)
+        self.enable(engine, "ready-missing")
+        with patch.object(relay, "inspect", side_effect=AssertionError("未就绪仓库不应 inspect")), \
+                patch.object(relay, "fetch", side_effect=AssertionError("未就绪仓库不应 fetch")), \
+                patch.object(relay, "preview", side_effect=AssertionError("未就绪仓库不应预览")), \
+                patch.object(relay, "publish", side_effect=AssertionError("未就绪仓库不应推送")), \
+                patch.object(relay, "run", side_effect=AssertionError("未就绪仓库不应执行 Git")):
+            out = engine.run_now("ready-missing")
+        self.assertTrue(out.started)
+        item = out.batch.items[0]
+        self.assertEqual((item.category, item.action), (ss.RESULT_SKIPPED, ss.ACTION_SKIP))
+        self.assertIn("就绪仓库列表", item.reason)
+        self.assertIn("地址清单不匹配", item.reason)
+        self.assertIn("重新扫描", item.suggestion)
+        self.assertFalse(out.batch.all_success)
+        self.assertEqual(run(repo, "rev-parse", "HEAD"), head)
+        self.assertEqual(run(self.base, "ls-remote", str(remote), "refs/heads/main").split()[0],
+                         remote_before)
+
+        # 自动快照模式同样在快照/提交/推送前跳过
+        snap, snap_remote = self.init_repo("snap")
+        (snap / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        snap_head = run(snap, "rev-parse", "HEAD")
+        snap_before = run(self.base, "ls-remote", str(snap_remote), "refs/heads/main").split()[0]
+        snap_plan = ss.new_plan(self.root, ["snap"], "main", plan_id="ready-snap",
+                                schedule_kind="daily", daily_time="09:00", auto_snapshot=True)
+        snap_scope = ss.WorkspaceScope(root=self.root, workspace_repos=())
+        snap_engine = self.engine(scope_for=lambda root: snap_scope)
+        snap_engine.add_plan(snap_plan)
+        self.enable(snap_engine, "ready-snap")
+        with patch.object(relay, "preview_snapshot", side_effect=AssertionError("不应预览快照")), \
+                patch.object(relay, "save_snapshot", side_effect=AssertionError("不应提交快照")), \
+                patch.object(relay, "publish", side_effect=AssertionError("不应推送")):
+            out = snap_engine.run_now("ready-snap")
+        item = out.batch.items[0]
+        self.assertEqual((item.category, item.action), (ss.RESULT_SKIPPED, ss.ACTION_SKIP))
+        self.assertIn("就绪仓库列表", item.reason)
+        self.assertEqual(run(snap, "rev-parse", "HEAD"), snap_head)
+        self.assertEqual(run(self.base, "ls-remote", str(snap_remote), "refs/heads/main").split()[0],
+                         snap_before)
+        self.assertTrue((snap / "dirty.txt").exists())
+        self.assertNotIn("dirty.txt", run(snap, "ls-tree", "--name-only", "HEAD"))
+
+        # 部分就绪：就绪仓正常执行，未就绪仓跳过，其他仓继续
+        ready_repo, ready_remote = self.init_repo("ready")
+        ready_head = self.write_commit(ready_repo, "ready.txt", "ready\n")
+        unready, unready_remote = self.init_repo("unready")
+        unready_head = self.write_commit(unready, "unready.txt", "unready\n")
+        unready_remote_head = run(self.base, "ls-remote", str(unready_remote),
+                                  "refs/heads/main").split()[0]
+        plan_partial = ss.new_plan(self.root, ["ready", "unready"], "main",
+                                   plan_id="ready-partial", schedule_kind="daily",
+                                   daily_time="09:00")
+        partial_scope = ss.WorkspaceScope(root=self.root, workspace_repos=("ready",))
+        partial_engine = self.engine(scope_for=lambda root: partial_scope)
+        partial_engine.add_plan(plan_partial)
+        self.enable(partial_engine, "ready-partial")
+        out = partial_engine.run_now("ready-partial")
+        by_key = {item.repo_key: item for item in out.batch.items}
+        self.assertEqual((by_key["ready"].category, by_key["ready"].action),
+                         (ss.RESULT_SUCCESS, ss.ACTION_PUSH))
+        self.assertEqual(by_key["ready"].commit, ready_head)
+        self.assertEqual(by_key["unready"].category, ss.RESULT_SKIPPED)
+        self.assertIn("就绪仓库列表", by_key["unready"].reason)
+        self.assertEqual(run(self.base, "ls-remote", str(ready_remote), "refs/heads/main").split()[0],
+                         ready_head)
+        self.assertEqual(run(unready, "rev-parse", "HEAD"), unready_head)
+        self.assertEqual(run(self.base, "ls-remote", str(unready_remote),
+                             "refs/heads/main").split()[0], unready_remote_head)
+
+        # 忽略检查优先于就绪检查，保持既有中文原因
+        ignored_scope = ss.WorkspaceScope(root=self.root, ignored=("ready",),
+                                          workspace_repos=())
+        ignored_plan = ss.new_plan(self.root, ["ready"], "main", plan_id="ignored-first",
+                                   schedule_kind="daily", daily_time="09:00")
+        ignored_engine = self.engine(scope_for=lambda root: ignored_scope)
+        ignored_engine.add_plan(ignored_plan)
+        self.enable(ignored_engine, "ignored-first")
+        out = ignored_engine.run_now("ignored-first")
+        self.assertIn("忽略", out.batch.items[0].reason)
+        self.assertNotIn("就绪仓库列表", out.batch.items[0].reason)
+
+        # workspace_repos=None 保持旧契约兼容
+        self.engine(scope_for=lambda root: ss.WorkspaceScope(root=self.root))
+        compat_plan = ss.new_plan(self.root, ["ready"], "main", plan_id="ready-compat",
+                                  schedule_kind="daily", daily_time="09:00")
+        compat_engine = self.engine(scope_for=lambda root: ss.WorkspaceScope(root=self.root))
+        compat_engine.add_plan(compat_plan)
+        self.enable(compat_engine, "ready-compat")
+        out = compat_engine.run_now("ready-compat")
+        self.assertNotEqual(out.batch.items[0].category, ss.RESULT_SKIPPED)
+
+    def test_multiple_due_plans_same_tick_consume_others_without_queueing(self):
+        clock = FakeClock(1000.0)
+        calls = []
+
+        def runner(plan, context, scope):
+            calls.append((plan.plan_id, context.due_at, context.now, clock.now()))
+            clock.t += 600.0
+            return make_batch(plan, context, clock)
+
+        engine = self.engine(runner=runner, clock=clock)
+        for plan_id in ("a", "b", "c"):
+            engine.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id=plan_id,
+                                        schedule_kind="interval", interval_minutes=60))
+            self.enable(engine, plan_id, now=1000.0)
+        due = engine.get("a").next_run_at
+        self.assertEqual(engine.get("b").next_run_at, due)
+        self.assertEqual(engine.get("c").next_run_at, due)
+        clock.set(due)
+        report = engine.tick(now=due)
+        outcomes = {outcome.plan_id: outcome for outcome in report.outcomes}
+        self.assertEqual(set(outcomes), {"a", "b", "c"})
+        self.assertEqual((outcomes["a"].action, outcomes["a"].started), ("ran", True))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], ("a", due, due, due))
+        for plan_id in ("b", "c"):
+            outcome = outcomes[plan_id]
+            self.assertEqual((outcome.action, outcome.started), ("skipped", False))
+            self.assertIn("同一轮检查", outcome.reason)
+            self.assertIn("不排队", outcome.reason)
+            self.assertEqual(outcome.due_at, due)
+            self.assertEqual(outcome.slot_id, f"{plan_id}@{int(due)}")
+            self.assertEqual(outcome.generation, 0)
+            plan = engine.get(plan_id)
+            self.assertEqual(plan.last_slot, f"{plan_id}@{int(due)}")
+            self.assertEqual(plan.last_skip_at, due)
+            self.assertIn("同一轮检查", plan.last_skip_reason)
+            self.assertEqual(plan.generation, 0)
+            self.assertGreater(plan.next_run_at, clock.now())
+            self.assertEqual(plan.last_trigger, "")
+        self.assertEqual(engine.get("a").generation, 1)
+        self.assertEqual(engine.get("a").last_trigger, "scheduled")
+        self.assertFalse(engine.is_busy())
+        self.assertIsNone(engine.active_lease())
+        # 同一时刻重复 tick 不重复执行/不重复消费
+        self.assertEqual(engine.tick(now=due).outcomes, ())
+        self.assertEqual(len(calls), 1)
+
+        # 首个执行推进时钟越过被跳过计划的下一槽位时，其 next 仍推进到未来
+        clock2 = FakeClock(5000.0)
+        calls2 = []
+
+        def runner2(plan, context, scope):
+            calls2.append(plan.plan_id)
+            clock2.t += 600.0
+            return make_batch(plan, context, clock2)
+
+        engine2 = self.engine(runner=runner2, clock=clock2)
+        for plan_id in ("a", "b"):
+            engine2.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id=plan_id,
+                                         schedule_kind="interval", interval_minutes=5))
+            self.enable(engine2, plan_id, now=5000.0)
+        due2 = engine2.get("a").next_run_at
+        clock2.set(due2)
+        report = engine2.tick(now=due2)
+        outcomes2 = {outcome.plan_id: outcome for outcome in report.outcomes}
+        self.assertEqual(outcomes2["a"].action, "ran")
+        self.assertEqual(outcomes2["b"].action, "skipped")
+        self.assertEqual(calls2, ["a"])
+        skipped_b = engine2.get("b")
+        self.assertGreater(skipped_b.next_run_at, clock2.now())
+        self.assertEqual(skipped_b.last_slot, f"b@{int(due2)}")
+        self.assertEqual(skipped_b.last_skip_at, due2)
+        self.assertIn("同一轮检查", skipped_b.last_skip_reason)
+
+        # 混合暂停/未到期：仅到期计划执行，其他计划状态不变
+        clock3 = FakeClock(1000.0)
+        calls3 = []
+        engine3 = self.engine(clock=clock3, runner=lambda plan, ctx, scope: (
+            calls3.append(plan.plan_id) or make_batch(plan, ctx, clock3)))
+        engine3.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id="due",
+                                     schedule_kind="interval", interval_minutes=10))
+        engine3.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id="paused",
+                                     schedule_kind="interval", interval_minutes=10))
+        engine3.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id="future",
+                                     schedule_kind="interval", interval_minutes=10))
+        self.enable(engine3, "due", now=1000.0)
+        self.enable(engine3, "paused", now=1000.0)
+        engine3.pause("paused")
+        self.enable(engine3, "future", now=1200.0)
+        future_next = engine3.get("future").next_run_at
+        due3 = engine3.get("due").next_run_at
+        clock3.set(due3)
+        report = engine3.tick(now=due3)
+        self.assertEqual([(o.plan_id, o.action) for o in report.outcomes], [("due", "ran")])
+        self.assertEqual(calls3, ["due"])
+        self.assertTrue(engine3.get("paused").paused)
+        self.assertEqual(engine3.get("future").generation, 0)
+        self.assertEqual(engine3.get("future").next_run_at, future_next)
+        self.assertEqual(engine3.get("future").last_trigger, "")
+
+        # 首个执行异常仍释放租约、消费其他同 tick 槽位，不继续执行第二个
+        clock4 = FakeClock(1000.0)
+        calls4 = []
+
+        def failing_runner(plan, context, scope):
+            calls4.append(plan.plan_id)
+            clock4.t += 600.0
+            raise RuntimeError("模拟执行异常")
+
+        engine4 = self.engine(runner=failing_runner, clock=clock4)
+        for plan_id in ("a", "b"):
+            engine4.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id=plan_id,
+                                         schedule_kind="interval", interval_minutes=60))
+            self.enable(engine4, plan_id, now=1000.0)
+        due4 = engine4.get("a").next_run_at
+        clock4.set(due4)
+        report = engine4.tick(now=due4)
+        outcomes4 = {outcome.plan_id: outcome for outcome in report.outcomes}
+        self.assertEqual(outcomes4["a"].action, "ran")
+        self.assertEqual(outcomes4["a"].batch.items[0].category, ss.RESULT_FAILED)
+        self.assertEqual(outcomes4["b"].action, "skipped")
+        self.assertIn("同一轮检查", outcomes4["b"].reason)
+        self.assertEqual(calls4, ["a"])
+        self.assertFalse(engine4.is_busy())
+        self.assertIsNone(engine4.active_lease())
+        self.assertGreater(engine4.get("b").next_run_at, clock4.now())
+
+        # 首个计划因作用域不可用未取得租约时，回退处理后续可执行计划
+        root_b = self.base / "root-b"
+        root_b.mkdir()
+        clock5 = FakeClock(1000.0)
+        calls5 = []
+        scopes = {self.root: None, root_b: ss.WorkspaceScope(root=root_b)}
+        engine5 = self.engine(
+            clock=clock5, scope_for=lambda root: scopes.get(Path(root)),
+            runner=lambda plan, ctx, scope: (calls5.append(plan.plan_id)
+                                             or make_batch(plan, ctx, clock5)))
+        engine5.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id="a",
+                                     schedule_kind="interval", interval_minutes=30))
+        engine5.add_plan(ss.new_plan(root_b, ["proj"], "main", plan_id="b",
+                                     schedule_kind="interval", interval_minutes=30))
+        self.enable(engine5, "a", now=1000.0)
+        self.enable(engine5, "b", now=1000.0)
+        due5 = engine5.get("a").next_run_at
+        clock5.set(due5)
+        report = engine5.tick(now=due5)
+        outcomes5 = {outcome.plan_id: outcome for outcome in report.outcomes}
+        self.assertEqual(outcomes5["a"].action, "skipped")
+        self.assertIn("作用域", outcomes5["a"].reason)
+        self.assertEqual(outcomes5["b"].action, "ran")
+        self.assertEqual(calls5, ["b"])

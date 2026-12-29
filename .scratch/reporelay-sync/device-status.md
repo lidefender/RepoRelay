@@ -571,3 +571,10 @@ view = device_ui.DeviceStatusView(
 - 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 232 项，231 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 241.124 s，OK；正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`，日志无 `QThread: Destroyed` 告警；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能、第 1-7 条与第 8 条审查回归，未弱化既有断言。未重跑基准（未改扫描/基准代码）。
 - 范围边界：仅修改 `device_ui.py`、`app.py`、`test_device_ui.py`、`test_device_integration.py`、本规格与 `scan-performance.md` §1 历史措辞；未改 `device_status.py` 逻辑、README.md、docs/开发状态.md、docs/开发记录.md、version.py、CONTEXT.md、relay.py、large_files.py、tools/scan_bench.py、scheduled_sync.py、updater.py、build_win.py、.github/workflows/release.yml 及其他规格；未碰 PR #13（保持 `cf6597a`）/main，未合并、未批准、未打 tag、未发布；文档收尾留给后续 Copilot worker，真实在线/实机/最终盲验由后续独立 worker 负责。
 - 残余边界：`hide()` 仅取消 guard/令牌、不自动关闭且不中断已开始的测量/Git 子进程，worker 结束后结果被丢弃；已开始的 `git push` 不可撤回（同 §14）；直接销毁/删除父窗口而不经 close 事件、或使用不接收 guard 的自定义 provider 时仍不具备代次上报保护；这些场景不在第 8 条关闭入口范围内，已在规格注明。
+
+
+## 16. 与 0.26.0 定时自动同步的互斥衔接（2026-12-29）
+
+- 合并 main `6e4c491` 后补齐跨功能互斥：`Window._scheduled_manual_busy_reason()` 在设备总览 `is_loading`/`has_pending_workers` 为真时返回中文原因“多设备状态总览正在刷新”，定时 tick 跳过并消费槽位不并发；`Window._device_busy()` 纳入 `scheduled_engine.is_busy()`，定时租约活跃时打开总览/设置/进入预览给出中文拒绝提示，设备 provider 的 `busy_now` 为真时按既有逻辑仅本机/不上报，避免与定时 fetch/push 并发。
+- 关闭联动：主窗口 `closeEvent` 在定时空闲且无 scheduled 线程后进入设备延迟关闭分支时暂停 `scheduled_tick_timer`，避免等待设备后台刷新期间定时器再触发抢占关闭；若用户在延迟期间重新打开总览取消延迟关闭，则恢复定时器（已停止的引擎除外）；空闲接受关闭时保持既有关闭清理。
+- 验证：`test_scheduled_integration.ScheduledEndToEndTests.test_device_refresh_mutex_and_delayed_close_timer_pause` 覆盖设备刷新中 tick 跳过中文原因、定时租约活跃拒绝打开总览/设置、延迟关闭暂停与重开恢复定时器、空闲关闭停止引擎；main 的 `test_device_integration`/`test_device_ui`/`test_device_status` 全量回归继续通过（总全量见 `scheduled-sync.md` §12.4）。未修改 `device_ui.py`/`device_status.py` 逻辑；直接回调 `DeviceStatusView.refresh()` 期间仍由 provider 工厂快照的 `busy_now` 降级保护。

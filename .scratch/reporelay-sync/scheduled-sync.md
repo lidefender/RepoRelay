@@ -74,7 +74,7 @@
   - 时钟回拨/跳变：已推进的 `next_run_at` 严格大于当前时间，槽位/代次/租约/持久化预留共同防止双跑。
 - 单飞/租约与互斥：
   - 引擎内共享执行租约（同一时刻最多一个计划/试跑在执行）；状态锁只在短临界区持有，执行/执行器调用期间不持锁，允许并发 `tick`/`run_now` 立即返回跳过；
-  - 同一计划正在执行时后续 tick 跳过不排队；其他计划到期遇到全局忙也跳过并消费该槽位（更新 `last_slot`/`next_run_at`/跳过原因），不排队；
+  - 同一计划正在执行时后续 tick 跳过不排队；其他计划到期遇到全局忙也跳过并消费该槽位（更新 `last_slot`/`next_run_at`/跳过原因），不排队（§12 修订补充：同一轮 `tick` 多个计划同时到期时仅首个取得租约执行，其余同 tick 到期槽位在预留租约后立即按忙跳过消费且不排队；见 §12.5）；
   - 注入的 `manual_busy` 接口（可调用返回 bool/原因字符串，或对象含 `is_busy()`）表示应用层手动任务占用：定时 tick 到期时跳过并记录中文原因且推进 `next_run_at`（不排队、不并发写仓库）；`run_now` 同样拒绝；provider 异常按占用保守处理；
   - 租约含 `lease_id`（随机令牌）/`plan_id`/`generation`/`slot_id`/`trigger`/`started_at`；执行结束（包括异常）只释放匹配租约；提供 `engine.status()`、`engine.is_busy()`、`engine.active_lease()` 供 app.py 共享锁；
   - 执行异常被捕获为失败结果/批次并持久化（结果保存失败不丢内存状态，记录 `persist_error`），不释放失败槽位重跑，不影响后续计划；
@@ -84,7 +84,7 @@
 
 ### 4.1 通用与作用域
 
-- 每个选定仓库按**相对键深度降序、同级按键稳定排序**（子仓先于父仓）依次处理：相对键解析与越界/链接检查 → 忽略集判断 → `relay.inspect` 实时检查（禁用扫描缓存）→ 计划分支/远端/目标分支一致性 → `identity.check()` → `relay.fetch(..., allow_new=True)` → 计算 ahead/behind → 读取实时严格工作区状态 → 按模式处理。每个仓产生独立结果，异常隔离、其他仓继续。
+- 每个选定仓库按**相对键深度降序、同级按键稳定排序**（子仓先于父仓）依次处理：相对键解析与越界/链接检查 → 忽略集判断 → 就绪作用域校验（`scope.workspace_repos` 非 `None` 时选定仓库键必须属于已扫描就绪集合，否则跳过且不产生 Git 副作用；§12 补充） → `relay.inspect` 实时检查（禁用扫描缓存）→ 计划分支/远端/目标分支一致性 → `identity.check()` → `relay.fetch(..., allow_new=True)` → 计算 ahead/behind → 读取实时严格工作区状态 → 按模式处理。每个仓产生独立结果，异常隔离、其他仓继续。
 - **作用域（按计划 `root`）**：`scope_for(root)` 返回 `WorkspaceScope(root, children, ignored, workspace_repos)` 或 `None`/抛异常；为 `None` 或抛异常时拒绝执行该计划，不产生 Git 写操作，记录中文原因（“工作区尚未扫描或根目录已切换，未执行定时同步；请先扫描该工作区”），并消费槽位/记录跳过原因。`children`（扫描边界+关联工作树）必须属于该计划根目录；`ignored` 接受相对键或绝对路径并规范化为相对键/绝对路径比较；`workspace_repos` 仅提供该根目录内现有未忽略的相对键；外部/同级仓库不在相对键模型内，阶段 2 不纳入计划。缺失/越界/链接仓库键 → 跳过中文原因；选定但已忽略 → 跳过中文原因；未选定仓库只进 `batch.unselected`（排除已忽略），不进入成功计数。
 - 网络/认证错误、超时、仓库异常按仓记录中文原因与建议并继续其他仓库；Git 子进程沿用 `relay.run` 的无交互环境（`GIT_TERMINAL_PROMPT=0`、无 stdin 输入）；核心为阻塞式后台 API，不 sleep、不等待交互、不索取 token。**永不 `--force`/强推、永不自动解决冲突、永不自动 merge 分叉、永不改写历史**。
 - 默认模式“干净”采用严格定义：`git status --porcelain=v1 -z --no-renames --ignore-submodules=none` 无任何输出（含未跟踪非忽略文件/产物目录、已暂存、未暂存、未合并）。该定义比手动一键同步更严格，会在风险/说明文案中注明“有未提交改动或未忽略产物时不会自动推送”。
@@ -238,7 +238,7 @@
   3. **手动忙原子守卫与重入（B3）**：在 `scheduled_sync.py` 最小新增 `begin_manual(reason)`/`end_manual()`（同一引擎锁内与租约预留互斥；`_manual_busy_reason()` 优先返回手动占用，供 `status()` 与 tick/run_now 使用）。`Window` 用可重入 `_manual_guard_depth` + `_manual_guard` 装饰器覆盖手动写入口（`operate`/`approve`/`retry` 经 `_retry_busy`、`rescan`/`rescan_single`/`finish_merge_for`/`abort_merge_for`/`choose_restore`/`edit_rules`/`sync_rules`/`setup_project`/`send_project`/`finish_project`/`load_manifest`/`open_worktree_clean`/`prompt_update`/`install_update`、`single(..., guard=True)`；规则同步预览对话框另加短暂守卫；`open_device_preview` 提前检查并拒绝）。被拒时中文提示并记录日志，不启动手动 worker；补充核心测试 `test_manual_guard_blocks_tick_and_rejects_during_active_lease`。
   4. **关闭竞态与线程生命周期（B4）**：显式跟踪 `scheduled_tick_worker`/`scheduled_run_worker` QThread；`closeEvent` 在 `self.worker`/`download_worker`、`engine.is_busy()` 或任一 scheduled 线程仍 `isRunning()` 时 `event.ignore()` 并中文提示“定时同步正在执行，请等待完成后退出”，且**不调用** `engine.stop()`；仅完全空闲时停止 QTimer、关闭计划对话框、调用 `engine.stop()` 后接受关闭，不长时间阻塞等待；`install_update` 在 `QApplication.quit()` 前停止定时器与引擎。
   5. **作用域/凭证线程边界与根路径规范化（B5）**：`Window` 新增 `scan_ready` 状态（`invalidate()`/取消扫描置假，扫描 `done()` 完成置真；快照同时检查 `scan_token is not None`），在启动 tick/run_now 前于主线程生成不可变 `ScheduledWorkspaceSnapshot`（root/scan_ready/scanning/boundaries/worktrees/ignored/repos 路径/账号克隆），通过 QThread 线程局部上下文供后台 `_scheduled_scope_for(root)` 与 `_scheduled_identity_for(repo)` 只读；非当前根/未扫描/扫描中/根不一致一律返回 `None`，绝不以当前根边界替代；根路径以 `Path.resolve()`（非符号链接存在路径）+ `normpath` 规范化并用 `normcase` 比较，作用域根满足引擎字符串校验。
-  6. **结果映射与重试（D1）**：定时/立即试跑批次经 `to_app_dict()` 显式构造 `RepoResult`（`stage=执行阶段`、`preview_failed=False`、`execution_failed=(冲突/失败)`、`commit` 等），`BatchResult(mode=sync/sync_snapshot, operation=MODE_OPERATIONS, root=计划根, status=completed, message="触发方式 … · 开始 … · 结束 … [· 未选定 N 个] [· 批次说明]")` 并调用 `_publish_batch_result`；不覆盖既有手动批次测试断言；定时冲突不弹模态框，只写入日志/结果中心（冲突行保留“需人工处理冲突”静态提示，不自动重试）；失败项经现有 `retry_failed_batches()`/`retry_failed_item()` 按原模式重新预览确认并回写 `BatchResult`；其他根重试沿用现有“工作目录已切换”中文警告。定时完成不自动改写主表 `repos/rows`，用户可重扫/单仓重扫（已知范围）。
+  6. **结果映射与重试（D1）**：定时/立即试跑批次经 `to_app_dict()` 显式构造 `RepoResult`（`stage=执行阶段`、`preview_failed=False`、`execution_failed=(冲突/失败)`、`commit` 等），`BatchResult(mode=sync/sync_snapshot, operation=MODE_OPERATIONS, root=计划根, status=completed, message="触发方式 … · 开始 … · 结束 … [· 未选定 N 个] [· 批次说明]")` 并调用 `_publish_batch_result`；不覆盖既有手动批次测试断言；定时冲突不弹模态框，只写入日志/结果中心（冲突行保留“需人工处理冲突”静态提示，不自动重试）；失败项经现有 `retry_failed_batches()`/`retry_failed_item()` 按原模式重新预览确认并回写 `BatchResult`；其他根重试沿用现有“工作目录已切换”中文警告。~~定时完成不自动改写主表 `repos/rows`，用户可重扫/单仓重扫（已知范围）~~（此结论已由 §12 第 3 条审查修复修订：定时/立即试跑批次对白名单动作安全刷新主窗口 `self.repos`/`row_states` 缓存；见 §12.4）。
   7. **对话框保存/启用流程（D2）**：新计划会话固定 `plan_id`；预览状态包含计划编号/根/仓库集合/分支/远端/目标/调度/自动快照；任一配置编辑或切换/保存后预览失效；启用必须先预览匹配再 `QMessageBox.question` 确认，取消不保存不启用；新计划默认禁用，新建计划启用走 `add_plan` + `enable(acknowledge_auto_snapshot=...)`（失败回滚删除）；已存在计划配置变更/自动快照变更/启用分别使用 `update_config`/`set_auto_snapshot(..., acknowledged=...)`/`enable(..., acknowledge_auto_snapshot=...)`，执行中由引擎中文拒绝；自动快照勾选弹 `AUTO_SNAPSHOT_RISK_NOTICE` 确认，取消回退勾选，加载已开启自动快照计划重新展示风险文案并在保存/启用时确认；额外提供“停用计划”“删除计划”（确认后 `disable`/`remove_plan`）与 `QFileDialog` 非当前根选择（预览提示作用域不可用并要求切换扫描）；加载计划保留当前工作区未在计划内的仓库供增选，计划中已忽略/缺失键保留勾选并在预览提示。
   8. **手动忙与状态语义（D3/D4/D5）**：`_scheduled_manual_busy_reason()` 使用 `scan_token is not None`（修正 Event 真值陷阱）及 `busy/worker/download_worker/confirming` 中文原因；定时执行不设置 `self.busy`，界面保持可用，结果中心重试按钮在定时执行时由 `_retry_busy()` 中文拒绝而非隐藏；跳过原因按 `(plan_id, reason)` 去重、执行后清理，`error`/`persist_error` 同样去重；引擎构造日志记录启动恢复 missed/recovered 与加载错误；对话框非模态单例、关闭置空；QThread 信号 `Signal(object, object)` 回主线程更新日志/结果中心/对话框，线程内捕获全部异常并中文告警，网络/远端异常不阻塞 UI；时间显示统一使用注入 `local_time`/`clock`。
 
@@ -273,6 +273,77 @@
 - 旧功能回归：0.24.0 三项 P0（结果中心/失败重试/已提交大文件检查）、0.25.0 多设备状态总览与设置、扫描性能/取消/代次/全量复扫/同步前实时复核、规则同步、建仓、清单与既有 204 项基线断言全部通过；现有测试仅做上述临时计划路径/关闭定时器隔离适配。
 - 已知限制与待验证：
   - 跨根计划仅支持当前已扫描工作区执行（其他根需切换到该工作区扫描；未实现按需只读扫描其他根缓存）；已忽略/缺失仓库键在预览提示，执行时跳过；外部/同级仓库不进入相对键计划。
-  - 定时完成不自动刷新主表仓库行状态（分支/待推展示可由重新扫描更新）；定时冲突不弹模态冲突对话框，按结果中心静态提示与日志处理。
+  - ~~定时完成不自动刷新主表仓库行状态（分支/待推展示可由重新扫描更新）~~（已由 §12 修订：仅对推送/快进/快照并推送/仅快照未推送动作在当前 root 下安全刷新受影响仓库缓存；表格/结果中心/勾选不变）；定时冲突不弹模态冲突对话框，按结果中心静态提示与日志处理。
   - 重启后对话框上次逐仓详情仅能显示 `last_results` 摘要（本次运行内存中可显示完整详情）；`last_results` 不含逐仓时间，按计划级上次时间与触发方式展示。
   - 真实 GitHub 网络（SSH/gh 授权、私有远端）、双端真实仓库定时执行、真实睡眠/唤醒与跨设备表现、Windows 实机行为及绿色包在线更新仍待现场验证；未执行真实用户计划、未操作用户真实仓库、未上传设备信息、未改规则文件、未打 tag、未发布 Release、未触发 `Windows Release`、未批准或合并 PR。
+
+
+## 12. 第 2/2 轮：合并 main、PR #13 四条审查修复与综合查漏（2026-12-29）
+
+### 12.1 合并 main 6e4c491 与冲突处理
+
+- 在 `SYNTEC-20104411/reporelay-026-integration`（当时 head `cf6597a`）`git merge --no-ff origin/main`（合并提交 `0d5db9c`），将产品经理已合并的第一轮 0.25.0 集成 PR #10（`6e4c491`，含 `b44f43f`/`9883b9a`/`de94f26`/`efdd678` 与文档 `cc6f64f`/`8ca8866`/`eca5ae4`）合入本分支；不强推、不 rebase、不删除 PR #11/#12 分支。
+- 冲突文件与解决：
+  1. `app.py` `closeEvent`：同时保留 0.26 定时同步忙碌拒绝/停止定时器/关闭定时对话框与 main 的多设备延迟关闭（`_close_after_device_refresh`/`has_pending_workers`/安全收尾）；`invalidate()` 的 main 设备取消刷新与 0.26 `scan_ready=False` 自动合并保留。
+  2. `tools/scan_bench.py`（由 main 从根目录迁移，根目录不再保留 `scan_bench.py`）：保留 main 的 `sys.path` 仓库根注入与 `tools/` 运行入口，同时保留 `39ca3bd` 的临时 `plan_path=root.parent / f"scheduled-sync-{size}-{n}.json"` 与 `scheduled_tick_ms=0` 隔离；`test_scan_performance.py` 保留 main 的迁移/子进程断言与 0.26 哨兵测试并改为 `from tools import scan_bench`，同时保留两者全部断言。
+  3. `.scratch/reporelay-sync/device-status.md`、`scan-performance.md`：保留 main 第 1/2 轮总览生命周期/基准迁移记录与 0.26 追加/§3 衔接记录；`scan-performance.md` 0.26 段落路径同步为 `tools/scan_bench.py`。
+  4. `docs/开发状态.md`、`docs/开发记录.md`：保留 main 的 0.25.0 8 条审查修复/最终独立盲验事实与历史，同时保留 0.26.0 章节与记录（`version.py` 保持 `0.26.0`）；本分支未再追加其他文档正文，最终文档由后续 Copilot worker 统一收尾。
+- 保留证据：第一轮 8 项修复相关 `device_ui.py`/`device_status.py`/`app.py` 代码与 `test_device_*`/`test_app`/`test_device_integration` 全部保留并通过全量回归；0.26 定时自动同步全部功能、17 项集成测试、24 项核心测试与规格均保留；`tools/scan_bench.py` 哨兵测试与子进程隔离测试同时通过。
+
+### 12.2 增量规格预审记录
+
+- 预审范围：`AGENTS.md`/`CLAUDE.md` 第 5 节、`CONTEXT.md`、`README.md` 0.26.0、本规格 §2–§11、`device-status.md` §12–§15、`scan-performance.md` §3、`scheduled_sync.py`、`app.py`、`dsh_pack_ui.py`、`dsh_pack.py`、`tools/scan_bench.py` 及相关测试。
+- 审查来源：环境无 `spawn_teammate`，按 AGENTS 第 5 节降级为只读子智能体 `spec-reviewer`（Explore，未修改任何文件；未传模型覆盖参数，沿用父会话原模型配置）。
+- 审查结论与处理决定：
+  1. **B1 跨功能忙碌/关闭互斥（采纳）**：`_scheduled_manual_busy_reason()` 增加多设备状态总览刷新中（`is_loading`/`has_pending_workers`）中文原因；`_device_busy()` 增加 `scheduled_engine.is_busy()`，`open_device_status`/`open_device_preview`/`open_device_settings` 在定时租约活跃时给中文拒绝提示；设备 provider 的 `busy_now` 随之为真并降级为不 fetch/不上报；`closeEvent` 设备延迟关闭分支在定时空闲时暂停 `scheduled_tick_timer`，重新打开总览取消延迟关闭时恢复定时器，避免延迟关闭期间新 tick 抢占关闭。
+  2. **B2 与旧结论冲突（采纳）**：§10.2/§11 原“定时完成不自动刷新主表”的结论加删除线/修订注记，由本节第 3 条审查修复（白名单动作后安全刷新受影响仓库缓存）取代；未删除历史记录。
+  3. **D1 就绪作用域（采纳）**：`_RepoExecutor.run` 在忽略检查之后、任何 `linked/exists/inspect/fetch/snapshot` 之前，若 `scope.workspace_repos is not None` 且当前键不在规范化就绪集合内，返回 `跳过/跳过` 中文原因与建议；保持 `workspace_repos=None` 兼容直接构造；忽略原因优先；文案与预览“当前工作区缺失或未就绪仓库”一致。
+  4. **D2 DSH 守卫（采纳）**：`Window.open_dsh_pack` 加 `@_manual_guard("DSH 配置打包与同步")`，从 `Dlg.exec()` 之前到对话框关闭/worker 完成/异常/取消/早退全程持有同一 `engine.begin_manual` 标志；新增 `_dsh_pack_dialog` 记录当前对话框并在 `finally` 清理，`closeEvent` 在该窗口仍打开时拒绝关闭并中文提示；已有定时租约时 `_begin_manual_guard` 直接中文拒绝且不构造对话框；不修改 `DshPackDialog`/`dsh_pack_ui.py` 直接实例化行为。
+  5. **D3 缓存刷新（采纳）**：新增 `_refresh_scheduled_repos(batch)`，在 `_handle_scheduled_batch` 发布结果后主线程调用；仅处理 action 为 `推送`/`快进`/`快照并推送`/`仅快照（未推送）` 的项；要求当前 root 就绪、非扫描中、无手动 worker/确认/设备刷新、`batch.root` 与当前 root 一致、路径在当前 root 且未被忽略并仍在 `self.repos`/`self.rows`；重新 `inspect`，分支/url/remote/target 不变时更新 `self.repos[path]`/`row_states[path]`，异常保守跳过；不改表格列、勾选、结果中心批次与对象。
+  6. **D4 同 tick 多计划（采纳加后置重排）**：`tick` 按 due 排序，依次尝试候选；首个成功预留租约的计划在引擎锁内执行前将其余同一 tick 到期且最新仍到期（enabled/非 paused/next_run<=now）的计划通过 `_consume_skip_locked` 消费槽位：写 `last_slot`、`last_skip_at=now_ts`、中文原因“已有计划 X 在同一轮检查中执行，本次定时同步已跳过，不排队”、推进 `next_run_at`；一旦某计划 `ran` 立即结束本 tick，不在其完成后继续执行后续候选；首个未取得租约（作用域不可用/手动忙/重复槽位/预留失败/已停止）时继续尝试下一候选；首个执行异常仍释放租约且不执行后续；首个执行推进时钟后，由 `_advance_skipped_plans` 对仍满足状态且 `next_run_at <= 当前时钟` 的同 tick 已跳过计划安全重排到严格未来（保留 `last_slot`/`last_skip_at`，不覆盖执行期间暂停/禁用/删除/改配置状态；异常记录 `persist_error`）。`_process_due` 执行段加 `BaseException` 租约清理保护；停止语义保持既有行为。
+
+### 12.3 四条审查修复前复现证据（代码修改前，head `0d5db9c`）
+
+1. **P1 就绪作用域**：用临时本地裸仓与 `WorkspaceScope(root=root, workspace_repos=())` 运行 `engine.run_now`：默认模式下本地领先仓结果为 `成功 · 推送`，远端更新为 `b7b40341`；自动快照模式下脏仓结果为 `成功 · 快照并推送`，本地生成提交 `f511b6dd` 并推送到远端，均未检查就绪集合。对应本任务复现脚本输出：`REPRO1 default_missing_scope: 成功 推送 head b7b40341 remote b7b40341 workspace_repos ()`、`REPRO1 autosnap_missing_scope: 成功 快照并推送 snapshot= f511b6dd remote= f511b6dd dirty_tracked= True`。
+2. **P2 DSH 手动互斥**：临时离屏 Window 中 patch `DshPackDialog` 记录 `open_dsh_pack()` 内状态：空闲打开时 `(_manual_guard_depth, engine._manual_flag, manual_busy_reason, engine.is_busy()) == (0, '', '', False)`；手工设置活跃 `RunLease` 后仍成功打开对话框且无警告，输出 `REPRO2 idle open: opened= [(0, '', '', False)] warnings= []`、`REPRO2 active_lease open: opened= [(0, '', '', True)] warnings= []`，证明未持有守卫也不拒绝租约活跃启动。
+3. **P2 HEAD 后旧 Repo 缓存**：隔离双端仓库远端领先，定时 tick 快进后实际 HEAD=`dbdc6dae`、`w.repos[p].head` 仍为旧 `1bb27f15`，随后直接 `relay.preview(w.repos[p], ...)` 抛出 `Stop: 仓库已变化，请重新扫描`（`REPRO3 after tick actual_head: dbdc6dae cached_head: 1bb27f15 ...`、`REPRO3 old_repo_preview_error: Stop 仓库已变化，请重新扫描`）。
+4. **P2 同 tick 其余计划排队**：两个 interval 60 分钟计划同 `due=1700003600`，假 runner 推进假时钟 600 秒；修复前 tick 返回两条 `ran`（`('a','ran',True,1700003600), ('b','ran',True,1700003600)`），runner 调用为 `('a', 1700003600.0, 1700000000.0), ('b', 1700003600.0, 1700000600.0)`，即第二个计划在首个完成后延迟 10 分钟执行且使用最初 `now_ts`（`REPRO4 outcomes: ...`）。
+
+### 12.4 修复实现、综合查漏与测试
+
+- 实现文件：
+  - `scheduled_sync.py`：`_RepoExecutor.run` 就绪集合预检；`ScheduledSyncEngine._process_due(..., other_due=..., skipped_outcomes=...)` 在预留首个租约后消费其余同 tick 到期计划；`tick` 单 tick 最多执行一个计划并回退候选；`_advance_skipped_plans` 后置未来重排；执行段 `BaseException` 租约清理。
+  - `app.py`：`open_dsh_pack` 手动守卫与 `_dsh_pack_dialog`/`closeEvent` 保护；`_refresh_scheduled_repos` 并在 `_handle_scheduled_batch` 调用；`_scheduled_manual_busy_reason` 纳入设备总览刷新，`_device_busy` 纳入定时租约，`open_device_status`/`open_device_preview`/`open_device_settings` 中文拒绝定时忙碌；`closeEvent` 设备延迟关闭暂停定时器、重开总览恢复。
+  - 规格：本文件 §3.1/§4.1/§10.2/§11 修订注记与本节；`device-status.md` 追加 §16 衔接；`scan-performance.md` 更新 `tools/scan_bench.py` 路径与哨兵测试说明。
+- 新增核心测试（`test_scheduled_sync.py` 新增 `ReviewRound2Tests` 2 项）：
+  1. `test_ready_scope_precheck_skips_before_git_side_effects`：默认领先推送与自动快照脏仓在就绪集合缺失时均在 `inspect/fetch/preview_snapshot/save_snapshot/publish/run` 前跳过（patch 这些入口抛错断言零调用），远端/本地/未跟踪文件不变；部分就绪时就绪仓推送成功、未就绪仓跳过且继续；忽略原因优先；`workspace_repos=None` 旧契约兼容。
+  2. `test_multiple_due_plans_same_tick_consume_others_without_queueing`：2/3 计划同 tick 仅首个 `ran`，其余 `skipped` 中文“同一轮检查/不排队”、`last_slot`/`last_skip_at`/`next_run_at`/generation 正确且无延迟调用；假时钟推进 10 分钟越过 5 分钟周期后已跳过计划 next 仍严格未来；混合 paused/未到期不受影响；首个 runner 异常仍释放租约、后续不执行；首个作用域不可用未取得租约时回退执行下一候选；重复 tick 无重复。
+- 新增集成测试（`test_scheduled_integration.py` 新增 6 项，共 17 项）：
+  1. `test_catalog_mismatch_ready_scope_skips_default_and_auto_snapshot`：清单地址不匹配使 `display_catalog` 将仓库移出 `self.repos` 后，`_scheduled_scope_for` 不含该键；默认模式与自动快照定时批次均因不在就绪列表跳过，零提交/零推送/零远端变化。
+  2. `test_scheduled_refresh_updates_repo_cache_for_manual_followup`：定时快进后 `self.repos[p].head` 与当前 HEAD 一致、其他仓库对象/勾选/行/结果中心批次不变，直接预览及无需重扫的手动 `prepare` 不再报“仓库已变化”。
+  3. `test_scheduled_refresh_after_auto_snapshot_and_safe_concurrency`：自动快照仅快照未推送后缓存刷新为本地快照 head，直接 `preview_snapshot` 与后续手动保存快照可用；扫描令牌存在或 `app.inspect` 异常时不覆盖缓存/不崩溃，恢复后仅刷新受影响仓库且结果中心批次保持。
+  4. `test_dsh_manual_guard_blocks_tick_rejects_lease_and_releases`：假 DSH 对话框 `exec()` 内验证 `_manual_guard_depth==1`、引擎手动标志/`status().manual_busy`、定时 tick 跳过并记录含“DSH 配置打包与同步/不排队”的中文原因、不产生批次；返回后守卫完全释放且下一槽位正常执行；活跃租约时拒绝构造对话框并中文提示；`exec()` 异常与早退路径均释放守卫。
+  5. `test_dsh_export_worker_active_tick_skips_and_guard_releases`：脚本化真实 `DshPackDialog` 与真实 `Worker`、阻塞 `export_dsh_config` 模拟 DSH 导出 worker 活跃，期间定时 tick 跳过（中文原因、generation 0、无批次、导出仍活跃），导出完成后 `.gitignore` 生成且密钥不落同步目录，关闭对话框后守卫释放、下一槽位成功推送。
+  6. `test_device_refresh_mutex_and_delayed_close_timer_pause`：设备总览刷新中定时 tick 跳过并记录“多设备状态总览正在刷新”；定时租约活跃时打开多设备状态总览/设置均中文拒绝；设备延迟关闭期间定时器暂停并在重新打开总览取消延迟关闭时恢复，空闲关闭后引擎停止。
+- 综合查漏：修复前通过 `gh api repos/lidefender/RepoRelay/pulls/13/comments` 只读核查 PR #13 当前审查评论为 4 条（`5070813801`/`5072839085`/`5072923362`/`5073032196`），无新增；合并 main 后保留第一轮 8 条修复及测试；`tools/scan_bench.py` 与哨兵测试适配完成；`device-status`/`scan-performance` 衔接记录与代码一致；文档最终收尾留给后续 Copilot worker。
+- 验证命令与结果：
+  - `~/.venvs/reporelay/bin/python -m py_compile *.py tools/scan_bench.py`：通过。
+  - `git -c core.whitespace=cr-at-eol diff --check`：通过。
+  - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`）：全量 **274 项，273 项通过、1 项跳过**（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换实测），耗时 **314.545 秒**，OK；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能/第一轮 8 条修复、0.26.0 定时同步与本次 4 条审查修复，无 QThread Destroyed 告警、无重复方法覆盖。
+  - `HOME=$(mktemp -d) QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python tools/scan_bench.py`（运行后删除临时 HOME）：退出码 0，30/100 仓冷热共 12 行有效、每轮 Git 调用 3 次；真实 `~/.reporelay` 运行前后均不存在，临时 HOME 未生成 `.reporelay`。原始输出：
+```
+30 1 cold 152.0 195.9 152.0 3
+30 1 hot 24.8 58.3 10.5 3
+30 2 cold 11.1 62.8 11.1 3
+30 2 hot 24.8 59.0 9.6 3
+30 3 cold 11.5 64.2 11.5 3
+30 3 hot 27.8 62.9 12.0 3
+100 1 cold 14.7 172.7 15.4 3
+100 1 hot 30.1 170.3 15.4 3
+100 2 cold 13.6 178.6 15.2 3
+100 2 hot 31.7 170.0 15.9 3
+100 3 cold 18.7 181.0 15.9 3
+100 3 hot 33.4 172.3 16.7 3
+```
+    三次中位数：30 冷首行/完成/最大间隔 11.5/64.2/11.5 ms，30 热 24.8/59.0/10.5 ms，100 冷 14.7/178.6/15.4 ms，100 热 31.7/170.3/15.9 ms；与 0.26.0 前次记录和 main 迁移后记录整体持平或略优，未见退化。
+- 待确认/限制：真实 GitHub 网络（SSH/gh 授权、私有远端）、Windows 实机、大型仓库与真实睡眠/唤醒待现场验证；跨根计划仍仅当前已扫描工作区执行；定时完成后仅刷新白名单动作的受影响仓库内部缓存，不自动改写表格列/结果中心/勾选，不刷新设备总览；DSH 直接实例化 `DshPackDialog` 无主窗口守卫（经菜单 `open_dsh_pack` 才受定时互斥保护）；`docs/开发状态.md`/`docs/开发记录.md` 文档最终收尾由后续 Copilot worker 完成；未合并、未批准、未打 tag、未发布、未触发 Windows Release 工作流。
