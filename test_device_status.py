@@ -1052,6 +1052,47 @@ class DeviceStatusCoreTests(unittest.TestCase):
         self.assertEqual(ds.filter_rows(overview.rows, query="不存在"), [])
         self.assertEqual(ds.filter_rows(overview.rows, risk_only=True, status="any"), risk)
 
+    def test_measure_workspace_exclude_filters_before_identity_and_measure(self):
+        pair = self.make_pair()
+        ignored = pair["repo_a"]
+        normal = pair["ws_a"] / "项目二"
+        clone_of(pair["biz"], normal)
+        events = []
+
+        def identity_for(path):
+            p = Path(path).resolve()
+            events.append(("identity", p))
+            return ""
+
+        def exclude(path):
+            p = Path(path).resolve()
+            events.append(("exclude", p))
+            return p == ignored.resolve()
+
+        with patch.object(relay, "fetch", wraps=relay.fetch) as fetch, \
+                patch.object(ds, "measure_repo", wraps=ds.measure_repo) as measure:
+            measurement = ds.measure_workspace(
+                pair["ws_a"], identity_for=identity_for, now=self.t0, exclude=exclude)
+        self.assertEqual(measurement.errors, ())
+        self.assertEqual([r.repo_path.resolve() for r in measurement.repos], [normal.resolve()])
+        self.assertEqual([p for kind, p in events if kind == "identity"], [normal.resolve()])
+        self.assertIn(("exclude", ignored.resolve()), events)
+        self.assertLess(events.index(("exclude", normal.resolve())),
+                        events.index(("identity", normal.resolve())))
+        self.assertEqual(measure.call_count, 1)
+        self.assertEqual(Path(measure.call_args.args[0]).resolve(), normal.resolve())
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(Path(fetch.call_args.args[0].path).resolve(), normal.resolve())
+
+        with patch.object(relay, "fetch", wraps=relay.fetch):
+            all_states = ds.measure_workspace(pair["ws_a"], now=self.t0).repos
+        self.assertEqual({s.repo_path.resolve() for s in all_states},
+                         {ignored.resolve(), normal.resolve()})
+        with patch.object(relay, "scan", side_effect=relay.Stop("模拟扫描错误")):
+            failed = ds.measure_workspace(pair["ws_a"], fetch=False, exclude=exclude)
+        self.assertEqual(failed.repos, ())
+        self.assertEqual(failed.errors, ("模拟扫描错误",))
+
 
 if __name__ == "__main__":
     unittest.main()

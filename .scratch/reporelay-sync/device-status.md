@@ -129,7 +129,7 @@
 - 未提交计数：`git status --porcelain=v1 -z --no-renames --untracked-files=normal --ignore-submodules=none` 条目数（已暂存/未暂存/未跟踪均计入，只保存数量，不保存名称）。
 - `fetch=True` 时调用 `relay.fetch(repo, key, allow_new=True)` 取得上游提交，再按 §2.1 计算 `ahead/behind`：上游为空且本地有提交时 `ahead=rev-list --count HEAD`；上游有提交且本地无提交（unborn HEAD）时 `ahead=0`、`behind=rev-list --count upstream`；两者均有提交时 `rev-list --left-right --count head...upstream`；上游为空且本地为空时 `synced`。远端分支被删除时按 `ahead`（远端尚无该分支）处理。`fetch` 或计数失败归 `unknown`，不沿用旧值。允许 Git 更新对象库/`FETCH_HEAD`，但不得修改业务仓库分支、远端配置、HEAD 或提交历史。
 - `fetch=False`（未开启快照交换时使用，禁止网络请求）：只做 `inspect` + 本地状态计数；冲突归 `conflict`，`MergePending` 归 `unknown`，`inspect` 失败归 `unknown`；本地有未提交改动归 `dirty`（摘要注明未核验远端）；本地干净归 `unknown`（原因「未开启多设备状态交换且未核验远端，状态未知」）；绝不产生「已同步」。
-- `measure_workspace(root, *, key="", identity_for=None, now=None, fetch=True) -> WorkspaceMeasurement(repos, errors)`：复用 `relay.scan(root)` 逐仓调用 `measure_repo`；`identity_for(path) -> key` 可为各仓解析凭证（缺省使用统一 `key`）；保留扫描错误中文信息。仓库本地路径仅保存在内存/界面的 `RepoState.repo_path`（不序列化）。
+- `measure_workspace(root, *, key="", identity_for=None, now=None, fetch=True, exclude=None) -> WorkspaceMeasurement(repos, errors)`：复用 `relay.scan(root)` 逐仓调用 `measure_repo`；`identity_for(path) -> key` 可为各仓解析凭证（缺省使用统一 `key`）；`exclude(path) -> bool` 可选，仅作用于 `relay.scan` 发现的路径，在调用 `identity_for` 与 `measure_repo` 之前过滤（排除项零凭证解析、零测量、零 fetch）；默认 `None` 行为与返回结构不变，`scan` 错误仍保留中文信息。仓库本地路径仅保存在内存/界面的 `RepoState.repo_path`（不序列化）。（2026-12-29 第 4 条审查修复新增 `exclude` 参数，详见 §13。）
 - `suggested_preview_mode(status)`：`dirty -> "snapshot"`，`ahead -> "push"`，`behind/diverged/conflict/unknown -> "sync"`。未知或错误情况下由主窗口现有预览流程再次核验并给出中文原因。
 
 ## 4. 诚实语义
@@ -160,7 +160,7 @@
 - 入口：菜单栏 `同步 → 多设备状态总览…`（可另加工具栏按钮「设备状态」），打开 `DeviceStatusDialog` 或嵌入 `DeviceStatusView`；设置入口 `同步 → 多设备状态设置…`（或总览面板内打开 `DeviceSettingsDialog`）。
 - 设置：复用主窗口 `QSettings`（`DeviceSettings.load(self.settings)` / `.save(self.settings)`，键 `device_status_v1`），字段为开关 `enabled`、快照远端 `remote`、分支 `branch`、目录 `directory`、设备名 `device_name`、过期阈值 `expiry_seconds`；设备 ID 自动生成并持久化。
 - 凭证：复用 `self.accounts`。快照存储操作使用 `self.accounts.identity(store_dir, settings.remote)`（标准 GitHub 远端按所有者自动匹配；所有者未配置时按现有规则返回未配置身份，展示授权失败中文原因，不静默降级；也可显式选择登录名）；业务仓库实测继续按现有逐仓 `self.accounts.identity(path, repo.url, self.accounts.selected(path, repo.url))`；不保存 token、不改全局账号。
-- 本机仓库范围：优先复用主窗口当前 `self.repos` 中已加载仓库（含外部目录项目，不含已忽略/缺失/关联工作树）的本地路径与凭证；无现成状态时调用 `device_status.measure_workspace(self.root, identity_for=lambda p: identity, fetch=settings.enabled)`（`identity_for` 接收路径，返回该仓凭证）。总览口径与主表当前扫描结果保持一致；外部目录、忽略、缺失、工作树按主窗口现有规则处理并在总览说明。
+- 本机仓库范围：优先复用主窗口当前 `self.repos` 中已加载仓库（含外部目录项目，不含已忽略/缺失/关联工作树）的本地路径与凭证；无现成状态时回退：先用 `relay.scan(self.root)` 发现路径并按主线程快照的忽略集（精确路径匹配）与关联工作树排除，再对未排除路径解析凭证并调用 `measure_repo(..., fetch=settings.enabled)`（即 `measure_workspace(..., identity_for=..., fetch=..., exclude=...)`）；外部目录项目同样先过滤忽略/关联工作树，忽略路径零凭证解析、零测量、零远端 fetch。总览口径与主表当前扫描结果保持一致；外部目录、忽略、缺失、工作树按主窗口现有规则处理并在总览说明。（2026-12-29 第 4 条审查修复前移过滤顺序，详见 §13。）
 - 刷新时机：打开总览时、点击「刷新」时、批量同步/推送/拉取完成并已有新仓库状态后（非繁忙时）、启用或修改设备快照设置后。刷新流程（provider，在后台线程执行，配置与身份在主线程快照）：`enabled` 时先 `measure_workspace(..., fetch=True)`，再 `report_snapshot(...)` 上报本机快照，再 `collect_overview(..., pull_result=store.pull(key))`；未启用时仅 `collect_overview(..., pull_result=None)`，传入已有本机状态或 `fetch=False` 本地测量，不调用 `SnapshotStore`、不发网络请求。
 - 上报 API：`report_snapshot(settings, local_statuses, *, key="", store=None, workdir=None, protected_remotes=(), protected_paths=(), now=None) -> PublishResult`；未启用立即返回 `disabled` 且不触网；失败原因中文展示，不阻断本机总览。
 - 预览回调：`on_open_preview(repo_path, mode)`；主窗口实现校验路径在当前 `self.repos`/`self.rows` 且未忽略（不在列表中时提示先重新扫描，不暗中改主表），随后调用现有 `self.operate_mode(mode, paths=[Path(repo_path)], repo_states=...)`；后续确认、结果中心、失败重试全部复用现有 `SyncResultCenter` 与 `operate()` 流程，不新增结果模型。`self.root` 为空时提示先选择工作目录。
@@ -378,3 +378,51 @@ view = device_ui.DeviceStatusView(
 - 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 210 项，209 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 208.715 s，OK；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能与本次新增回归，未弱化既有断言，测试资源为临时目录/临时 QSettings/本地裸仓，未连接真实 GitHub，日志中无 `QThread: Destroyed` 告警。
 - 文件边界：仅修改/迁移清单内文件（`device_ui.py`、`app.py`、`tools/scan_bench.py`、根 `scan_bench.py` 删除、`test_device_ui.py`、`test_device_integration.py`、`test_scan_performance.py`、本规格、`scan-performance.md`）；未改 `README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md`、`relay.py`、`large_files.py`、`scheduled_sync.py`、`.github/workflows/release.yml`、`updater.py`、`build_win.py`；未合并/修改 PR #13 或 main、未打 tag、未发布、未触发 Windows Release 工作流。
 - 待办/边界：`README.md`/`docs/开发状态.md`/`docs/开发记录.md` 最终文档收尾由后续 Copilot worker 负责；真实 GitHub 私有快照远端、SSH/gh 真实网络、真实双设备与 Windows 实机由后续独立盲验 worker 负责。
+
+## 13. 第 1/2 轮返工：PR #10 第 4 条审查（忽略仓库不可触发远端访问，2026-12-29）
+
+### 13.1 代码前增量规格预审
+
+- 审查来源：环境无 `spawn_teammate`，按 `AGENTS.md` 第 5 节降级为只读子智能体 `spec-reviewer`（Explore，只读，未修改任何文件）；未传入模型覆盖参数，沿用父会话原模型配置（`ccs-claude-syntecdsh--szit/deepseek-v4.1-flash[1m]`）。
+- 预审范围：`AGENTS.md`/`CLAUDE.md`、`README.md`、`CONTEXT.md`、`docs/开发状态.md`、`docs/开发记录.md` 最近记录、本规格（§3.4、§6、§10.2、§12）、`app.py`（`_device_provider_factory`、`rescan`、忽略/工作树/外部目录）、`device_status.py`（`measure_workspace`/`measure_repo`）、`relay.scan`、`test_device_integration.py`/`test_device_status.py`/`test_app.py` 相关测试。
+- 审查结论（有条件通过，逐条采纳）：
+  1. `exclude=None` 为最小 additive API，可把过滤前移至 `relay.scan` 之后、`identity_for`/`measure_repo`/`relay.fetch` 之前，默认行为不变；参数置于关键字参数末尾并在 docstring 说明仅作用于扫描发现的路径、接收 `Path`、scan 错误与返回结构不变。
+  2. 线程快照：`ignored` 副本、`worktrees`（转为 tuple）、`extras` 快照与 `skip_path` 闭包均在 `_device_provider_factory` 主线程捕获，后台 provider 不读取 `self.ignored`/`self.worktrees`；所有分支复用同一判定。
+  3. 统一排除语义与现有规则一致：`p in ignored` 为精确路径比较（不扩展为父目录递归包含），关联工作树才使用 `p == wt or wt in p.parents`；`extras` 保留 `is_dir`/`linked` 及排序/去重，额外在构造时排除 ignored/worktree。
+  4. 测试补齐：全部忽略回退（零 `relay.inspect`、零 `Accounts.identity`、零 `measure_repo`、零 `relay.fetch`，用阻塞 gate 验证无需等待即可完成/关闭）；部分忽略与未扫描/空 rows/repos 回退（先 scan 再过滤，调用顺序为 scan -> 正常仓 identity -> measure_repo -> fetch，忽略仓零调用）；disabled/busy/invalid 的 `fetch=False` 回退（忽略仓零 inspect/identity/measure/fetch，正常仓仍测量且不误报已同步）；ignored extras（fallback 中忽略外部目录零调用，未忽略 extra 正常测量并显示，去重/排序语义保持）。
+  5. 规格同步：已更新 §3.4 `measure_workspace` 签名/语义与 §6 本机仓库范围/回退过滤顺序；本节记录取代旧描述，不覆盖历史章节。
+  6. 文件边界：仅 `app.py`、`device_status.py`、相关测试与本规格；不改 README/docs/版本/打包/PR #13/main，不构建、不打 tag、不发布；文档收尾仍由后续 Copilot worker 负责。
+- 冲突处理：无无法安全判断的阻塞冲突；忽略/工作树语义以现有 `resync`/fallback 过滤为准，未扩大忽略的父目录递归语义；`measure_workspace` 旧调用保持兼容。
+
+### 13.2 第 4 条审查复现（修复前，head `5c53bc5`）
+
+- 只读复现脚本（隔离临时目录、临时 QSettings、本地裸仓、离屏 Qt，不访问真实网络/用户仓库）：窗口扫描根目录含一个仓库后通过 `ignore_project` 忽略该仓，使 `w.rows == {}`、`w.repos == {}`、`w.ignored == {忽略仓}`；保存 enabled 设备状态设置（独立本地裸快照远端）；包装 `Accounts.identity`、`device_status.measure_repo`、`device_status.measure_workspace`、`relay.fetch` 记录调用，并在忽略仓 `relay.fetch` 处等待 `threading.Event` gate。
+- 复现证据（当前代码）：provider 刷新进入 fallback 后记录到 `measure_workspace(root, fetch=True)` 被调用；忽略仓路径上 `Accounts.identity`、`measure_repo(path, fetch=True)`、`relay.fetch(path, allow_new=True)` 均被调用；gate 未释放时 provider 线程保持阻塞（`provider blocked on ignored repo fetch without gate release: True`）；provider 完成后 `overview rows for ignored repo: []`，说明是测量/访问完成后才隐藏。确认第 4 条审查成立。
+
+### 13.3 修复逻辑与调用顺序
+
+- `device_status.py`：`measure_workspace(root, *, key="", identity_for=None, now=None, fetch=True, exclude=None)` 新增可选 `exclude` 关键字参数；在 `relay.scan(root)` 发现路径后、调用 `identity_for(path)` 与 `measure_repo(path, chosen, ...)` 之前执行 `if exclude is not None and exclude(path): continue`。排除路径零凭证解析、零 `measure_repo`、零 `relay.fetch`；`relay.scan` 的 `Stop`/`OSError` 错误处理、`WorkspaceMeasurement(repos, errors)` 返回结构、排序顺序与默认 `exclude=None` 行为不变。
+- `app.py` `_device_provider_factory`：
+  - 主线程快照 `ignored = {Path(p) for p in self.ignored}` 与 `worktrees = tuple(Path(p) for p in self.worktrees)`，定义 `skip_repo(path)`：`path in ignored or any(path == wt or wt in path.parents for wt in worktrees)`（保持既有精确忽略路径比较，仅关联工作树做父路径包含判定，不扩大忽略父目录递归语义）。
+  - 现有 `paths` 分支继续先按 `skip_repo` 过滤当前 `self.rows`/`self.repos`，再解析凭证；`extras` 列表构造在既有 `is_dir`/`not linked` 条件外增加 `not skip_repo(Path(p))`，被忽略外部目录不进入 fallback。
+  - fallback（`paths` 为空：全部忽略、未扫描/无当前列表、部分忽略且无行等）把 `skip_repo` 快照传入 `measure_workspace(fb_root, identity_for=..., fetch=fetch, exclude=skip_repo)`；`identity_for` 与 `measure_repo` 仅对未排除路径执行；返回后保留防御性过滤，`fb_extras` 循环先 `skip_repo(ext)` 再解析凭证/测量，保留 `seen` 去重与排序顺序。
+  - 所有刷新分支（enabled `fetch=True`、disabled / busy_now / invalid 的 `fetch=False`）统一经 `measure_local` 的 `paths` 或 fallback 路径先过滤后凭证/测量/远端；忽略仓零 `inspect`、零 `Accounts.identity`、零 `measure_repo`、零 `relay.fetch`。快照远端自身 `store_key` 身份解析不属于业务仓库访问，保持既有行为。
+- 规格同步：§3.4 `measure_workspace` 签名/语义与 §6 本机仓库范围/回退过滤顺序已更新为 `exclude` 参数及先过滤后凭证/测量。
+
+### 13.4 测试覆盖与断言
+
+- `test_device_status.py` 新增 `test_measure_workspace_exclude_filters_before_identity_and_measure`：断言 excluded 路径零 `identity_for`/`measure_repo`/`fetch` 调用、未排除路径正常测量与 fetch、`exclude` 先于 `identity_for` 调用、默认 `exclude=None` 仍测量全部仓库、`relay.scan` 错误仍返回空 repos + 中文错误且不触网。
+- `test_device_integration.py` 新增 4 项：
+  1. `test_all_ignored_fallback_skips_inspect_identity_measure_fetch`：持久化 ignored 后窗口扫描 rows/repos 为空、全部仓库被忽略，开启状态交换打开总览；用阻塞 gate 包装忽略仓 fetch，断言 provider 在 gate 未释放时仍快速完成（elapsed < 5s、blocked gate 未触发），忽略仓零 `relay.inspect`/`Accounts.identity`/`measure_repo`/`relay.fetch`，`relay.scan` 有执行，总览 `enabled=True`、无本机行/无已同步、横幅含「未上报本机快照」，快照远端无设备文件（未上报空快照）。
+  2. `test_partial_ignore_and_unscanned_fallback_filter_before_calls`：已扫描部分忽略窗口只呈现正常仓，忽略仓零 inspect/identity/measure/fetch，正常仓 identity/measure/fetch 且为 `远端实测/已同步`；未扫描/空 rows+repos 的 fallback 场景（blanks root+ignored）断言调用顺序 `scan -> 正常仓 identity -> measure_repo -> fetch`（含正常仓两次 inspect），忽略仓零事件，正常仓仍刷新且总览正确呈现。
+  3. `test_fallback_disabled_and_invalid_skip_ignored_before_calls`：未开启（disabled）与启用但配置无效（invalid）的 fallback `fetch=False` 分支，忽略仓零 inspect/identity/measure/fetch，正常仓以 `fetch=False` 测量、来源本机本地且不显示已同步，`relay.fetch` 零调用，中文状态横幅正确。
+  4. `test_fallback_ignored_extras_filtered_before_identity_measure_fetch`：fallback 的 extras 分支含被忽略外部目录与两个正常外部目录，忽略 extra 零调用，正常 extras 按排序路径解析凭证/测量/fetch 且无重复，总览显示正常外部仓 `远端实测/已同步`，忽略项不显示。
+- 回归确认前三条修复与 `tools/scan_bench.py` 迁移测试保持通过，未弱化既有断言。
+
+### 13.5 验证结果（macOS 26.3 arm64，Python 3.10.20，Git 2.50.1，PySide6 6.10.3）
+
+- `~/.venvs/reporelay/bin/python -m py_compile *.py tools/scan_bench.py`：通过。
+- `git -c core.whitespace=cr-at-eol diff --check`：通过。
+- 新增定向：`test_measure_workspace_exclude_filters_before_identity_and_measure` 通过（0.398 s）；4 项新增集成测试全部通过（2.702 s）。
+- 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 215 项，214 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 213.722 s，OK；正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`，日志无 `QThread: Destroyed` 告警；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能与前三/第 4 条审查回归。
+- 范围边界：仅修改 `app.py`、`device_status.py`、`test_device_status.py`、`test_device_integration.py` 与本规格；未改 README.md、docs/开发状态.md、docs/开发记录.md、version.py、CONTEXT.md、relay.py、large_files.py、tools/scan_bench.py、scheduled_sync.py、updater.py、build_win.py、.github/workflows/release.yml 及其他规格；未碰 PR #13（仍 `cf6597a`）/main，未合并、未批准、未打 tag、未发布；文档收尾留给后续 Copilot worker，真实在线/实机由独立盲验 worker 负责。

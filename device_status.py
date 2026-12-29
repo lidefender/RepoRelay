@@ -1542,13 +1542,16 @@ class WorkspaceMeasurement:
     errors: tuple[str, ...] = ()
 
 
-def measure_workspace(root, *, key="", identity_for=None, now=None, fetch=True):
+def measure_workspace(root, *, key="", identity_for=None, now=None, fetch=True, exclude=None):
+    """复用 relay.scan 测量工作区仓库；exclude(path) 为真时在凭证解析与测量前跳过。"""
     try:
         paths, scan_errors = relay.scan(root)
     except (Stop, OSError) as exc:
         return WorkspaceMeasurement((), (str(exc),))
     states = []
     for path in sorted(paths):
+        if exclude is not None and exclude(path):
+            continue
         chosen = identity_for(path) if identity_for is not None else key
         states.append(measure_repo(path, chosen, now=now, fetch=fetch))
     return WorkspaceMeasurement(tuple(states), tuple(scan_errors))

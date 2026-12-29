@@ -1023,13 +1023,14 @@ class Window(QMainWindow):
         fallback = None
         if root is not None:
             ignored = {Path(p) for p in self.ignored}
-            worktrees = [Path(p) for p in self.worktrees]
+            worktrees = tuple(Path(p) for p in self.worktrees)
+
+            def skip_repo(path):
+                return path in ignored or any(
+                    path == wt or wt in path.parents for wt in worktrees)
+
             candidates = {Path(p) for p in (*self.rows, *self.repos)}
-            paths = sorted(
-                (p for p in candidates
-                 if p not in ignored
-                 and not any(p == wt or wt in p.parents for wt in worktrees)),
-                key=str)
+            paths = sorted((p for p in candidates if not skip_repo(p)), key=str)
             for p in paths:
                 url = repo_urls.get(p, "")
                 identities[p] = clone.identity(p, url) if url else clone.identity(p, "")
@@ -1037,9 +1038,9 @@ class Window(QMainWindow):
                 extras = sorted(
                     (Path(p) for p in self.extras
                      if Path(p).is_dir() and not linked(Path(p))
-                     and not any(Path(p) == wt or wt in Path(p).parents for wt in worktrees)),
+                     and not skip_repo(Path(p))),
                     key=str)
-                fallback = (Path(root), ignored, worktrees, extras, clone)
+                fallback = (Path(root), skip_repo, extras, clone)
         secret_paths = set()
         if clone.legacy:
             secret_paths.add(str(clone.legacy))
@@ -1078,7 +1079,7 @@ class Window(QMainWindow):
                     states.append(device_status.measure_repo(
                         p, identities.get(p, ""), fetch=fetch))
             elif fallback is not None:
-                fb_root, fb_ignored, fb_worktrees, fb_extras, fb_accounts = fallback
+                fb_root, fb_skip, fb_extras, fb_accounts = fallback
 
                 def identity_for(p):
                     try:
@@ -1088,17 +1089,20 @@ class Window(QMainWindow):
                     return fb_accounts.identity(p, repo.url)
 
                 measurement = device_status.measure_workspace(
-                    fb_root, identity_for=identity_for, fetch=fetch)
+                    fb_root, identity_for=identity_for, fetch=fetch,
+                    exclude=fb_skip)
                 seen = set()
                 for state in measurement.repos:
                     if state.repo_path is None:
                         continue
                     p = Path(state.repo_path)
-                    if p in fb_ignored or any(p == wt or wt in p.parents for wt in fb_worktrees):
+                    if fb_skip(p):
                         continue
                     seen.add(p)
                     states.append(state)
                 for ext in fb_extras:
+                    if fb_skip(ext):
+                        continue
                     if ext not in seen:
                         states.append(device_status.measure_repo(
                             ext, identity_for(ext), fetch=fetch))

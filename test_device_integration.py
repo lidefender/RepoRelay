@@ -1,4 +1,5 @@
 """多设备状态总览与主窗口的离屏集成测试：仅临时目录、临时 QSettings 与本地裸仓。"""
+import contextlib
 import json
 import os
 import shutil
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 import app
 import device_status as ds
 import device_ui
+import relay
 from accounts import Accounts
 from relay import Stop, run
 
@@ -179,6 +181,65 @@ class DeviceIntegrationTests(unittest.TestCase):
                 continue
             return row
         raise AssertionError(f"未找到总览行：{repo_path or device_name or source}")
+
+    @contextlib.contextmanager
+    def record_repo_calls(self, ignored_paths, *, blocked_gate=None):
+        """记录工作区扫描/凭证/测量/fetch 调用；忽略仓若被调用 fetch 则阻塞并可断言失败。"""
+        ignored = {Path(p).resolve() for p in ignored_paths}
+        calls = {
+            "scan": [], "inspect": [], "identity": [], "measure": [], "fetch": [],
+            "measure_fetch": [], "events": [], "blocked": threading.Event(),
+        }
+        orig_scan = relay.scan
+        orig_inspect = relay.inspect
+        orig_identity = Accounts.identity
+        orig_measure = ds.measure_repo
+        orig_fetch = relay.fetch
+
+        def scan(root, **kwargs):
+            p = Path(root).resolve()
+            calls["scan"].append(p)
+            calls["events"].append(("scan", p))
+            return orig_scan(root, **kwargs)
+
+        def inspect(path, *args, **kwargs):
+            p = Path(path).resolve()
+            calls["inspect"].append(p)
+            calls["events"].append(("inspect", p))
+            return orig_inspect(path, *args, **kwargs)
+
+        def identity(account, path, url, selection=None):
+            p = Path(path).resolve()
+            calls["identity"].append(p)
+            calls["events"].append(("identity", p))
+            return orig_identity(account, path, url, selection)
+
+        def measure(path, key="", **kwargs):
+            p = Path(path).resolve()
+            calls["measure"].append(p)
+            calls["measure_fetch"].append((p, kwargs.get("fetch")))
+            calls["events"].append(("measure_repo", p))
+            return orig_measure(path, key, **kwargs)
+
+        def fetch(repo, key, **kwargs):
+            p = Path(repo.path).resolve()
+            calls["fetch"].append(p)
+            calls["events"].append(("fetch", p))
+            if p in ignored:
+                calls["blocked"].set()
+                if blocked_gate is not None:
+                    blocked_gate.wait(5)
+                raise AssertionError("忽略仓不应访问远端或解析凭证")
+            return orig_fetch(repo, key, **kwargs)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(relay, "scan", scan))
+            stack.enter_context(patch.object(relay, "inspect", inspect))
+            stack.enter_context(patch.object(app, "inspect", inspect))
+            stack.enter_context(patch.object(Accounts, "identity", identity))
+            stack.enter_context(patch.object(ds, "measure_repo", measure))
+            stack.enter_context(patch.object(relay, "fetch", fetch))
+            yield calls
 
     # ---------- 菜单、设置对话框与默认关闭隔离 ----------
 
@@ -896,6 +957,240 @@ class DeviceIntegrationTests(unittest.TestCase):
         self.until(lambda: not w.isVisible() and not dlg.isVisible()
                    and not view.has_pending_workers)
         self.assertFalse(view.is_loading)
+
+    def test_all_ignored_fallback_skips_inspect_identity_measure_fetch(self):
+        case = self.base / "all-ignored"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        ignored_a, _ = self.clone_repo(case, root, "忽略仓A")
+        ignored_b, _ = self.clone_repo(case, root, "忽略仓B")
+        snap = case / "snapshots.git"
+        run(case, "init", "--bare", "-b", "main", snap.name)
+        store_dir = case / "device-store"
+        settings = QSettings(str(case / "window.ini"), QSettings.IniFormat)
+        settings.setValue(
+            "ignored_v1/" + app.hashlib.sha256(str(root).encode()).hexdigest(),
+            json.dumps([str(ignored_a), str(ignored_b)]))
+        w = app.Window(str(root), settings, check_updates=False, device_store_dir=store_dir)
+        w.show()
+        self.windows.append(w)
+        self.wait_window(w)
+        self.assertEqual(w.rows, {})
+        self.assertEqual(w.repos, {})
+        self.assertEqual(w.ignored, {ignored_a, ignored_b})
+        self.save_device_settings(
+            settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id="ignoreddevice001")
+        ignored = {ignored_a.resolve(), ignored_b.resolve()}
+        gate = threading.Event()
+        with self.record_repo_calls(ignored, blocked_gate=gate) as calls:
+            try:
+                started = time.monotonic()
+                w.open_device_status()
+                self.wait_view(w)
+                elapsed = time.monotonic() - started
+            finally:
+                gate.set()
+        self.assertLess(elapsed, 5.0)
+        self.assertFalse(calls["blocked"].is_set())
+        self.assertIn(root.resolve(), calls["scan"])
+        for key in ("inspect", "identity", "measure", "fetch"):
+            self.assertFalse(ignored & set(calls[key]), (key, calls[key]))
+        view = w.device_dialog.view
+        self.assertIsNotNone(view.overview)
+        self.assertTrue(view.overview.enabled)
+        self.assertEqual(view.overview.rows, ())
+        self.assertEqual(view.visible_rows(), [])
+        self.assertEqual(view.last_error, "")
+        self.assertIn("未上报本机快照", view.banner.text())
+        self.assertNotIn("已同步", view.banner.text())
+        self.assertEqual(run(snap, "for-each-ref", "--format=%(refname)"), "")
+
+    def test_partial_ignore_and_unscanned_fallback_filter_before_calls(self):
+        case = self.base / "partial-ignore"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        ignored_repo, _ = self.clone_repo(case, root, "忽略仓")
+        normal_repo, _ = self.clone_repo(case, root, "正常仓")
+        snap = case / "snapshots.git"
+        run(case, "init", "--bare", "-b", "main", snap.name)
+        store_dir = case / "device-store"
+        settings = QSettings(str(case / "window.ini"), QSettings.IniFormat)
+        settings.setValue(
+            "ignored_v1/" + app.hashlib.sha256(str(root).encode()).hexdigest(),
+            json.dumps([str(ignored_repo)]))
+        w = app.Window(str(root), settings, check_updates=False, device_store_dir=store_dir)
+        w.show()
+        self.windows.append(w)
+        self.wait_window(w)
+        self.assertEqual(set(w.rows), {normal_repo})
+        self.save_device_settings(
+            settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id="partialdevice01")
+        ignored = {ignored_repo.resolve()}
+        with self.record_repo_calls(ignored) as calls:
+            w.open_device_status()
+            self.wait_view(w)
+        view = w.device_dialog.view
+        row = self.view_row(view, repo_path=normal_repo)
+        self.assertEqual((row.source, row.status), (ds.SOURCE_LIVE, ds.STATUS_SYNCED))
+        self.assertEqual(len(view.visible_rows()), 1)
+        self.assertEqual(calls["scan"], [])
+        for key in ("inspect", "identity", "measure", "fetch"):
+            self.assertFalse(ignored & set(calls[key]), (key, calls[key]))
+        self.assertIn(normal_repo.resolve(), calls["identity"])
+        self.assertIn(normal_repo.resolve(), calls["measure"])
+        self.assertIn(normal_repo.resolve(), calls["fetch"])
+        w.device_dialog.close()
+
+        # 未扫描/无当前 rows+repos 回退：只设置 root 与 ignored，走 discover 后过滤
+        blank_settings = QSettings(str(case / "blank.ini"), QSettings.IniFormat)
+        self.save_device_settings(
+            blank_settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id="blankdevice00001")
+        blank = app.Window("", blank_settings, check_updates=False,
+                           device_store_dir=store_dir)
+        blank.root = root.resolve()
+        blank.ignored = {ignored_repo}
+        blank.worktrees = []
+        blank.extras = set()
+        blank.rows = {}
+        blank.repos = {}
+        blank.show()
+        self.windows.append(blank)
+        with self.record_repo_calls(ignored) as calls2:
+            blank.open_device_status()
+            self.wait_view(blank)
+        view2 = blank.device_dialog.view
+        row2 = self.view_row(view2, repo_path=normal_repo)
+        self.assertEqual((row2.source, row2.status), (ds.SOURCE_LIVE, ds.STATUS_SYNCED))
+        self.assertEqual(calls2["scan"], [root.resolve()])
+        for key in ("inspect", "identity", "measure", "fetch"):
+            self.assertFalse(ignored & set(calls2[key]), (key, calls2[key]))
+        self.assertIn(normal_repo.resolve(), calls2["identity"])
+        self.assertIn(normal_repo.resolve(), calls2["measure"])
+        self.assertIn(normal_repo.resolve(), calls2["fetch"])
+        repo_events = [
+            (kind, path) for kind, path in calls2["events"]
+            if path in {root.resolve(), ignored_repo.resolve(), normal_repo.resolve()}]
+        self.assertEqual(repo_events[0], ("scan", root.resolve()))
+        self.assertEqual([p for _, p in repo_events if p == ignored_repo.resolve()], [])
+        idx_identity = repo_events.index(("identity", normal_repo.resolve()))
+        idx_measure = repo_events.index(("measure_repo", normal_repo.resolve()))
+        idx_fetch = repo_events.index(("fetch", normal_repo.resolve()))
+        self.assertLess(0, idx_identity)
+        self.assertLess(idx_identity, idx_measure)
+        self.assertLess(idx_measure, idx_fetch)
+
+    def test_fallback_disabled_and_invalid_skip_ignored_before_calls(self):
+        case = self.base / "fallback-fetch-false"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        ignored_repo, _ = self.clone_repo(case, root, "忽略仓")
+        normal_repo, _ = self.clone_repo(case, root, "正常仓")
+        store_dir = case / "device-store"
+        ignored = {ignored_repo.resolve()}
+
+        def blank_window(settings):
+            window = app.Window("", settings, check_updates=False,
+                                device_store_dir=store_dir)
+            window.root = root.resolve()
+            window.ignored = {ignored_repo}
+            window.worktrees = []
+            window.extras = set()
+            window.rows = {}
+            window.repos = {}
+            window.show()
+            self.windows.append(window)
+            return window
+
+        disabled_settings = QSettings(str(case / "disabled.ini"), QSettings.IniFormat)
+        disabled = blank_window(disabled_settings)
+        with self.record_repo_calls(ignored) as calls:
+            disabled.open_device_status()
+            self.wait_view(disabled)
+        view = disabled.device_dialog.view
+        self.assertFalse(view.overview.enabled)
+        self.assertEqual(view.overview.state, ds.DEVICE_DISABLED)
+        row = self.view_row(view, repo_path=normal_repo)
+        self.assertEqual(row.source, ds.SOURCE_LOCAL)
+        self.assertNotEqual(row.status, ds.STATUS_SYNCED)
+        for key in ("inspect", "identity", "measure", "fetch"):
+            self.assertFalse(ignored & set(calls[key]), (key, calls[key]))
+        self.assertEqual(calls["fetch"], [])
+        self.assertEqual(calls["measure_fetch"], [(normal_repo.resolve(), False)])
+        self.assertEqual(calls["identity"], [normal_repo.resolve()])
+        self.assertEqual(calls["scan"], [root.resolve()])
+        disabled.device_dialog.close()
+
+        invalid_settings = QSettings(str(case / "invalid.ini"), QSettings.IniFormat)
+        ds.DeviceSettings(
+            enabled=True, remote="", branch="main", directory="devices",
+            device_id="invaliddevice001", device_name="本机电脑",
+            expiry_seconds=3600).save(invalid_settings)
+        invalid = blank_window(invalid_settings)
+        with self.record_repo_calls(ignored) as calls2:
+            invalid.open_device_status()
+            self.wait_view(invalid)
+        view2 = invalid.device_dialog.view
+        self.assertEqual(view2.overview.state, ds.DEVICE_INVALID)
+        self.assertIn("设备快照设置无效", view2.banner.text())
+        row2 = self.view_row(view2, repo_path=normal_repo)
+        self.assertEqual(row2.source, ds.SOURCE_LOCAL)
+        self.assertNotEqual(row2.status, ds.STATUS_SYNCED)
+        for key in ("inspect", "measure", "fetch"):
+            self.assertFalse(ignored & set(calls2[key]), (key, calls2[key]))
+        self.assertEqual(calls2["fetch"], [])
+        self.assertEqual(calls2["measure_fetch"], [(normal_repo.resolve(), False)])
+        repo_identity = [
+            p for p in calls2["identity"]
+            if p in {ignored_repo.resolve(), normal_repo.resolve()}]
+        self.assertEqual(repo_identity, [normal_repo.resolve()])
+        self.assertEqual(calls2["scan"], [root.resolve()])
+
+    def test_fallback_ignored_extras_filtered_before_identity_measure_fetch(self):
+        case = self.base / "fallback-extras"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        ext_ignored, _ = self.clone_repo(case, case, "extIgnored")
+        ext_a, _ = self.clone_repo(case, case, "extA")
+        ext_b, _ = self.clone_repo(case, case, "extB")
+        snap = case / "snapshots.git"
+        run(case, "init", "--bare", "-b", "main", snap.name)
+        store_dir = case / "device-store"
+        settings = QSettings(str(case / "extras.ini"), QSettings.IniFormat)
+        self.save_device_settings(
+            settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id="extrasdevice001")
+        w = app.Window("", settings, check_updates=False, device_store_dir=store_dir)
+        w.root = root.resolve()
+        w.ignored = {ext_ignored}
+        w.worktrees = []
+        w.extras = {ext_ignored, ext_a, ext_b}
+        w.rows = {}
+        w.repos = {}
+        w.show()
+        self.windows.append(w)
+        ignored = {ext_ignored.resolve()}
+        with self.record_repo_calls(ignored) as calls:
+            w.open_device_status()
+            self.wait_view(w)
+        view = w.device_dialog.view
+        expected = sorted([ext_a.resolve(), ext_b.resolve()], key=str)
+        self.assertEqual(calls["scan"], [root.resolve()])
+        for key in ("inspect", "identity", "measure", "fetch"):
+            self.assertFalse(ignored & set(calls[key]), (key, calls[key]))
+        self.assertEqual(calls["measure"], expected)
+        self.assertEqual(calls["fetch"], expected)
+        self.assertEqual(
+            [p for p in calls["identity"] if p in set(expected) | ignored], expected)
+        rows = [row.repo_path.resolve() for row in view.visible_rows()
+                if row.repo_path is not None]
+        self.assertEqual(set(rows), set(expected))
+        for row in view.visible_rows():
+            if row.repo_path is not None:
+                self.assertEqual((row.source, row.status),
+                                 (ds.SOURCE_LIVE, ds.STATUS_SYNCED))
 
 
 if __name__ == "__main__":
