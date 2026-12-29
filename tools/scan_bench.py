@@ -54,6 +54,7 @@ def fixture(base, size):
 
 def measure(gui, root, size, n):
     settings = QSettings(str(root.parent / f"{n}.ini"), QSettings.IniFormat)
+    plan_path = root.parent / f"scheduled-sync-{size}-{n}.json"
     key = app.hashlib.sha256(str(root).encode()).hexdigest()
     settings.setValue("ignored_v1/" + key, json.dumps([str(root / "repo7")]))
     for mode in ("cold", "hot"):
@@ -61,7 +62,8 @@ def measure(gui, root, size, n):
             first = gap = 0
             start = last = time.perf_counter()
             if mode == "cold":
-                w = app.Window(str(root), settings, check_updates=False)
+                w = app.Window(str(root), settings, check_updates=False,
+                               plan_path=plan_path, scheduled_tick_ms=0)
                 w.show()
             else:
                 w.rescan()

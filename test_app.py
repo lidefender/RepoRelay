@@ -33,7 +33,8 @@ class Desktop(unittest.TestCase):
         run(self.p, "config", "user.email", "gui@example.invalid")
         (self.p / "source").write_text("source")
         run(self.root, "init", "无远端项目")
-        self.w = app.Window(str(self.root), settings)
+        self.w = app.Window(str(self.root), settings,
+                            plan_path=self.base / "scheduled-sync.json", scheduled_tick_ms=0)
         self.w.show()
         self.wait()
         self.addCleanup(self.w.close)
@@ -447,7 +448,8 @@ class Desktop(unittest.TestCase):
         self.wait()
         self.assertFalse(self.w.ignored)
         self.w.close()
-        self.w = app.Window(str(self.root), QSettings(str(self.base / "ui.ini"), QSettings.IniFormat))
+        self.w = app.Window(str(self.root), QSettings(str(self.base / "ui.ini"), QSettings.IniFormat),
+                            plan_path=self.base / "scheduled-sync.json", scheduled_tick_ms=0)
         self.addCleanup(self.w.close)
         self.w.show()
         self.wait()

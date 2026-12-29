@@ -86,7 +86,8 @@ class DeviceIntegrationTests(unittest.TestCase):
     def make_window(self, root, name, *, store_dir):
         settings = QSettings(str(self.base / f"{name}.ini"), QSettings.IniFormat)
         w = app.Window(str(root), settings, check_updates=False,
-                       device_store_dir=store_dir)
+                       device_store_dir=store_dir,
+                       plan_path=self.base / (name + "-scheduled.json"), scheduled_tick_ms=0)
         w.show()
         self.windows.append(w)
         self.wait_window(w)
@@ -801,7 +802,8 @@ class DeviceIntegrationTests(unittest.TestCase):
 
         # root 为空时提示先选择工作目录
         blank = app.Window("", QSettings(str(self.base / "blank.ini"), QSettings.IniFormat),
-                           check_updates=False, device_store_dir=case / "blank-store")
+                           check_updates=False, device_store_dir=case / "blank-store",
+                           plan_path=self.base / "blank-scheduled.json", scheduled_tick_ms=0)
         self.windows.append(blank)
         with self.assertRaises(Stop) as ctx:
             blank.open_device_preview(target, "snapshot")
@@ -997,7 +999,8 @@ class DeviceIntegrationTests(unittest.TestCase):
         settings.setValue(
             "ignored_v1/" + app.hashlib.sha256(str(root).encode()).hexdigest(),
             json.dumps([str(ignored_a), str(ignored_b)]))
-        w = app.Window(str(root), settings, check_updates=False, device_store_dir=store_dir)
+        w = app.Window(str(root), settings, check_updates=False, device_store_dir=store_dir,
+                       plan_path=case / "all-ignored-scheduled.json", scheduled_tick_ms=0)
         w.show()
         self.windows.append(w)
         self.wait_window(w)
@@ -1045,7 +1048,8 @@ class DeviceIntegrationTests(unittest.TestCase):
         settings.setValue(
             "ignored_v1/" + app.hashlib.sha256(str(root).encode()).hexdigest(),
             json.dumps([str(ignored_repo)]))
-        w = app.Window(str(root), settings, check_updates=False, device_store_dir=store_dir)
+        w = app.Window(str(root), settings, check_updates=False, device_store_dir=store_dir,
+                       plan_path=case / "partial-scheduled.json", scheduled_tick_ms=0)
         w.show()
         self.windows.append(w)
         self.wait_window(w)
@@ -1075,7 +1079,8 @@ class DeviceIntegrationTests(unittest.TestCase):
             blank_settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
             expiry_seconds=3600, device_id="blankdevice00001")
         blank = app.Window("", blank_settings, check_updates=False,
-                           device_store_dir=store_dir)
+                           device_store_dir=store_dir,
+                           plan_path=case / "blank-scheduled.json", scheduled_tick_ms=0)
         blank.root = root.resolve()
         blank.ignored = {ignored_repo}
         blank.worktrees = []
@@ -1119,7 +1124,9 @@ class DeviceIntegrationTests(unittest.TestCase):
 
         def blank_window(settings):
             window = app.Window("", settings, check_updates=False,
-                                device_store_dir=store_dir)
+                                device_store_dir=store_dir,
+                                plan_path=case / "blank-window-scheduled.json",
+                                scheduled_tick_ms=0)
             window.root = root.resolve()
             window.ignored = {ignored_repo}
             window.worktrees = []
@@ -1188,7 +1195,8 @@ class DeviceIntegrationTests(unittest.TestCase):
         self.save_device_settings(
             settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
             expiry_seconds=3600, device_id="extrasdevice001")
-        w = app.Window("", settings, check_updates=False, device_store_dir=store_dir)
+        w = app.Window("", settings, check_updates=False, device_store_dir=store_dir,
+                       plan_path=case / "extras-scheduled.json", scheduled_tick_ms=0)
         w.root = root.resolve()
         w.ignored = {ext_ignored}
         w.worktrees = []
@@ -1237,7 +1245,8 @@ class DeviceIntegrationTests(unittest.TestCase):
             "extra_v1/" + app.hashlib.sha256(str(root.resolve()).encode()).hexdigest(),
             json.dumps([str(external_dir.resolve())]))
         w = app.Window(str(root), settings, check_updates=False,
-                       device_store_dir=store_dir)
+                       device_store_dir=store_dir,
+                       plan_path=case / "partial-window-scheduled.json", scheduled_tick_ms=0)
         w.show()
         self.windows.append(w)
         self.wait_window(w)
@@ -2016,6 +2025,27 @@ class DeviceIntegrationTests(unittest.TestCase):
             view.provider_factory = orig_factory
             ds.measure_repo = orig_measure
             ds.report_snapshot = orig_report
+
+
+    def test_all_window_constructions_use_temp_plan_and_disabled_timer(self):
+        import re
+        source = Path(__file__).read_text(encoding="utf-8")
+        calls = []
+        for match in re.finditer(r"app\.Window\(", source):
+            index = match.end()
+            depth = 1
+            while index < len(source) and depth:
+                if source[index] == "(":
+                    depth += 1
+                elif source[index] == ")":
+                    depth -= 1
+                index += 1
+            calls.append(source[match.start():index])
+        self.assertGreaterEqual(len(calls), 8)
+        for call in calls:
+            self.assertIn("plan_path=", call)
+            self.assertIn("scheduled_tick_ms=0", call)
+            self.assertNotIn("~/.reporelay", call)
 
 
 if __name__ == "__main__":

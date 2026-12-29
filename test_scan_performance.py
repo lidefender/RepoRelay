@@ -41,7 +41,8 @@ class ScanPerformance(unittest.TestCase):
         self.other = self.root / "b"
         shutil.copytree(self.p, self.other)
         self.settings = QSettings(str(self.base / "ui.ini"), QSettings.IniFormat)
-        self.w = app.Window(str(self.root), self.settings, check_updates=False)
+        self.w = app.Window(str(self.root), self.settings, check_updates=False,
+                            plan_path=self.base / "scheduled-sync.json", scheduled_tick_ms=0)
         self.w.show()
         self.addCleanup(self.w.close)
         self.wait()
@@ -282,3 +283,83 @@ class ScanPerformance(unittest.TestCase):
             self.assertGreater(float(first), 0)
             self.assertGreaterEqual(float(total), float(first))
             self.assertGreaterEqual(float(gap), 0)
+
+    def test_scan_bench_isolated_plan_timer_and_no_sync(self):
+        from tools import scan_bench
+        bench_base = self.base / "bench"
+        bench_base.mkdir()
+        root = scan_bench.fixture(bench_base, 30)
+        sentinel = self.base / "sentinel-home" / ".reporelay" / "scheduled-sync.json"
+        sentinel.parent.mkdir(parents=True)
+        sentinel_content = '{"version": 1, "plans": [{"sentinel": "must-not-read"}]}\n'
+        sentinel.write_text(sentinel_content, encoding="utf-8")
+        sentinel_stat = sentinel.stat()
+        created = []
+        instances = []
+        default_calls = []
+        store_paths = []
+        real_window = app.Window
+        real_store = app.scheduled.PlanFileStore
+
+        class RecordingWindow(real_window):
+            def __init__(self, *args, **kwargs):
+                created.append({"args": args, "kwargs": dict(kwargs)})
+                super().__init__(*args, **kwargs)
+                instances.append(self)
+
+        class TrackingStore(real_store):
+            def __init__(self, path):
+                store_paths.append(Path(path))
+                super().__init__(path)
+
+        def sentinel_default():
+            default_calls.append(True)
+            return sentinel
+
+        with patch.object(app, "Window", RecordingWindow), \
+                patch.object(app.scheduled, "PlanFileStore", TrackingStore), \
+                patch.object(app.scheduled, "default_plan_path", side_effect=sentinel_default), \
+                patch.object(app.scheduled, "execute_plan",
+                             side_effect=AssertionError("扫描基准不应执行同步计划")), \
+                patch.object(app.scheduled.ScheduledSyncEngine, "tick",
+                             side_effect=AssertionError("扫描基准不应触发定时 tick")), \
+                patch.object(app.scheduled.ScheduledSyncEngine, "run_now",
+                             side_effect=AssertionError("扫描基准不应触发立即试跑")), \
+                patch.object(relay, "publish",
+                             side_effect=AssertionError("扫描基准不应推送")), \
+                patch.object(relay, "save_snapshot",
+                             side_effect=AssertionError("扫描基准不应提交快照")), \
+                patch.object(relay, "fetch",
+                             side_effect=AssertionError("扫描基准不应访问远端")), \
+                patch("builtins.print"):
+            for n in (1, 2):
+                scan_bench.measure(self.gui, root, 30, n)
+
+        self.assertEqual(len(created), 2)
+        self.assertEqual(len(instances), 2)
+        self.assertEqual(default_calls, [])
+        self.assertEqual(len(store_paths), 2)
+        self.assertEqual(len(set(store_paths)), 2)
+        for item in created:
+            kwargs = item["kwargs"]
+            self.assertIn("plan_path", kwargs)
+            self.assertEqual(kwargs.get("scheduled_tick_ms"), 0)
+            plan_path = Path(kwargs["plan_path"])
+            self.assertTrue(plan_path.is_absolute())
+            self.assertTrue(plan_path.is_relative_to(self.base))
+            self.assertNotEqual(plan_path, sentinel)
+            self.assertFalse(plan_path.exists())
+        for path in store_paths:
+            self.assertTrue(path.is_relative_to(self.base))
+            self.assertNotEqual(path, sentinel)
+            self.assertFalse(path.exists())
+        for w in instances:
+            self.assertIsNone(w.scheduled_tick_timer)
+            self.assertEqual(w.scheduled_engine.plans(), ())
+            self.assertEqual(w.scheduled_engine.load_errors, ())
+            self.assertEqual(Path(w.scheduled_store.path), Path(
+                created[instances.index(w)]["kwargs"]["plan_path"]))
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), sentinel_content)
+        after = sentinel.stat()
+        self.assertEqual(after.st_mtime_ns, sentinel_stat.st_mtime_ns)
+        self.assertEqual(after.st_size, sentinel_stat.st_size)

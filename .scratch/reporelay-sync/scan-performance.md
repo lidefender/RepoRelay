@@ -63,6 +63,31 @@ macOS 26.3 arm64，Python 3.10.20，Git 2.50.1，PySide6 6.10.3。在项目根�
 
 2026-12-27 验收：~/.venvs/reporelay/bin/python -m py_compile *.py 与 git -c core.whitespace=cr-at-eol diff --check 通过。QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v 共 170 项，169 通过、1 跳过 Windows 原地替换脚本实测，155.543 s。未新增 Git 配置覆盖。未构建、未发版。
 
+## 0.26.0 收尾复验 · scan_bench.py 隔离修复（2026-12-28）
+
+- 预审自查（S 级小修，未派子智能体）：核对 `tools/scan_bench.py`、`test_scan_performance.py`、`app.Window` 注入接口与 `.scratch/reporelay-sync/scheduled-sync.md` §10；范围为基准脚本计划路径/定时器隔离与对应离屏测试，不改同步逻辑、接口、依赖或用户真实数据，无冲突。
+- 修复：`tools/scan_bench.py` 中唯一 `app.Window(...)` 构造（`measure()`，覆盖 `size` 30/100 与轮次 1–3 的冷启动循环）全部改为 `plan_path=root.parent / f"scheduled-sync-{size}-{n}.json"`（位于每组基准的临时目录）并设置 `scheduled_tick_ms=0`；不再使用 `scheduled.default_plan_path()` 或默认 30 秒定时器，不读取/写入用户真实计划，不触发启动恢复写回、定时 `tick` 或任何同步/网络计划。
+- 新增测试：`test_scan_performance.ScanPerformance.test_scan_bench_isolated_plan_timer_and_no_sync`（使用 `from tools import scan_bench`）。使用 `scan_bench.fixture(..., 30)` 与临时 `HOME` 哨兵计划文件（内容含哨兵且 mtime/size 记录），包装 `app.Window` 记录全部构造参数，包装 `scheduled.PlanFileStore` 记录实际路径，patch `scheduled.default_plan_path` 返回哨兵（断言未被调用），patch `scheduled.execute_plan`、`ScheduledSyncEngine.tick/run_now`、`relay.publish/save_snapshot/fetch` 抛错；连续运行 `measure(..., 1)`、`measure(..., 2)` 验证每次构造均传临时绝对 `plan_path`、`scheduled_tick_ms=0`、`scheduled_tick_timer is None`、无计划/加载错误、存储路径位于临时目录且不存在、哨兵文件内容/大小/时间未变。测试耗时约 1.2 秒。
+- 隔离基准复跑：`HOME=$(临时目录) QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python scan_bench.py`（运行后删除临时 HOME）。外部检查真实 `~/.reporelay` 不存在（运行前后哨兵真实默认计划路径均不存在），临时 HOME 下未生成 `.reporelay/scheduled-sync*.json`，脚本退出码 0、每轮 Git 子进程均为 3 次。
+  - 首次复跑（临时 HOME，冷启动/文件系统噪声较大）：30 仓冷/热完成中位数约 68.6/63.5 ms（首行 12.2/27.0 ms），100 仓冷完成 338.7/291.1/207.2 ms、热完成 203.6/220.8/188.4 ms；脚本断言全通过，未出现定时同步/计划文件访问。
+  - 稳定复跑原始输出（临时 HOME；列：仓数、轮次、冷热、首行 ms、完成 ms、单轮最大间隔 ms、Git 调用数）：
+```
+30 1 cold 221.2 263.5 210.1 3
+30 1 hot 27.3 62.3 10.7 3
+30 2 cold 12.5 67.7 12.5 3
+30 2 hot 23.1 63.0 12.8 3
+30 3 cold 12.1 68.6 12.1 3
+30 3 hot 69.3 106.7 41.2 3
+100 1 cold 17.6 181.7 17.3 3
+100 1 hot 31.2 182.5 17.2 3
+100 2 cold 20.5 196.0 17.7 3
+100 2 hot 33.9 183.4 15.1 3
+100 3 cold 19.0 189.5 19.0 3
+100 3 hot 42.5 211.0 15.6 3
+```
+  - 三次中位数（稳定复跑）：30 冷首行/完成/最大间隔 12.5/68.6/12.5 ms，30 热 27.3/63.0/12.8 ms，100 冷 19.0/189.5/17.7 ms，100 热 33.9/183.4/15.6 ms；相对 0.25.0 记录的中位数（30 冷 18.7/69.5/18.7，30 热 26.9/60.7/10.4，100 冷 16.9/198.2/17.0，100 热 34.7/197.4/17.5）整体持平，30 热/100 冷首行及最大间隔存在正常波动，未见可归因于本次隔离修复的性能退化。样本仍为 macOS 离屏小文件临时目录，不代表大型源码树或 Windows 实机。
+- 验证：`~/.venvs/reporelay/bin/python -m py_compile *.py` 与 `git -c core.whitespace=cr-at-eol diff --check` 通过；`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 全量 238 项，237 通过、1 项跳过（Windows 原地替换实测），耗时 252.304 秒，OK。未改 `README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md`、`committed-large-files.md`；未构建、未发版、未打 tag、未触发工作流。
+
 ## 2026-12-29 第 1/2 轮：基准脚本迁移、总览生命周期修复与下轮衔接
 
 ### 1. 预审与复现（P1 脚本位置）
@@ -102,3 +127,9 @@ macOS 26.3 arm64，Python 3.10.20，Git 2.50.1，PySide6 6.10.3。在项目根�
   2. 将 #13 测试中的 `import scan_bench` 同步改为 `from tools import scan_bench`（或显式按 `tools/scan_bench.py` 路径加载），并把 0.26.0 追加规格/测试入口里的旧根路径与命令同步为 `tools/scan_bench.py`，避免残旧引用或无隔离运行。
   3. 叠加方式：以更新后的 PR #10 为基准整合 #13（合并/变基后重放并在冲突处按上述路径适配），保持 #13 的定时同步执行安全、任务互斥与状态刷新改动与本轮总览延迟关闭/线程收尾修复同时成立；本轮不在 0.25.0 引入 `plan_path`/`scheduled_tick_ms`（本分支尚无定时同步）。
   4. 衔接记录需客观可验证：以 `3142698`（旧 PR #10 head）、本轮 PR #10 新提交、`39ca3bd` 与 `cf6597a`（#13 当前 head）为参照；下轮完成后再据实记录新的提交与验证结果，不预设未知提交哈希。
+
+
+## 2026-12-29 第 2/2 轮合并衔接
+
+- 合并 main `6e4c491` 后现行基准脚本位于 `tools/scan_bench.py`（根目录无 `scan_bench.py`）；已保留 `39ca3bd` 的临时 `plan_path`（每组样本临时目录内 `scheduled-sync-{size}-{n}.json`）与 `scheduled_tick_ms=0` 隔离，`test_scan_performance.py` 的哨兵测试改为 `from tools import scan_bench`，并与 main 的 `test_scan_bench_moved_to_tools_and_runs_isolated`（临时 HOME 子进程 12 行有效、无 `.reporelay`）并存。
+- 合并后隔离复跑：`HOME=$(临时目录) QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python tools/scan_bench.py` 退出码 0，30/100 仓冷热 12 行有效、每轮 Git 调用 3 次；真实 `~/.reporelay` 运行前后均不存在，临时 HOME 未生成 `.reporelay`。三次中位数：30 冷 11.5/64.2/11.5 ms、30 热 24.8/59.0/10.5 ms、100 冷 14.7/178.6/15.4 ms、100 热 31.7/170.3/15.9 ms（首行/完成/最大间隔），与迁移后记录整体持平或略优。详细原始输出与全量回归见 `scheduled-sync.md` §12.4。
