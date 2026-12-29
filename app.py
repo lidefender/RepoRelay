@@ -5,8 +5,10 @@ import os
 import re
 import sys
 import time
+from collections import deque
+from threading import Event
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -19,6 +21,8 @@ from PySide6.QtWidgets import (
 )
 
 import catalog
+import device_status
+import device_ui
 import dsh_pack_ui
 import github_projects
 import large_files
@@ -32,7 +36,7 @@ import worktree_ui
 from accounts import Accounts
 from key_wizard import KeyWizard
 from relay import (LOCAL_WORKERS, LocalFolder, MergeConflict, MergePending, NET_WORKERS, NoRemote,
-                   Stop, batch, code_tracked_dirs, finish_merge, inspect, inside_worktree, linked,
+                   ScanCache, Stop, batch, code_tracked_dirs, finish_merge, inspect, inside_worktree, linked,
                    large_file_details, local_folders, open_in_file_manager, open_in_vscode, preview, preview_snapshot,
                    publish, pull, safe_abort_merge, save_snapshot, scan)
 from version import APP_VERSION, RELEASES_PAGE_URL
@@ -758,14 +762,22 @@ def confirm(parent, title, hint, text, action, commit=False, default_message=Non
 
 
 class Window(QMainWindow):
-    def __init__(self, initial="", settings=None, *, check_updates=None):
+    def __init__(self, initial="", settings=None, *, check_updates=None, device_store_dir=None):
         super().__init__()
         self.setWindowTitle("RepoRelay  ·  多仓库同步")
         self.resize(1190, 800)
         self.setMinimumSize(810, 540)
         self.settings = settings or QSettings("RepoRelay", "RepoRelay")
         self.accounts = Accounts(self.settings)
+        self.device_store_dir = Path(device_store_dir) if device_store_dir is not None else None
+        self.device_dialog = None
+        self._close_after_device_refresh = False
+        self.last_device_overview = None
         self.worker = None
+        self.scan_token = None
+        self.scan_entries = {}
+        self.scan_scope = None
+        self.next_scan = None
         self.update_worker = None
         self.download_worker = None
         self.available_update = None
@@ -794,6 +806,12 @@ class Window(QMainWindow):
         self.setCentralWidget(self.panel)
         layout = QVBoxLayout(self.panel)
         layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
+        outer = layout
+        self.controls = QWidget()
+        outer.addWidget(self.controls)
+        layout = QVBoxLayout(self.controls)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
         self.update_button = button("更新", lambda: self.check_updates(silent=False))
         self.update_button.hide()
@@ -858,7 +876,10 @@ class Window(QMainWindow):
         self.progress.setFixedHeight(4)
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
-        layout.addWidget(self.progress)
+        layout = outer
+        self.cancel_button = button("取消扫描", self.cancel_scan)
+        self.cancel_button.hide()
+        line(layout, self.progress, self.cancel_button)
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["目录", "分支 / 操作", "远端分支 / 仓库", "GitHub 凭证", "状态与结果", "操作"])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -906,6 +927,7 @@ class Window(QMainWindow):
         repo_menu = add_menu("仓库")
         repo_menu.addAction("选择工作目录…", self.choose_root)
         repo_menu.addAction("重新扫描", self.rescan)
+        repo_menu.addAction("全量重新扫描", lambda: self.rescan(full=True))
         repo_menu.addSeparator()
         repo_menu.addAction("新增其他目录项目…", self.add_external_project)
         repo_menu.addAction("项目建仓…", self.make_project)
@@ -936,6 +958,10 @@ class Window(QMainWindow):
         sync_menu.addSeparator()
         sync_menu.addAction("编辑规则…", self.edit_rules)
         sync_menu.addAction("同步规则…", self.sync_rules)
+        sync_menu.addSeparator()
+        self.device_status_action = sync_menu.addAction("多设备状态总览…", self.open_device_status)
+        self.device_settings_action = sync_menu.addAction(
+            "多设备状态设置…", self.open_device_settings)
 
         tools_menu = add_menu("工具")
         self.dsh_pack_action = tools_menu.addAction("DSH 配置打包与同步…", self.open_dsh_pack)
@@ -947,7 +973,11 @@ class Window(QMainWindow):
 
     def set_busy(self, busy):
         self.busy = bool(busy)
-        self.panel.setEnabled(not self.busy)
+        if self.scan_token is not None:
+            self.controls.setEnabled(not busy)
+            self.cancel_button.setVisible(busy)
+        else:
+            self.panel.setEnabled(not self.busy)
         self.menuBar().setEnabled(not self.busy)
         self.result_center.set_busy(self.busy or self.confirming)
 
@@ -958,16 +988,373 @@ class Window(QMainWindow):
     def warn(self, text):
         QMessageBox.warning(self, "RepoRelay", str(text))
 
+    # ---------- 多设备同步状态总览 ----------
+
+    def _device_store_dir(self):
+        if self.device_store_dir is not None:
+            return Path(self.device_store_dir)
+        return device_status.default_store_dir()
+
+    def _device_busy(self):
+        return bool(self.busy or self.worker is not None or self.download_worker is not None
+                    or self.confirming or self.scan_token is not None)
+
+    def _accounts_snapshot(self):
+        clone = Accounts.__new__(Accounts)
+        clone.settings = None
+        clone.keys = dict(self.accounts.keys)
+        clone.gh = set(self.accounts.gh)
+        clone.prefer = dict(self.accounts.prefer)
+        clone.pins = dict(self.accounts.pins)
+        clone.removed = set(self.accounts.removed)
+        clone.legacy = self.accounts.legacy
+        return clone
+
+    def _device_provider_factory(self, guard=None):
+        """在主线程快照工作区、设置与凭证，返回供后台线程执行的数据源。"""
+        def is_current():
+            return guard is None or guard.is_current()
+
+        def stale_overview(active_settings, message=None):
+            detail = message or device_status.PUBLISH_STALE_MESSAGE
+            overview = device_status.build_overview(
+                active_settings, (),
+                pull_result=device_status.PullResult(
+                    False, device_status.DEVICE_UNKNOWN, message=detail))
+            if detail not in overview.message:
+                overview = replace(
+                    overview, message=overview.message + "；" + detail)
+            return overview
+
+        root = self.root
+        settings = device_status.DeviceSettings.load(self.settings)
+        busy_now = self._device_busy()
+        store_dir = self._device_store_dir() if settings.enabled else None
+        clone = self._accounts_snapshot()
+        repo_urls = {Path(p): str(r.url) for p, r in self.repos.items()}
+        paths = []
+        identities = {}
+        fallback = None
+        if root is not None:
+            ignored = {Path(p) for p in self.ignored}
+            worktrees = tuple(Path(p) for p in self.worktrees)
+
+            def skip_repo(path):
+                return path in ignored or any(
+                    path == wt or wt in path.parents for wt in worktrees)
+
+            candidates = {Path(p) for p in (*self.rows, *self.repos)}
+            paths = sorted((p for p in candidates if not skip_repo(p)), key=str)
+            for p in paths:
+                url = repo_urls.get(p, "")
+                identities[p] = clone.identity(p, url) if url else clone.identity(p, "")
+            if not paths:
+                extras = sorted(
+                    (Path(p) for p in self.extras
+                     if Path(p).is_dir() and not linked(Path(p))
+                     and not skip_repo(Path(p))),
+                    key=str)
+                fallback = (Path(root), skip_repo, extras, clone)
+        secret_paths = set()
+        if clone.legacy:
+            secret_paths.add(str(clone.legacy))
+        for ident in identities.values():
+            if getattr(ident, "filename", ""):
+                secret_paths.add(str(ident.filename))
+        store_key = ""
+        if settings.enabled and store_dir is not None:
+            store_key = clone.identity(store_dir, settings.remote)
+            if store_key.filename:
+                secret_paths.add(str(store_key.filename))
+        secret_paths = tuple(sorted(secret_paths))
+        known_repos = list(self.repos.values())
+        for value in self.row_states.values():
+            if hasattr(value, "url") and hasattr(value, "path"):
+                known_repos.append(value)
+        protected_remotes = sorted({
+            str(r.url) for r in known_repos if str(getattr(r, "url", "")).strip()})
+        protected_paths = []
+        if root is not None:
+            protected_paths.append(Path(root))
+        protected_paths.extend(sorted({
+            Path(p) for p in (*self.rows, *self.repos, *self.boundaries, *self.worktrees)
+        }, key=str))
+
+        def sanitized(states):
+            if not secret_paths:
+                return states
+            return [replace(state, reason=device_status.redact(
+                state.reason, secret_paths=secret_paths)) for state in states]
+
+        def measure_local(fetch):
+            states = []
+            if paths:
+                for p in paths:
+                    if not is_current():
+                        return sanitized(states)
+                    states.append(device_status.measure_repo(
+                        p, identities.get(p, ""), fetch=fetch))
+            elif fallback is not None:
+                if not is_current():
+                    return sanitized(states)
+                fb_root, fb_skip, fb_extras, fb_accounts = fallback
+
+                def identity_for(p):
+                    try:
+                        repo = inspect(p)
+                    except Exception:
+                        return fb_accounts.identity(p, "")
+                    return fb_accounts.identity(p, repo.url)
+
+                measurement = device_status.measure_workspace(
+                    fb_root, identity_for=identity_for, fetch=fetch,
+                    exclude=lambda p: fb_skip(p) or not is_current())
+                seen = set()
+                for state in measurement.repos:
+                    if state.repo_path is None:
+                        continue
+                    p = Path(state.repo_path)
+                    if fb_skip(p):
+                        continue
+                    seen.add(p)
+                    states.append(state)
+                for ext in fb_extras:
+                    if not is_current():
+                        return sanitized(states)
+                    if fb_skip(ext):
+                        continue
+                    if ext not in seen:
+                        states.append(device_status.measure_repo(
+                            ext, identity_for(ext), fetch=fetch))
+            return sanitized(states)
+
+        def provider():
+            if not is_current():
+                return stale_overview(settings)
+            if not settings.enabled:
+                states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(settings)
+                overview = device_status.collect_overview(settings, states)
+                if busy_now:
+                    overview = replace(
+                        overview,
+                        message=overview.message + "（工作区扫描或任务进行中，本次仅展示本机信息）")
+                return overview
+            if busy_now:
+                states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(settings)
+                pull = device_status.PullResult(
+                    False, device_status.DEVICE_UNKNOWN,
+                    message="工作区扫描或任务进行中，本次未核验远端也未上报快照（其他设备状态未知）")
+                return device_status.build_overview(settings, states, pull_result=pull)
+            try:
+                normalized = settings.normalized()
+                if not normalized.device_id:
+                    raise device_status.DeviceSettingsError(
+                        "设备快照设置无效：尚未生成设备 ID，请打开多设备状态设置重新保存")
+                active = normalized.ensure_device()
+            except device_status.DeviceSettingsError as exc:
+                states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(settings)
+                return device_status.build_overview(
+                    settings, states,
+                    pull_result=device_status.PullResult(
+                        False, device_status.DEVICE_INVALID, message=str(exc)))
+            store = device_status.SnapshotStore(
+                active, store_dir, protected_remotes=protected_remotes,
+                protected_paths=protected_paths)
+            try:
+                store.validate_config()
+            except device_status.DeviceSettingsError as exc:
+                states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(active)
+                return device_status.build_overview(
+                    active, states,
+                    pull_result=device_status.PullResult(
+                        False, device_status.DEVICE_INVALID, message=str(exc)))
+            states = measure_local(fetch=True)
+            if not is_current():
+                return stale_overview(active)
+            publish_note = ""
+            if states:
+                published = device_status.report_snapshot(
+                    active, states, key=store_key, store=store,
+                    protected_remotes=protected_remotes, protected_paths=protected_paths,
+                    is_current=is_current)
+                if published.state == device_status.PUBLISH_STALE or (
+                        not published.ok and not is_current()):
+                    return stale_overview(
+                        active,
+                        published.message
+                        if published.state == device_status.PUBLISH_STALE else None)
+                if not published.ok:
+                    publish_note = f"本机快照上报未完成：{published.message}"
+            else:
+                publish_note = "本机暂无可上报仓库，未上报本机快照"
+            if not is_current():
+                return stale_overview(active)
+            overview = device_status.collect_overview(
+                active, states, key=store_key, store=store,
+                protected_remotes=protected_remotes, protected_paths=protected_paths)
+            if publish_note:
+                overview = replace(overview, message=overview.message + "；" + publish_note)
+            return overview
+
+        return provider
+
+    def _device_overview_updated(self, overview):
+        self.last_device_overview = overview
+
+    def open_device_status(self):
+        if self._device_busy():
+            return self.warn("扫描或任务正在进行，请等待结束后再打开多设备状态总览")
+        self._close_after_device_refresh = False
+        if self.device_dialog is not None:
+            self.device_dialog.reopen()
+            return
+        dlg = device_ui.DeviceStatusDialog(
+            self, provider_factory=self._device_provider_factory,
+            on_open_preview=self.open_device_preview,
+            on_open_settings=lambda: self.open_device_settings(parent=self.device_dialog),
+            auto_load=True)
+        dlg.view.updated.connect(self._device_overview_updated)
+        dlg.view.workers_idle.connect(self._device_view_idle)
+        self.device_dialog = dlg
+        dlg.show()
+
+    def open_device_settings(self, *, parent=None):
+        if self.worker or self.download_worker:
+            return self.warn("任务仍在执行，请等待结束后再打开多设备状态设置")
+        dlg = device_ui.DeviceSettingsDialog(
+            self.settings, parent if parent is not None else self,
+            accounts=self.accounts, credential_path=self._device_store_dir())
+        dlg.exec()
+        saved = dlg.saved
+        dlg.deleteLater()
+        if saved is None:
+            return
+        self.log(
+            f"多设备状态设置已保存 · {'已开启' if saved.enabled else '已关闭'} · "
+            f"设备 {saved.device_name or '未命名'}")
+        self._refresh_device_status_if_open()
+
+    def _refresh_device_status_if_open(self):
+        dlg = self.device_dialog
+        if dlg is None:
+            return
+        active = (dlg.view.is_loading or dlg.view.has_pending_workers
+                  or dlg._close_pending or dlg.view._closing)
+        if not dlg.isVisible():
+            if active:
+                dlg.cancel_refresh(wait_close=True)
+            return
+        if dlg._close_pending or dlg.view._closing:
+            if active:
+                dlg.cancel_refresh(wait_close=True)
+            return
+        if self._device_busy():
+            if active:
+                dlg.cancel_refresh(wait_close=False)
+            return
+        dlg.view.refresh()
+
+    def _device_view_idle(self):
+        if not self._close_after_device_refresh:
+            return
+        dlg = self.device_dialog
+        if dlg is not None and dlg.view.has_pending_workers:
+            return
+        self._close_after_device_refresh = False
+        if self.isVisible():
+            QTimer.singleShot(0, self.close)
+
+    def open_device_preview(self, path, mode):
+        def reject(message):
+            self.log(f"多设备状态总览进入预览被拒绝 · {message}")
+            raise Stop(message)
+
+        if not self.root:
+            reject("请先选择并扫描工作目录，再进入预览")
+        if self._device_busy():
+            reject("扫描或任务正在进行，请等待结束后再进入预览")
+        if mode not in MODE_PREVIEW_TITLES:
+            reject(f"不支持的操作模式 · {mode}")
+        try:
+            raw_target = Path(path)
+        except TypeError:
+            reject("目标仓库路径无效")
+        try:
+            target = raw_target.resolve() if raw_target.exists() else raw_target
+        except OSError:
+            target = raw_target
+        if not target.exists() or not target.is_dir():
+            reject("目标仓库目录不存在或不是目录，可能已被移动或删除，请重新扫描工作区")
+        if target in self.ignored:
+            reject("目标仓库已被忽略，请先在「已忽略」中恢复显示并重新扫描")
+        if linked(target) or inside_worktree(target):
+            reject("目标仓库是链接目录或关联工作树，不支持进入预览")
+        if target not in self.rows:
+            reject("目标仓库不在当前列表，请重新扫描工作区后再操作（未自动修改主表）")
+        if target not in self.repos:
+            state = self.row_states.get(target)
+            detail = str(state) if state is not None else "请先处理状态或重新扫描"
+            reject(f"目标仓库当前未就绪，无法进入预览：{detail}")
+        try:
+            repo = inspect(target)
+        except (MergeConflict, MergePending, Stop, OSError) as exc:
+            reject(f"目标仓库当前未就绪，无法进入预览：{exc}")
+        entry = self._catalog_entry_for(target)
+        if entry is not None and not manifest.same_remote(repo.url, entry.url):
+            reject("目标仓库地址与地址清单不匹配，请先重新扫描并核对")
+        row = self.rows.get(target)
+        if row is not None and 0 <= row < self.table.rowCount():
+            self.table.selectRow(row)
+            item = self.table.item(row, 0)
+            if item is not None:
+                self.table.scrollToItem(item)
+        self.log(
+            f"【{self.name(target)}】从多设备状态总览进入预览 · "
+            f"模式 {MODE_OPERATIONS.get(mode, mode)}")
+        self.operate_mode(mode, paths=[target], repo_states={target: repo})
+
     def closeEvent(self, event):
         if self.worker or self.download_worker:
             event.ignore()
             self.warn("任务仍在执行，请等待结束后关闭")
-        else:
-            if self.update_worker and self.update_worker.isRunning():
-                self.update_worker.wait(3000)
-            event.accept()
+            return
+        dlg = self.device_dialog
+        if dlg is not None and dlg.view.has_pending_workers:
+            dlg.close()
+            if not self._close_after_device_refresh:
+                self._close_after_device_refresh = True
+                self.summary.setText("多设备状态刷新仍在进行，完成后将自动关闭…")
+                self.log("关闭已延迟：正在等待多设备状态后台刷新结束，界面仍可响应")
+            event.ignore()
+            return
+        if dlg is not None:
+            dlg.close()
+            if dlg.isVisible() or dlg.view.has_pending_workers:
+                event.ignore()
+                return
+        if self.update_worker and self.update_worker.isRunning():
+            self.update_worker.wait(3000)
+        self._close_after_device_refresh = False
+        event.accept()
 
     def invalidate(self):
+        dlg = self.device_dialog
+        if dlg is not None:
+            active = (dlg.view.is_loading or dlg.view.has_pending_workers
+                      or dlg._close_pending or dlg.view._closing)
+            if active:
+                dlg.cancel_refresh(wait_close=not dlg.isVisible())
+        if self.scan_token is not None:
+            self.cancel_scan()
+            return
         self.root = None
         self.rows.clear()
         self.folders.clear()
@@ -1230,6 +1617,8 @@ class Window(QMainWindow):
         return menu
 
     def show_row_context_menu(self, pos):
+        if self.busy:
+            return
         row = self.table.indexAt(pos).row()
         if row < 0:
             return
@@ -1439,6 +1828,7 @@ class Window(QMainWindow):
         self._refresh_catalog_summary()
         self.count()
         self.log(f"【{self.name(path)}】单仓重扫 · {self.table.item(row, 4).text()}")
+        self._refresh_device_status_if_open()
 
     def choose_root(self):
         path = QFileDialog.getExistingDirectory(self, "选择工作目录", self.folder.text())
@@ -1555,8 +1945,11 @@ class Window(QMainWindow):
         self.progress.setRange(0, total)
         self.progress.setValue(0)
         self.worker = Worker(task)
-        self.worker.item.connect(self.result)
-        self.worker.finished.connect(self.finish)
+        if self.scan_token is None:
+            self.worker.item.connect(self.result)
+            self.worker.finished.connect(self.finish)
+        else:
+            self.worker.finished.connect(self.scan_finished)
         self.worker.start()
 
     def add_folder(self, folder):
@@ -1719,6 +2112,7 @@ class Window(QMainWindow):
         self.progress.setValue(1)
         self.count()
         if error:
+            self._refresh_device_status_if_open()
             self.log(f"{self.title}未完成 · {error}")
             self.warn(error)
             return
@@ -1741,8 +2135,79 @@ class Window(QMainWindow):
                 self._publish_batch_result(batch)
         if self.after:
             self.after()
+        if self.title in ("扫描", "保存快照", "推送", "同步", "拉取"):
+            self._refresh_device_status_if_open()
 
-    def rescan(self, *, unchecked=()):
+    def cancel_scan(self):
+        self.next_scan = None
+        if self.scan_token is not None:
+            self.scan_token.set()
+            self.summary.setText("正在取消扫描…")
+
+    def scan_finished(self):
+        self.scan_complete = True
+
+    def lock_scan_row(self, row):
+        for col in (1, 3, 5):
+            widget = self.table.cellWidget(row, col)
+            if widget:
+                widget.setEnabled(False)
+                self.scan_widgets.append(widget)
+
+    def drain_scan(self, token):
+        if token is not self.scan_token:
+            return
+        deadline = time.perf_counter() + .006
+        while not token.is_set():
+            if self.scan_queue:
+                path, value, owner = self.scan_queue.popleft()
+                if owner:
+                    self.extra_owners[path] = owner
+                row = self.table.rowCount()
+                self.result(path, value)
+                if row < self.table.rowCount():
+                    self.lock_scan_row(row)
+            elif self.scan_complete:
+                if self.worker.error or next(self.scan_tail, None) is None:
+                    break
+            else:
+                break
+            if time.perf_counter() >= deadline:
+                QTimer.singleShot(0, lambda: self.drain_scan(token))
+                return
+        if not self.scan_complete:
+            QTimer.singleShot(2, lambda: self.drain_scan(token))
+            return
+        self.scan_queue.clear()
+        self.scan_tail = None
+        self.set_busy(False)
+        self.scan_token = None
+        if token.is_set() or self.worker.error:
+            self.scan_widgets.clear()
+            self.invalidate()
+            self.events.clear()
+            if token.is_set():
+                self.worker.error = None
+                self.worker.deleteLater()
+                self.worker = None
+                self.progress.setRange(0, 1)
+                self.summary.setText("已取消扫描，请重新扫描")
+                if self.next_scan:
+                    self.rescan(**self.next_scan)
+                else:
+                    self._refresh_device_status_if_open()
+                return
+        else:
+            for widget in self.scan_widgets:
+                widget.setEnabled(True)
+            self.scan_widgets.clear()
+        self.finish()
+
+    def rescan(self, *, unchecked=(), full=False):
+        if self.scan_token is not None:
+            self.cancel_scan()
+            self.next_scan = dict(unchecked=unchecked, full=full)
+            return
         if self.worker:
             return
         self.invalidate()
@@ -1763,51 +2228,94 @@ class Window(QMainWindow):
         self.reset_catalog_action.setEnabled(custom_catalog)
         self.update_ignored()
         reports = []
-        def task(emit):
+        root, ignored, extra_paths = self.root, self.ignored.copy(), self.extras.copy()
+        scope = (root, ignored, extra_paths, target_catalog)
+        previous = {} if full or scope != self.scan_scope else self.scan_entries
+        token = self.scan_token = Event()
+        queue = self.scan_queue = deque()
+        self.scan_complete = False
+        self.scan_widgets = []
+        self.next_scan = None
+        boundaries, worktrees, owners = [], [], {}
+        cache = None
+
+        def emit(path, value):
+            if not token.is_set():
+                queue.append((path, value, owners.get(path)))
+
+        def task(_):
+            nonlocal cache
+            cache = ScanCache(previous)
             t0 = time.perf_counter()
+
+            early = {}
+
+            def first_row(path):
+                if not early and path not in ignored and not token.is_set():
+                    try:
+                        early[path] = inspect(path, scan_cache=cache)
+                    except (Stop, OSError) as exc:
+                        early[path] = exc
+                    emit(path, early[path])
+
             def scan_tree(target):
+                if token.is_set():
+                    return [], [], []
                 wt = []
-                found_paths, found_errors = scan(target, worktrees=wt)
+                found_paths, found_errors = scan(
+                    target, worktrees=wt, cancelled=token.is_set, stamps=cache.stamps,
+                    on_repo=first_row if target == root and not previous else None)
                 return found_paths, wt, found_errors
 
-            extras = sorted(self.extras)
+            extras = sorted(extra_paths)
             valid_extras = []
             for ext in extras:
+                if token.is_set():
+                    return
                 if not ext.is_dir() or linked(ext) or inside_worktree(ext):
                     emit(None, f"外部目录不可用，已跳过 · {ext}")
                 else:
                     valid_extras.append(ext)
 
             with ThreadPoolExecutor(max_workers=min(LOCAL_WORKERS, 1 + len(valid_extras))) as pool:
-                root_future = pool.submit(scan_tree, self.root)
+                root_future = pool.submit(scan_tree, root)
                 ext_futures = [(ext, pool.submit(scan_tree, ext)) for ext in valid_extras]
                 paths, wt_root, errors = root_future.result()
-                self.worktrees.extend(wt_root)
+                worktrees.extend(wt_root)
                 for err in errors:
                     emit(None, err)
                 seen = set(paths)
                 ext_folders = []
                 for ext, future in ext_futures:
                     ext_paths, wt_ext, ext_errors = future.result()
-                    self.worktrees.extend(wt_ext)
+                    worktrees.extend(wt_ext)
                     for err in ext_errors:
                         emit(None, err)
                     if ext_paths:
                         for p in ext_paths:
-                            self.extra_owners[p] = ext
+                            owners[p] = ext
                             if p not in seen:
                                 seen.add(p)
                                 paths.append(p)
                     elif not ext_errors:
-                        self.extra_owners[ext] = ext
+                        owners[ext] = ext
                         ext_folders.append(LocalFolder(ext, False))
 
-            self.boundaries.extend(paths)
+            if token.is_set():
+                return
+            boundaries.extend(paths)
             t_scan = time.perf_counter()
             folders, discovered = [], {}
 
             def inspect_and_folders(path):
-                repo = inspect(path)
+                repo = early.get(path)
+                if isinstance(repo, Exception):
+                    return repo
+                if repo is None:
+                    repo = inspect(path, scan_cache=cache)
+                    emit(path, repo)
+                if token.is_set():
+                    return repo, [], ""
                 found_folders, warn_msg = [], ""
                 try:
                     found_folders = local_folders(repo, code_tracked_dirs(repo))
@@ -1817,26 +2325,30 @@ class Window(QMainWindow):
 
             def found(path, value):
                 if isinstance(value, Exception):
-                    emit(path, value)
+                    if path not in early:
+                        emit(path, value)
                     return
                 repo, found_folders, warn_msg = value
-                emit(path, repo)
                 discovered[path] = repo
                 folders.extend(found_folders)
                 if warn_msg:
                     emit(None, warn_msg)
 
-            batch([p for p in paths if p not in self.ignored], inspect_and_folders, found,
-                  workers=LOCAL_WORKERS)
+            batch([p for p in paths if p not in ignored], inspect_and_folders, found,
+                  workers=min(4, LOCAL_WORKERS), cancelled=token.is_set, independent=True)
+            if token.is_set():
+                return
             t_inspect = time.perf_counter()
             mapped = set()
             try:
                 book = catalog.load(target_catalog)
                 if custom_catalog and book is None:
                     reports.append((None, f"自定义清单不存在 · {target_catalog}", {}))
-                if self.root not in self.ignored and (book is not None or not custom_catalog):
+                if token.is_set():
+                    return
+                if root not in ignored and (book is not None or not custom_catalog):
                     try:
-                        book, messages = catalog.discover(self.root, book, discovered, file=target_catalog)
+                        book, messages = catalog.discover(root, book, discovered, file=target_catalog)
                         for message in messages:
                             emit(None, message)
                     except (OSError, Stop) as exc:
@@ -1845,32 +2357,51 @@ class Window(QMainWindow):
                 if book:
                     overrides = {}
                     for entry in book.entries:
+                        if token.is_set():
+                            return
                         if entry.location != "external":
                             continue
                         for p, repo in discovered.items():
-                            if not p.is_relative_to(self.root) and manifest.same_remote(repo.url, entry.url):
+                            if not p.is_relative_to(root) and manifest.same_remote(repo.url, entry.url):
                                 overrides[entry] = p
                                 break
                         else:
-                            rel_target = entry.target(self.root)
-                            if (rel_target is not None and rel_target not in self.ignored
+                            rel_target = entry.target(root)
+                            if (rel_target is not None and rel_target not in ignored
                                     and rel_target.is_dir() and not linked(rel_target)
                                     and (rel_target / ".git").is_dir() and not linked(rel_target / ".git")):
                                 try:
                                     rel_repo = inspect(rel_target)
                                     if manifest.same_remote(rel_repo.url, entry.url):
-                                        self.extra_owners[rel_target] = rel_target
+                                        owners[rel_target] = rel_target
                                         discovered[rel_target] = rel_repo
-                                        self.boundaries.append(rel_target)
+                                        boundaries.append(rel_target)
                                         overrides[entry] = rel_target
                                         emit(rel_target, rel_repo)
                                 except (Stop, OSError):
                                     pass
                     known_urls = {p: r.url for p, r in discovered.items() if r.remote == "origin"}
-                    statuses = catalog.assess(self.root, book, self.ignored, overrides=overrides,
-                                              known_urls=known_urls)
-                    mapped = {e.target(self.root, overrides) for e in statuses
-                              if e.target(self.root, overrides) is not None}
+                    statuses = {}
+                    # 本轮已检查过的本地普通仓，可直接核对 origin；异常与外部位置走完整分类。
+                    pending = []
+                    for entry in book.entries:
+                        path = entry.target(root, overrides)
+                        if path in ignored:
+                            continue
+                        if (entry.location in ("root", "child") and path in known_urls
+                                and manifest.same_remote(known_urls[path], entry.url)):
+                            statuses[entry] = catalog.MATCH
+                        else:
+                            pending.append(entry)
+                    for i in range(0, len(pending), LOCAL_WORKERS * 4):
+                        if token.is_set():
+                            return
+                        part = catalog.Book(book.file, book.raw, tuple(pending[i:i + LOCAL_WORKERS * 4]))
+                        statuses.update(catalog.assess(root, part, ignored, overrides=overrides,
+                                                       known_urls=known_urls))
+                    statuses = {e: statuses[e] for e in book.entries if e in statuses}
+                    mapped = {e.target(root, overrides) for e in statuses
+                              if e.target(root, overrides) is not None}
                     reports.append((book, statuses, overrides))
             except (OSError, Stop) as exc:
                 reports.append((None, str(exc), {}))
@@ -1880,17 +2411,25 @@ class Window(QMainWindow):
                        f"清单核对 {int((t_catalog - t_inspect) * 1000)} ms · "
                        f"总计 {int((t_catalog - t0) * 1000)} ms")
             for folder in folders:
-                if folder.path not in mapped and folder.path not in self.ignored:
+                if folder.path not in mapped and folder.path not in ignored:
                     emit(folder.path, folder)
             for folder in ext_folders:
                 emit(folder.path, folder)
         def done():
+            self.boundaries = boundaries
+            self.worktrees = worktrees
+            self.extra_owners = owners
             if reports:
-                self.display_catalog(*reports[0])
+                yield from self.display_catalog(*reports[0])
             for path in unchecked:
                 if path in self.repos:
                     self.table.item(self.rows[path], 0).setCheckState(Qt.Unchecked)
-        self.start("扫描", task, after=done)
+            self.scan_entries = cache.snapshot()
+            self.scan_scope = scope
+
+        self.scan_tail = done()
+        self.start("扫描", task)
+        QTimer.singleShot(0, lambda: self.drain_scan(token))
 
     def display_catalog(self, book, statuses, overrides=None):
         self.book = book
@@ -1910,6 +2449,7 @@ class Window(QMainWindow):
         self.match_action.setVisible(False)
         matched, conflicts = 0, 0
         for entry, state in statuses.items():
+            yield True
             path = entry.target(self.root, overrides)
             if path is not None and any(path == wt or wt in path.parents for wt in self.worktrees):
                 continue
@@ -1930,6 +2470,7 @@ class Window(QMainWindow):
                 self.table.item(row, 0).setFlags(Qt.ItemIsEnabled)
                 cred = self.table.cellWidget(row, 3)
                 if cred is not None:
+                    self.scan_widgets.remove(cred)
                     cred.setEnabled(False)
             else:
                 row = self.table.rowCount()
@@ -1958,6 +2499,7 @@ class Window(QMainWindow):
                     matched += 1
                     self.table.setCellWidget(row, 1, button("打开", lambda _=False, p=path:
                         self.open_folder(p)))
+                self.lock_scan_row(row)
             cell = self.table.item(row, 4)
             cell.setText(state)
             cell.setToolTip(f"{state} · {entry.url}")
