@@ -1,6 +1,8 @@
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -235,3 +237,48 @@ class ScanPerformance(unittest.TestCase):
             finally:
                 release.set()
                 self.until(lambda: self.w.update_worker is None)
+
+    def test_scan_bench_moved_to_tools_and_runs_isolated(self):
+        repo = Path(__file__).resolve().parent
+        self.assertFalse((repo / "scan_bench.py").exists())
+        tool = repo / "tools" / "scan_bench.py"
+        self.assertTrue(tool.is_file())
+        spec_dir = repo / ".scratch" / "reporelay-sync"
+        scan_spec = (spec_dir / "scan-performance.md").read_text(encoding="utf-8")
+        device_spec = (spec_dir / "device-status.md").read_text(encoding="utf-8")
+        self.assertIn("python tools/scan_bench.py", scan_spec)
+        for needle in ("39ca3bd", "plan_path", "scheduled_tick_ms=0", "PR #13"):
+            self.assertIn(needle, scan_spec)
+        for needle in ("tools/scan_bench.py", "39ca3bd"):
+            self.assertIn(needle, device_spec)
+
+        with tempfile.TemporaryDirectory() as home:
+            env = os.environ.copy()
+            env["QT_QPA_PLATFORM"] = "offscreen"
+            env["HOME"] = home
+            env.pop("GIT_CONFIG_COUNT", None)
+            env.pop("GIT_CONFIG_PARAMETERS", None)
+            proc = subprocess.run(
+                [sys.executable, "tools/scan_bench.py"], cwd=repo, env=env,
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-4000:])
+            self.assertFalse((Path(home) / ".reporelay").exists())
+
+        rows = []
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if (len(parts) == 7 and parts[0] in ("30", "100")
+                    and parts[1] in ("1", "2", "3")
+                    and parts[2] in ("cold", "hot")):
+                rows.append(parts)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(
+            {(row[0], row[1], row[2]) for row in rows},
+            {(str(size), str(n), mode)
+             for size in (30, 100) for n in (1, 2, 3)
+             for mode in ("cold", "hot")})
+        for _size, _n, _mode, first, total, gap, calls in rows:
+            self.assertEqual(calls, "3")
+            self.assertGreater(float(first), 0)
+            self.assertGreaterEqual(float(total), float(first))
+            self.assertGreaterEqual(float(gap), 0)

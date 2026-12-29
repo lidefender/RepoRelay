@@ -1,11 +1,16 @@
-"""项目根目录离屏运行，方法与结果见 scan-performance.md。"""
+"""仓库离屏基准：在仓库根运行 `python tools/scan_bench.py`，方法与结果见 scan-performance.md。"""
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication

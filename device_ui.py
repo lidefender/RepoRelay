@@ -52,6 +52,9 @@ class DeviceStatusView(QWidget):
 
     preview_requested = Signal(object, str)
     updated = Signal(object)
+    workers_idle = Signal()
+
+    CLOSE_WAIT_HINT = "后台刷新仍在进行，等待结束后自动关闭…"
 
     def __init__(self, parent=None, *, provider=None, provider_factory=None,
                  on_open_preview=None, auto_load=False):
@@ -65,6 +68,8 @@ class DeviceStatusView(QWidget):
         self._token = 0
         self._pending_token = 0
         self._workers = set()
+        self._closing = False
+        self._close_pending = False
         self.last_error = ""
         self._build_ui()
         if auto_load:
@@ -134,12 +139,19 @@ class DeviceStatusView(QWidget):
     def is_loading(self):
         return self._pending_token != 0
 
+    @property
+    def has_pending_workers(self):
+        """仍有后台刷新线程尚未在界面线程完成收尾（含刚结束待处理的线程）。"""
+        return bool(self._workers)
+
     def visible_rows(self):
         """当前筛选后可见的状态行列表。"""
         return list(self._visible_rows)
 
     def refresh(self):
         """后台刷新；返回本次刷新令牌（供测试/集成判断旧结果）。"""
+        if self._closing:
+            return 0
         if self.provider is None and self.provider_factory is None:
             self.last_error = "尚未配置设备状态数据源"
             self.banner.setText("尚未配置设备状态数据源，无法刷新")
@@ -167,7 +179,7 @@ class DeviceStatusView(QWidget):
         self.refresh_button.setText("刷新中…")
         worker = _OverviewWorker(token, provider)
         worker.loaded.connect(self._on_loaded)
-        worker.finished.connect(lambda w=worker: self._worker_finished(w))
+        worker.finished.connect(self._on_worker_finished)
         self._workers.add(worker)
         worker.start()
         return token
@@ -178,6 +190,21 @@ class DeviceStatusView(QWidget):
         self._pending_token = 0
         self.refresh_button.setText("刷新")
 
+    def begin_close_wait(self):
+        self._closing = True
+        self.refresh_button.setEnabled(False)
+        self.banner.setText(self.CLOSE_WAIT_HINT)
+
+    def end_close_wait(self):
+        was_closing = self._closing
+        self._closing = False
+        self.refresh_button.setEnabled(True)
+        if was_closing:
+            if self.overview is not None:
+                self.banner.setText(self.overview.message)
+            else:
+                self.banner.setText("尚未刷新：点击「刷新」读取设备与本机仓库状态")
+
     def set_overview(self, overview):
         """直接从核心接口注入总览（不触网、不调用 provider）。"""
         self._token += 1
@@ -185,9 +212,20 @@ class DeviceStatusView(QWidget):
         self.refresh_button.setText("刷新")
         self._apply_overview(overview)
 
+    def _on_worker_finished(self):
+        worker = self.sender()
+        if isinstance(worker, _OverviewWorker):
+            self._worker_finished(worker)
+
     def _worker_finished(self, worker):
         self._workers.discard(worker)
         worker.deleteLater()
+        if not self._workers:
+            self.workers_idle.emit()
+            if self._close_pending:
+                self._close_pending = False
+                self.end_close_wait()
+                self.close()
 
     def _on_loaded(self, token, overview, error):
         if token != self._token:
@@ -341,13 +379,18 @@ class DeviceStatusView(QWidget):
 
     def closeEvent(self, event):
         self.cancel_refresh()
-        for worker in list(self._workers):
-            worker.wait(3000)
+        if self._workers:
+            self._close_pending = True
+            self.begin_close_wait()
+            event.ignore()
+            return
+        self._close_pending = False
+        self.end_close_wait()
         super().closeEvent(event)
 
 
 class DeviceStatusDialog(QDialog):
-    """非模态总览对话框：包装 DeviceStatusView，关闭时取消并清理后台刷新。"""
+    """非模态总览对话框：包装 DeviceStatusView，关闭时取消刷新并等待后台线程安全收尾。"""
 
     def __init__(self, parent=None, *, provider=None, provider_factory=None,
                  on_open_preview=None, on_open_settings=None, auto_load=True):
@@ -355,12 +398,14 @@ class DeviceStatusDialog(QDialog):
         self.setWindowTitle("多设备状态总览")
         self.resize(1180, 720)
         self.setModal(False)
+        self._close_pending = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.view = DeviceStatusView(
             self, provider=provider, provider_factory=provider_factory,
             on_open_preview=on_open_preview)
+        self.view.workers_idle.connect(self._on_workers_idle)
         layout.addWidget(self.view, 1)
         bottom = QHBoxLayout()
         bottom.setContentsMargins(20, 0, 20, 14)
@@ -376,8 +421,36 @@ class DeviceStatusDialog(QDialog):
         if auto_load:
             self.view.refresh()
 
+    def showEvent(self, event):
+        self._close_pending = False
+        self.view.end_close_wait()
+        self.view.show()
+        super().showEvent(event)
+
+    def reopen(self):
+        self._close_pending = False
+        self.view.end_close_wait()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.view.show()
+        self.view.refresh()
+
+    def _on_workers_idle(self):
+        if self._close_pending and not self.view.has_pending_workers:
+            self._close_pending = False
+            self.view.end_close_wait()
+            self.close()
+
     def closeEvent(self, event):
-        self.view.close()
+        self.view.cancel_refresh()
+        if self.view.has_pending_workers:
+            self._close_pending = True
+            self.view.begin_close_wait()
+            event.ignore()
+            return
+        self._close_pending = False
+        self.view.end_close_wait()
         super().closeEvent(event)
 
 

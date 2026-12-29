@@ -36,10 +36,11 @@ class DeviceIntegrationTests(unittest.TestCase):
         for w in self.windows:
             dlg = getattr(w, "device_dialog", None)
             if dlg is not None:
-                view = dlg.view
-                view.cancel_refresh()
-                for worker in list(view._workers):
-                    worker.wait(5000)
+                dlg.view.cancel_refresh()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and dlg.view.has_pending_workers:
+                    self.gui.processEvents()
+                    time.sleep(0.005)
                 dlg.close()
             w.close()
         deadline = time.monotonic() + 5
@@ -48,8 +49,7 @@ class DeviceIntegrationTests(unittest.TestCase):
             running = False
             for w in self.windows:
                 dlg = getattr(w, "device_dialog", None)
-                if dlg is not None and any(worker.isRunning()
-                                           for worker in list(dlg.view._workers)):
+                if dlg is not None and dlg.view.has_pending_workers:
                     running = True
             if not running:
                 break
@@ -77,8 +77,7 @@ class DeviceIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(dlg)
         view = dlg.view
         self.until(
-            lambda: (not view.is_loading
-                     and not any(worker.isRunning() for worker in list(view._workers))),
+            lambda: (not view.is_loading and not view.has_pending_workers),
             timeout, "等待设备状态总览刷新超时")
 
     def make_window(self, root, name, *, store_dir):
@@ -772,7 +771,7 @@ class DeviceIntegrationTests(unittest.TestCase):
         def slow_factory():
             def slow_provider():
                 entered.set()
-                gate.wait(5)
+                gate.wait(10)
                 return overview
 
             return slow_provider
@@ -781,12 +780,122 @@ class DeviceIntegrationTests(unittest.TestCase):
         slowing.show()
         slowing.view.refresh()
         self.assertTrue(entered.wait(5))
-        QTimer.singleShot(50, gate.set)
+        started = time.monotonic()
         slowing.close()
+        self.assertLess(time.monotonic() - started, 1.0)
         self.assertFalse(slowing.view.is_loading)
-        self.assertFalse(slowing.isVisible())
-        self.until(lambda: not any(worker.isRunning()
-                                   for worker in list(slowing.view._workers)))
+        self.assertTrue(slowing.isVisible())
+        self.assertTrue(slowing.view.has_pending_workers)
+        self.assertTrue(slowing._close_pending)
+        self.assertIn("等待结束后自动关闭", slowing.view.banner.text())
+        slowing.close()
+        self.assertTrue(slowing.isVisible())
+        ticks = []
+        QTimer.singleShot(50, lambda: ticks.append(time.monotonic()))
+        self.until(lambda: ticks)
+        self.assertTrue(slowing.isVisible())
+        try:
+            gate.set()
+            self.until(lambda: not slowing.isVisible()
+                       and not slowing.view.has_pending_workers)
+        finally:
+            gate.set()
+        self.assertFalse(any(worker.isRunning()
+                             for worker in list(slowing.view._workers)))
+
+    def test_overview_reopen_keeps_panel_visible_and_refresh_usable(self):
+        case = self.base / "reopen-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        repo, _remote = self.clone_repo(case, root, "项目一")
+        store_dir = case / "device-store"
+        w, _settings = self.make_window(root, "reopen", store_dir=store_dir)
+        dlg = None
+        for _ in range(4):
+            w.device_status_action.trigger()
+            if dlg is None:
+                dlg = w.device_dialog
+            self.assertIsNotNone(dlg)
+            self.assertIs(w.device_dialog, dlg)
+            self.wait_view(w)
+            self.assertTrue(dlg.isVisible())
+            self.assertTrue(dlg.view.isVisible())
+            self.assertTrue(dlg.view.table.isVisible())
+            self.assertTrue(dlg.view.device_filter.isVisible())
+            self.assertTrue(dlg.view.status_filter.isVisible())
+            self.assertTrue(dlg.view.search.isVisible())
+            self.assertTrue(dlg.view.refresh_button.isVisible())
+            self.assertTrue(dlg.close_button.isVisible())
+            self.assertEqual(len(dlg.view.visible_rows()), 1)
+            self.assertEqual(dlg.view.visible_rows()[0].repo_path, repo)
+            dlg.close()
+            self.assertFalse(dlg.isVisible())
+        w.device_status_action.trigger()
+        self.wait_view(w)
+        dlg.view.refresh_button.click()
+        self.wait_view(w)
+        self.assertEqual(len(dlg.view.visible_rows()), 1)
+        dlg.close()
+        w.close()
+        self.assertFalse(w.isVisible())
+
+    def test_window_close_delays_for_slow_device_refresh_then_auto_closes(self):
+        case = self.base / "close-case"
+        root = case / "代码"
+        root.mkdir(parents=True)
+        self.clone_repo(case, root, "项目一")
+        store_dir = case / "device-store"
+        w, _settings = self.make_window(root, "close", store_dir=store_dir)
+        w.open_device_status()
+        dlg = w.device_dialog
+        self.wait_view(w)
+        view = dlg.view
+        overview = view.overview
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def slow():
+            entered.set()
+            gate.wait(10)
+            return overview
+
+        view.provider_factory = None
+        view.provider = slow
+        view.refresh()
+        self.assertTrue(entered.wait(5))
+        ticks = []
+        QTimer.singleShot(100, lambda: ticks.append(time.monotonic()))
+        try:
+            with patch.object(w, "warn", side_effect=AssertionError("不应弹出阻塞提示")), \
+                    patch.object(app.QMessageBox, "warning",
+                                 side_effect=AssertionError("不应弹出模态框")):
+                started = time.monotonic()
+                w.close()
+                self.assertLess(time.monotonic() - started, 1.0)
+                self.assertTrue(w.isVisible())
+                self.assertTrue(dlg.isVisible())
+                self.assertTrue(view.has_pending_workers)
+                self.assertIn("完成后将自动关闭", w.summary.text())
+                self.assertIn("关闭已延迟", w.details.toPlainText())
+                self.assertIn("等待结束后自动关闭", view.banner.text())
+                self.assertFalse(view.refresh_button.isEnabled())
+                deadline = time.monotonic() + 3.2
+                while time.monotonic() < deadline:
+                    self.gui.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(len(ticks), 1)
+                self.assertTrue(w.isVisible())
+                self.assertTrue(dlg.isVisible())
+                self.assertTrue(view.has_pending_workers)
+                w.close()
+                self.assertTrue(w.isVisible())
+                self.assertEqual(w.details.toPlainText().count("关闭已延迟"), 1)
+                self.gui.processEvents()
+        finally:
+            gate.set()
+        self.until(lambda: not w.isVisible() and not dlg.isVisible()
+                   and not view.has_pending_workers)
+        self.assertFalse(view.is_loading)
 
 
 if __name__ == "__main__":

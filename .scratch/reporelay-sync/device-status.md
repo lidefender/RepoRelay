@@ -149,7 +149,7 @@
 
 ## 5. 独立 UI 模块（`device_ui.py`）
 
-- `DeviceStatusView(QWidget)`：中文总览面板。构造默认 `auto_load=False`，不调用 provider、不访问网络/真实仓库/QSettings。数据由注入 provider（无参可调用对象或带 `load()` 方法的对象）返回 `DeviceOverview`；`refresh()` 递增令牌并在后台 `QThread` 调用 provider，不冻结界面；旧刷新结果或旧异常晚到一律忽略（不覆盖新结果、不弹出旧错误）；`cancel_refresh()` 递增令牌使在途结果失效（不终止线程，但结果被丢弃）；`closeEvent` 取消并使线程退出等待，避免 `QThread: Destroyed while thread is still running`；提供 `wait_until_idle(timeout)` 供测试/集成等待（不阻塞 Qt 事件循环的轮询由调用方处理，或内部仅 wait 信号）。
+- `DeviceStatusView(QWidget)`：中文总览面板。构造默认 `auto_load=False`，不调用 provider、不访问网络/真实仓库/QSettings。数据由注入 provider（无参可调用对象或带 `load()` 方法的对象）返回 `DeviceOverview`；`refresh()` 递增令牌并在后台 `QThread` 调用 provider，不冻结界面；旧刷新结果或旧异常晚到一律忽略（不覆盖新结果、不弹出旧错误）；`cancel_refresh()` 递增令牌使在途结果失效（不终止线程，但结果被丢弃）；`has_pending_workers` 以 `_workers` 非空（含刚结束但尚未在界面线程收尾的线程）判定是否仍有未收尾线程，`worker.finished` 通过 QObject 绑定槽回到界面线程收尾，最后一个 worker 移除时发射一次 `workers_idle`；关闭或关闭对话框时取消刷新、不隐藏子面板，若仍有未收尾线程则 `ignore()` 并在界面显示中文等待提示（「后台刷新仍在进行，等待结束后自动关闭…」、刷新按钮禁用、`refresh()` 返回 0），待 `workers_idle` 后在界面线程自动关闭并清理 `deleteLater()`，避免 `QThread: Destroyed while thread is still running`；`showEvent`/`reopen()` 恢复面板显示并清除关闭挂起状态。独立视图直接 `close()` 同样遵循上述延迟关闭。`DeviceStatusDialog.showEvent` 显式调用 `view.show()`，`reopen()` 显式恢复显示、清挂起并刷新。
 - 控件：`device_filter`（全部设备/各设备）、`status_filter`（全部状态/仅风险仓/各状态码）、`search`（仓库/分支/设备/原因/摘要中文过滤）、`refresh_button`（刷新，不因加载中禁用，允许触发新刷新）、`banner`（总览状态与中文提示）、`summary_label`（总行数、可见数、风险数、刷新时间）、`table`（列：仓库、分支、设备、状态、来源、最后核验时间、上报时间、原因、操作）。空状态与错误/过期/未开启/离线/授权失败/损坏提示均为简体中文。
 - 过滤：`risk_only`/状态码/设备/关键字（大小写不敏感）由 `filter_rows(rows, ...)` 实现并供 UI 使用；风险筛选覆盖 `conflict/diverged/dirty/ahead/behind/unknown`（含过期），`synced` 非风险；无结果显示中文空状态行。
 - 风险行操作：仅本机（`is_local=True`、`repo_path` 存在且为目录）风险仓显示「进入预览」按钮；点击触发 `on_open_preview(repo_path, mode)` 回调并发射 `preview_requested = Signal(object, str)`（`Path`, `mode`），`mode` 来自 `suggested_preview_mode`；回调异常捕获并在横幅显示中文错误，不崩溃。其他设备行、非风险行、占位行不提供本机预览入口（显示「仅本机可操作」或空）。
@@ -282,7 +282,7 @@ view = device_ui.DeviceStatusView(
 2. 采纳（诚实语义）：配置无效（启用但远端为空、分支/目录/过期阈值非法、设备 ID 未生成、快照远端等于业务远端、缓存目录非法）统一产出 `state=invalid` 的中文总览，不提前抛异常退化为“保留上次结果”，配置无效时本机测量使用 `fetch=False`，不执行快照 Git 操作；本机无可测量仓库时不调用 `report_snapshot` 上报空快照，避免覆盖本机已有快照；主窗口正在扫描/执行/等待确认时总览刷新仅做本机 `fetch=False` 测量并提示“任务进行中，未核验远端/未上报快照”，不发布部分快照。
 3. 采纳（未开启隔离）：`Window.device_store_dir` 默认仅保存 `None`，仅在 `enabled` 分支或设置对话框显式路径需求时解析 `device_status.default_store_dir()`；默认关闭时 provider 不构造 `SnapshotStore`、不调用 `report_snapshot`/`store.pull`、不调用 `relay.fetch`、不创建缓存/远端目录；无扫描行时的 `measure_workspace` 回退遵循忽略集与关联工作树排除，并补充外部目录项目。
 4. 采纳（线程边界）：`DeviceStatusView` 增加可选关键字参数 `provider_factory=None`（保留既有 `provider` 无参可调用/`load()` 契约）。`refresh()` 在主线程调用 `provider_factory` 生成携带不可变配置快照的 provider（每次重新 `DeviceSettings.load(self.settings)`、读取 `self.rows`/`self.repos` 路径与 `accounts.identity` 凭证），后台 `QThread` 只执行该 provider；工厂异常按中文横幅处理并先递增令牌使旧结果失效。
-5. 采纳（对话窗与线程生命周期）：总览使用非模态 `DeviceStatusDialog.show()` 单实例，重复打开时置前并刷新；`DeviceStatusDialog.closeEvent` 显式关闭 `DeviceStatusView`（取消刷新并等待工作线程），主窗口 `closeEvent` 先关闭总览对话框；关闭等待沿用视图既有 3 秒预算。保留 `DeviceStatusView(auto_load=False)` 构造不调用 provider。
+5. 采纳（对话窗与线程生命周期）：总览使用非模态 `DeviceStatusDialog.show()` 单实例，重复打开时置前并刷新；`DeviceStatusDialog.closeEvent` 显式关闭 `DeviceStatusView`（取消刷新并等待工作线程），主窗口 `closeEvent` 先关闭总览对话框；关闭等待沿用视图既有 3 秒预算。保留 `DeviceStatusView(auto_load=False)` 构造不调用 provider。（2026-12-29 修订：本条“显式关闭 view / 3 秒预算”已由 §12 取代：关闭不再隐藏子面板，也不再等待 3 秒后接受关闭，改为取消刷新 + 延迟自动关闭与主窗口非阻塞重试。）
 6. 采纳（预览回调）：`on_open_preview` 依次校验 `self.root`、主窗口 `busy/worker/download_worker/scan_token/confirming` 忙碌或扫描中 guard、模式合法、路径规范化且存在/为目录/非链接、未忽略、在 `self.rows` 且在 `self.repos`（确认/待提交合并、无远端、地址不匹配等未就绪行给出中文原因，不绕过检查）、`inspect` 重新读取与清单地址核对；通过后仅 `table.selectRow` 定位（不改任何行勾选状态），调用现有 `self.operate_mode(mode, paths=[target], repo_states={target: repo})`，完整复用 `confirm`/结果中心/失败重试/已提交大文件检查；失败记日志并抛出中文 `Stop`，由 `DeviceStatusView` 横幅展示，不弹阻塞式 `QMessageBox`。
 7. 采纳（凭证）：`DeviceSettingsDialog` 增加可选 `accounts` 与 `credential_path` 关键字参数，显示访问凭证下拉（`accounts.options/bind`），保存设置成功后才绑定选择，取消不绑定；主窗口通过同一 `store_dir`（`window._device_store_dir()`）传入设置对话框与 provider，provider 使用 `accounts.identity(store_dir, active.remote)`。无命名账号配置时沿用 `accounts` 现有默认凭证规则；显式选择未配置账号或不适用的 gh 身份时由 `Identity.check()` 归为 `auth_failed` 中文原因，不静默降级、不落盘 token。
 8. 采纳（脱敏）：本机测量行原因使用 `device_status.redact(..., secret_paths=...)` 脱敏（覆盖 token、带凭据 URL、私钥路径/文件名）；发布失败信息使用 `PublishResult.message` 追加到总览 `message`，不阻断本机行。
@@ -293,7 +293,7 @@ view = device_ui.DeviceStatusView(
 
 - 未发现无法安全判断的阻塞冲突；上述决定覆盖审查提出的 P0/P1 项。
 - 集成方案：`app.py` 增加 `import device_status`/`import device_ui`、`DeviceStatusDialog` 调用与菜单入口；`device_ui.py` 最小扩展 `provider_factory`、`DeviceStatusDialog` 与凭证下拉；新增 `test_device_integration.py`（菜单/设置、默认关闭隔离、两模拟设备+独立裸快照远端、过期/离线/授权失败中文原因、筛选/刷新、风险仓进入现有预览确认取消/确认与结果中心、业务仓库不被污染、扫描 guard）。
-- 验证入口：`~/.venvs/reporelay/bin/python -m py_compile *.py`、`git -c core.whitespace=cr-at-eol diff --check`、`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（全量，含 ② 170 项、① 28 项与集成新增测试）、可选 `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python scan_bench.py`；仅使用临时目录、临时 QSettings 与本地裸仓，不连接真实 GitHub、不读写 `~/.reporelay` 或用户真实仓库。
+- 验证入口：`~/.venvs/reporelay/bin/python -m py_compile *.py`、`git -c core.whitespace=cr-at-eol diff --check`、`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（全量，含 ② 170 项、① 28 项与集成新增测试）、可选 `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python tools/scan_bench.py`（2026-12-29 起基准脚本由根目录迁至 `tools/scan_bench.py`，本节旧路径仅指迁移前）；仅使用临时目录、临时 QSettings 与本地裸仓，不连接真实 GitHub、不读写 `~/.reporelay` 或用户真实仓库。
 
 ## 11. 阶段 2 主窗口接入实现与验证记录（2026-12-27）
 
@@ -324,10 +324,57 @@ view = device_ui.DeviceStatusView(
 - 新增集成测试：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest test_device_integration -v` 共 6 项全部通过，约 10.8 秒。
 - 定向回归：`test_scan_performance test_device_status test_device_ui test_app.Desktop.test_menubar_actions_and_visibility` 共 35 项全部通过，12.044 秒。
 - 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 204 项，203 项通过、1 项跳过（Windows 原地替换脚本实测），最终复跑 189.061 秒，OK（含 ② 170 项、① 28 项与集成新增 6 项）。
-- 基准：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python scan_bench.py` 通过（30/100 仓冷热各 3 轮全部有效，约 4.7 秒；100 仓冷首行约 15～17 ms、完成约 173～244 ms，热首行约 30～38 ms、完成约 177～206 ms）。
+- 基准：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python scan_bench.py`（2026-12-29 迁移后现行命令为 `tools/scan_bench.py`）通过（30/100 仓冷热各 3 轮全部有效，约 4.7 秒；100 仓冷首行约 15～17 ms、完成约 173～244 ms，热首行约 30～38 ms、完成约 177～206 ms）。
 
 ### 11.4 已知限制与后续
 
 - 本次只完成阶段 2 的代码集成与离线集成验证；`README.md`/`docs/开发状态.md`/`docs/开发记录.md` 的 0.25.0 最终文档收口按文件边界由后续 Copilot worker 负责；本次未改版本号、未构建、未打 tag、未发布、未触发 `Windows Release` 工作流、未合并/批准 PR。
-- 总览关闭沿用阶段 1 视图的 3 秒等待预算；真实网络下超过 3 秒的 Git 子进程仍可能继续到结束，后续可评估在关闭时更细粒度取消。
+- 总览关闭沿用阶段 1 视图的 3 秒等待预算；真实网络下超过 3 秒的 Git 子进程仍可能继续到结束，后续可评估在关闭时更细粒度取消。（2026-12-29 修订：已按 §12 改为不阻塞关闭的延迟关闭，线程结束前不销毁视图/对话框，主窗口退出同样等待后台刷新安全收尾，不再以 3 秒等待后强制接受关闭。）
 - 真实 GitHub 私有快照远端、SSH/gh 双授权真实网络、两真实设备跨机同步与 Windows 实机仍待现场验证；当前集成测试仅使用临时本地裸仓与 Qt 离屏。
+
+## 12. 第 1/2 轮：PR #10 未解决审查修复、复现验证与基准迁移（2026-12-29）
+
+### 12.1 代码前规格预审
+
+- 审查来源：环境无 `spawn_teammate`，按 `AGENTS.md` 第 5 节降级为只读子智能体 `spec-reviewer`（Explore，只读，未修改任何文件），并在结论中注明限制；预审任务要求沿用当前模型配置。
+- 预审范围：`AGENTS.md`/`CLAUDE.md`（第 5 节规格预审、第 2 节脚本位置硬规则）、`README.md`、`CONTEXT.md`、`docs/开发状态.md`、`docs/开发记录.md` 最近记录、本规格 §5/§10/§11、`scan-performance.md`、`device_ui.py`、`app.py`（`open_device_status`/`open_device_settings`/`closeEvent` 与设备 provider）、`scan_bench.py`、`test_device_ui.py`、`test_device_integration.py`、`test_scan_performance.py`，并只读查看 PR #13 提交 `39ca3bd`。
+- 审查结论与处理决定（逐条采纳）：
+  1. 线程收尾判定改用 `_workers` 非空（`has_pending_workers`），不以 `isRunning()` 单独判定，避免 `start()` 后立即关闭或 `finished` 已发出但槽未处理时销毁运行中线程；`_workers.discard` 与 `workers_idle` 仅在界面线程 QObject 绑定槽中执行，最后一个 worker 移除时只触发一次。
+  2. `worker.finished` 改为连接 `DeviceStatusView._on_worker_finished` 绑定槽，再用 `sender()` 定位 worker，替代原先无 QObject 接收者上下文的 lambda；新增测试断言收尾执行线程为主线程、`workers_idle` 只触发一次。
+  3. 自动关闭与主窗口重试保持幂等：`closeEvent` 仅在无未收尾线程时接受；`workers_idle` 自动关闭前确认 `_close_pending` 且无未收尾线程并重置状态；`showEvent`/`reopen()` 清空挂起与关闭提示并恢复 `view.show()`；挂起期间禁用刷新且 `refresh()` 返回 0，用户重新打开会取消挂起并刷新；主窗口仅在关闭请求被延迟时保留一次性 `_close_after_device_refresh` 标记，空闲后经 `QTimer.singleShot(0, self.close)` 走完整关闭流程，重复关闭不重复提示；主窗口不使用模态 `warn`/`QMessageBox`，改在 `summary` 与 `details` 日志显示中文非阻塞提示。
+  4. 不再保留“`wait(3000)` 超时后仍接受关闭”的唯一保障：视图提供不隐藏面板的取消/等待关闭接口（`begin_close_wait`/`end_close_wait`/`has_pending_workers`/`workers_idle`）；`DeviceStatusDialog.closeEvent` 不调用 `self.view.close()`，避免显式隐藏子面板；`DeviceStatusView.closeEvent` 直接关闭视图时也同样延迟到线程收尾后隐藏；更新测试 tearDown 为先取消、等线程收尾再关闭，避免残留挂起。
+  5. 同步更新过期规格结论：已修订 §5 现行 UI 契约并删除不存在的 `wait_until_idle(timeout)` 承诺；在 §10.2 第 5 条、§11.4 标注被本节取代；§10.3/§11.3 与 `scan-performance.md` 现行运行入口改为 `tools/scan_bench.py`，历史记录保留并注明旧路径所指。
+  6. `tools/scan_bench.py` 在导入 `app`/`catalog`/`relay` 前把仓库根插入 `sys.path`，不依赖 `tools/__init__.py`；语法检查补充 `tools/scan_bench.py`（`py_compile *.py` 不覆盖子目录）；自动化测试使用隔离临时 `HOME` 子进程验证运行入口与 12 行 30/100 仓结果，不把 `docs/` 中禁止修改的历史引用作为失败条件。
+  7. 下轮与 PR #13 的衔接按修改/删除冲突处理：`39ca3bd` 修改的根 `scan_bench.py` 隔离改动需迁移并应用到 `tools/scan_bench.py`，同步更新 #13 测试的 `import scan_bench` 与 0.26.0 规格路径；本轮不合并、不修改 #13，不提前加入 `plan_path`/`scheduled_tick_ms`。
+- 冲突处理：无无法安全判断的阻塞冲突；旧规格中的“关闭 view / 3 秒等待预算”与本次审查要求冲突，以当前任务要求与 Codex 审查意见为准，按上述修订记录。
+
+### 12.2 三项未解决审查的复现与修复
+
+- 复现命令（修改前，仓库根，离屏 Qt，仅注入空 provider，不访问真实网络/仓库）：
+  `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python - <<'PY' ... DeviceStatusDialog.show/close/show ...`；另用 `threading.Event` 阻塞 provider，调用 `dialog.close()` 并检查耗时/窗口可见性/`_workers` 运行状态。
+- 复现证据：
+  1. P2 面板不可见：`dialog.show(); dialog.close(); dialog.show()` 后 `view.isVisible=False`、`table.isVisible=False`、`refresh_button.isVisible=False`、`device_filter.isVisible=False`（关闭时 `self.view.close()` 显式隐藏子面板，重开仅 `show()` 对话框不恢复显式隐藏的控件）。
+  2. P2 慢线程销毁风险：慢 provider 阻塞时 `dialog.close()` 返回耗时 `3.00s`，`dialog.isVisible=False`，但 `workers running: [True]`；主窗口 `closeEvent` 同样未检查设备刷新线程，关闭后仍可能销毁运行中 `QThread`。
+  3. P1 脚本位置：仓库根 `scan_bench.py` 存在、`tools/` 不存在；根脚本依赖从当前目录导入同目录模块。
+- 修复：
+  1. `device_ui.py`：`DeviceStatusDialog.closeEvent` 不再调用 `view.close()`，改为 `view.cancel_refresh()` 后按 `has_pending_workers` 决定接受或设置 `_close_pending`、显示中文等待横幅（刷新按钮禁用）并 `event.ignore()`；`workers_idle` 后自动关闭；`showEvent` 与 `reopen()` 显式 `view.show()` 并清除挂起；`DeviceStatusView.closeEvent` 同步改为延迟关闭。`app.py`：`open_device_status()` 复用对话框时调用 `reopen()`；主窗口 `closeEvent` 在设备刷新未收尾时调用 `dlg.close()`、设置 `_close_after_device_refresh`、在 `summary`/`details` 显示非阻塞中文提示并 `ignore()`，`_device_view_idle` 在线程全部收尾后经 `QTimer.singleShot(0, self.close)` 重试完整关闭；无设备线程时关闭行为保持不变。
+  2. `tools/scan_bench.py`：由根 `scan_bench.py` 迁移（删除根文件），插入仓库根到 `sys.path`；`test_scan_performance.py` 新增迁移/隔离运行/规格引用校验；`scan-performance.md` 现行入口同步为 `tools/scan_bench.py` 并补迁移/下轮衔接记录。
+- 新增/扩展测试覆盖：
+  - `test_device_ui.py`：对话框反复关闭/重开 4 次后仓库表格、设备/状态筛选、搜索、刷新按钮与底部关闭按钮可见可操作；挂起关闭期间再次 `reopen()` 取消挂起并正常完成刷新；慢 provider（保持超过旧 3 秒等待）关闭立即返回、对话框保持可见、中文等待提示、事件循环处理定时器、释放后自动关闭且运行线程被安全收尾、晚到结果被丢弃；两个并发 worker 时 `_worker_finished` 与 `workers_idle` 仅在主线程执行且 `workers_idle` 只触发一次；`TimeoutError("模拟远端超时")` 显示中文失败原因、保留上次结果提示、不显示已同步。
+  - `test_device_integration.py`：菜单反复打开/关闭总览 4 次，控件可见且行数据/刷新可用；主窗口在慢设备 provider 挂起超过 3 秒时关闭不隐藏、不销毁线程、不弹模态 `warn`/`QMessageBox`、`summary`/日志显示中文延迟关闭提示、重复关闭幂等，释放后对话框与主窗口自动关闭。
+  - `test_scan_performance.py`：根目录无 `scan_bench.py`、`tools/scan_bench.py` 存在、规格现行入口与 #13 衔接说明存在；隔离临时 `HOME` 子进程从仓库根运行 `tools/scan_bench.py`，退出 0、30/100 仓冷热各 3 轮共 12 行有效、每轮 Git 调用 3 次、临时 HOME 不生成 `.reporelay`。
+
+### 12.3 与 PR #13（0.26.0）及下轮衔接
+
+- 本轮 PR #10 基于 `3142698` 追加修复/迁移/记录提交，不合并、不改动 PR #13（当前 head `cf6597a`，仍以 `3142698` 为祖先基础，未合并）、不改 main、不碰 `version.py`/`scheduled_sync.py`、不构建、不打 tag、不发布；本轮推送后的 PR #10 最新 head 以 `origin/SYNTEC-20104411/reporelay-025-integration` 与 GitHub PR #10 为准。
+- 未合并 PR #13 含提交 `39ca3bd`：为根 `scan_bench.py` 的 `app.Window(...)` 构造加入临时 `plan_path`、`scheduled_tick_ms=0`，并新增哨兵计划文件隔离测试；本轮不将其合入，也不修改 #13 分支。
+- 下轮（第 2/2 轮：定时同步执行安全、任务互斥与状态刷新）在更新后的 PR #10 上整合 #13 时，必须保留 `39ca3bd` 的 `plan_path`/`scheduled_tick_ms=0` 隔离改动与哨兵测试，并把路径/测试导入同步到 `tools/scan_bench.py`（`from tools import scan_bench` 或显式路径加载），避免遗漏隔离或残留根路径引用；叠加方式与参照提交详见 `scan-performance.md` §3。本轮 0.25.0 尚无定时同步，不引入 `plan_path`/`scheduled_tick_ms` 参数。
+
+### 12.4 验证结果（macOS 26.3 arm64，Python 3.10.20，Git 2.50.1，PySide6 6.10.3）
+
+- 语法与差异：`~/.venvs/reporelay/bin/python -m py_compile *.py tools/scan_bench.py` 通过（同时覆盖 `*.py` 与子目录 `tools/scan_bench.py`）；`git -c core.whitespace=cr-at-eol diff --check` 通过。
+- 定向测试：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest test_device_ui -v` 共 13 项全部通过（3.533 s）；`... -m unittest test_device_integration -v` 共 8 项全部通过（11.987 s）；`test_scan_performance.ScanPerformance.test_scan_bench_moved_to_tools_and_runs_isolated` 通过（4.727 s，含隔离 HOME 子进程基准）。
+- 基准：`HOME=$(mktemp -d) QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python tools/scan_bench.py` 退出 0，30/100 仓冷热各 3 轮共 12 行全部有效，每轮 Git 调用 3 次；临时 HOME 未生成 `.reporelay`，未读写真实 `~/.reporelay` 或真实计划；数据与中位数对比见 `scan-performance.md` §2。
+- 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 210 项，209 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 208.715 s，OK；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能与本次新增回归，未弱化既有断言，测试资源为临时目录/临时 QSettings/本地裸仓，未连接真实 GitHub，日志中无 `QThread: Destroyed` 告警。
+- 文件边界：仅修改/迁移清单内文件（`device_ui.py`、`app.py`、`tools/scan_bench.py`、根 `scan_bench.py` 删除、`test_device_ui.py`、`test_device_integration.py`、`test_scan_performance.py`、本规格、`scan-performance.md`）；未改 `README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`、`CONTEXT.md`、`relay.py`、`large_files.py`、`scheduled_sync.py`、`.github/workflows/release.yml`、`updater.py`、`build_win.py`；未合并/修改 PR #13 或 main、未打 tag、未发布、未触发 Windows Release 工作流。
+- 待办/边界：`README.md`/`docs/开发状态.md`/`docs/开发记录.md` 最终文档收尾由后续 Copilot worker 负责；真实 GitHub 私有快照远端、SSH/gh 真实网络、真实双设备与 Windows 实机由后续独立盲验 worker 负责。

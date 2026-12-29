@@ -7,10 +7,11 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import QApplication, QPushButton
 
 import device_status as ds
@@ -27,6 +28,7 @@ class DeviceStatusUiTests(unittest.TestCase):
         self.t0 = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
         self.t0_iso = ds.utc_now_iso(self.t0)
         self.views = []
+        self.dialogs = []
         self.gates = []
         for name in ("脏仓", "待推仓", "同步仓", "无路径仓"):
             (self.base / name).mkdir()
@@ -34,6 +36,13 @@ class DeviceStatusUiTests(unittest.TestCase):
     def tearDown(self):
         for gate in self.gates:
             gate.set()
+        for dialog in list(self.dialogs):
+            dialog.view.cancel_refresh()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and dialog.view.has_pending_workers:
+                self.gui.processEvents()
+                time.sleep(0.005)
+            dialog.close()
         for view in self.views:
             view.cancel_refresh()
             view.close()
@@ -41,6 +50,7 @@ class DeviceStatusUiTests(unittest.TestCase):
         while time.monotonic() < deadline:
             self.gui.processEvents()
             workers = [w for v in self.views for w in list(v._workers)]
+            workers += [w for d in self.dialogs for w in list(d.view._workers)]
             if not any(w.isRunning() for w in workers):
                 break
             time.sleep(0.005)
@@ -49,6 +59,10 @@ class DeviceStatusUiTests(unittest.TestCase):
     def track(self, view):
         self.views.append(view)
         return view
+
+    def track_dialog(self, dialog):
+        self.dialogs.append(dialog)
+        return dialog
 
     def gate(self):
         event = threading.Event()
@@ -384,6 +398,158 @@ class DeviceStatusUiTests(unittest.TestCase):
         self.wait_idle(view2)
         self.assertIs(view2.overview, overview)
         self.assertEqual(len(view2.visible_rows()), 5)
+
+    def test_dialog_reopen_restores_panel_and_cancels_pending_close(self):
+        overview = self.make_overview()
+        gate = self.gate()
+        entered = threading.Event()
+        calls = {"n": 0}
+        lock = threading.Lock()
+
+        def provider():
+            with lock:
+                calls["n"] += 1
+            entered.set()
+            gate.wait(10)
+            return overview
+
+        dialog = self.track_dialog(device_ui.DeviceStatusDialog(
+            provider=provider, auto_load=False))
+        for _ in range(4):
+            dialog.show()
+            self.gui.processEvents()
+            self.assertTrue(dialog.view.isVisible())
+            self.assertTrue(dialog.view.table.isVisible())
+            self.assertTrue(dialog.view.device_filter.isVisible())
+            self.assertTrue(dialog.view.status_filter.isVisible())
+            self.assertTrue(dialog.view.search.isVisible())
+            self.assertTrue(dialog.view.refresh_button.isVisible())
+            self.assertTrue(dialog.close_button.isVisible())
+            dialog.close()
+            self.assertFalse(dialog.isVisible())
+
+        dialog.reopen()
+        self.assertTrue(entered.wait(5))
+        dialog.close()
+        self.assertTrue(dialog.isVisible())
+        self.assertTrue(dialog.view.has_pending_workers)
+        self.assertTrue(dialog._close_pending)
+        self.assertIn("等待结束后自动关闭", dialog.view.banner.text())
+        self.assertFalse(dialog.view.refresh_button.isEnabled())
+        self.assertEqual(dialog.view.refresh(), 0)
+
+        dialog.reopen()
+        self.assertFalse(dialog._close_pending)
+        self.assertFalse(dialog.view._closing)
+        self.assertTrue(dialog.view.refresh_button.isEnabled())
+        self.assertTrue(dialog.isVisible())
+        self.wait_until(lambda: calls["n"] == 2)
+        gate.set()
+        self.wait_until(lambda: dialog.view.overview is overview
+                        and not dialog.view.has_pending_workers)
+        self.assertTrue(dialog.isVisible())
+        self.assertIn("共", dialog.view.summary_label.text())
+
+    def test_slow_dialog_close_is_nonblocking_and_past_old_timeout(self):
+        overview = self.make_overview()
+        gate = self.gate()
+        entered = threading.Event()
+
+        def slow():
+            entered.set()
+            gate.wait(10)
+            return overview
+
+        dialog = self.track_dialog(device_ui.DeviceStatusDialog(
+            provider=slow, auto_load=False))
+        dialog.show()
+        dialog.view.refresh()
+        self.assertTrue(entered.wait(5))
+        started = time.monotonic()
+        dialog.close()
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertTrue(dialog.isVisible())
+        self.assertFalse(dialog.view.is_loading)
+        self.assertTrue(dialog.view.has_pending_workers)
+        self.assertIn("等待结束后自动关闭", dialog.view.banner.text())
+        self.assertFalse(dialog.view.refresh_button.isEnabled())
+        self.assertEqual(dialog.view.refresh(), 0)
+
+        # 旧实现等待 3 秒后仍接受关闭；现在保持超过 3 秒仍响应事件且不销毁运行线程
+        ticks = []
+        QTimer.singleShot(100, lambda: ticks.append(time.monotonic()))
+        deadline = time.monotonic() + 3.2
+        while time.monotonic() < deadline:
+            self.gui.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(len(ticks), 1)
+        self.assertLess(ticks[0] - started, 1.5)
+        self.assertTrue(dialog.isVisible())
+        self.assertTrue(dialog.view.has_pending_workers)
+        workers = list(dialog.view._workers)
+        self.assertEqual(len(workers), 1)
+        self.assertTrue(workers[0].isRunning())
+
+        dialog.close()
+        self.assertTrue(dialog.isVisible())
+        gate.set()
+        self.wait_until(lambda: not dialog.isVisible()
+                        and not dialog.view.has_pending_workers)
+        self.assertEqual(list(dialog.view._workers), [])
+        self.assertIsNone(dialog.view.overview)
+
+    def test_workers_idle_once_in_gui_thread_and_timeout_error_honest(self):
+        overview = self.make_overview()
+        gate = self.gate()
+        entered = threading.Event()
+        calls = {"n": 0}
+        lock = threading.Lock()
+        main_id = threading.get_ident()
+
+        def slow():
+            with lock:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    entered.set()
+            gate.wait(10)
+            return overview
+
+        view = self.track(device_ui.DeviceStatusView(provider=slow))
+        idle_threads = []
+        finished_threads = []
+        view.workers_idle.connect(lambda: idle_threads.append(threading.get_ident()))
+        original = device_ui.DeviceStatusView._worker_finished
+
+        def spy(self, worker):
+            finished_threads.append(threading.get_ident())
+            return original(self, worker)
+
+        with patch.object(device_ui.DeviceStatusView, "_worker_finished", spy):
+            view.show()
+            view.refresh()
+            view.refresh()
+            self.assertTrue(entered.wait(5))
+            view.close()
+            self.assertTrue(view.isVisible())
+            self.assertTrue(view.has_pending_workers)
+            self.assertFalse(view.refresh_button.isEnabled())
+            gate.set()
+            self.wait_until(lambda: not view.has_pending_workers and not view.isVisible())
+        self.assertEqual(idle_threads, [main_id])
+        self.assertEqual(finished_threads, [main_id, main_id])
+
+        def timeout_provider():
+            raise TimeoutError("模拟远端超时")
+
+        broken = self.track(device_ui.DeviceStatusView(provider=timeout_provider))
+        broken.refresh()
+        self.wait_until(lambda: not broken.is_loading and not broken.has_pending_workers)
+        self.assertEqual(broken.last_error, "模拟远端超时")
+        self.assertIn("刷新设备状态失败：模拟远端超时", broken.banner.text())
+        self.assertIn("保留上次结果", broken.banner.text())
+        self.assertIn("刷新失败", broken.summary_label.text())
+        self.assertIsNone(broken.overview)
+        self.assertNotIn("已同步", broken.banner.text() + broken.summary_label.text())
 
     # ---------- 诚实语义横幅与占位 ----------
 

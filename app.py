@@ -771,6 +771,7 @@ class Window(QMainWindow):
         self.accounts = Accounts(self.settings)
         self.device_store_dir = Path(device_store_dir) if device_store_dir is not None else None
         self.device_dialog = None
+        self._close_after_device_refresh = False
         self.last_device_overview = None
         self.worker = None
         self.scan_token = None
@@ -1167,10 +1168,7 @@ class Window(QMainWindow):
         if self._device_busy():
             return self.warn("扫描或任务正在进行，请等待结束后再打开多设备状态总览")
         if self.device_dialog is not None:
-            self.device_dialog.show()
-            self.device_dialog.raise_()
-            self.device_dialog.activateWindow()
-            self.device_dialog.view.refresh()
+            self.device_dialog.reopen()
             return
         dlg = device_ui.DeviceStatusDialog(
             self, provider_factory=self._device_provider_factory,
@@ -1178,6 +1176,7 @@ class Window(QMainWindow):
             on_open_settings=lambda: self.open_device_settings(parent=self.device_dialog),
             auto_load=True)
         dlg.view.updated.connect(self._device_overview_updated)
+        dlg.view.workers_idle.connect(self._device_view_idle)
         self.device_dialog = dlg
         dlg.show()
 
@@ -1202,6 +1201,16 @@ class Window(QMainWindow):
         if dlg is None or not dlg.isVisible() or self._device_busy():
             return
         dlg.view.refresh()
+
+    def _device_view_idle(self):
+        if not self._close_after_device_refresh:
+            return
+        dlg = self.device_dialog
+        if dlg is not None and dlg.view.has_pending_workers:
+            return
+        self._close_after_device_refresh = False
+        if self.isVisible():
+            QTimer.singleShot(0, self.close)
 
     def open_device_preview(self, path, mode):
         def reject(message):
@@ -1256,12 +1265,25 @@ class Window(QMainWindow):
         if self.worker or self.download_worker:
             event.ignore()
             self.warn("任务仍在执行，请等待结束后关闭")
-        else:
-            if self.device_dialog is not None:
-                self.device_dialog.close()
-            if self.update_worker and self.update_worker.isRunning():
-                self.update_worker.wait(3000)
-            event.accept()
+            return
+        dlg = self.device_dialog
+        if dlg is not None and dlg.view.has_pending_workers:
+            dlg.close()
+            if not self._close_after_device_refresh:
+                self._close_after_device_refresh = True
+                self.summary.setText("多设备状态刷新仍在进行，完成后将自动关闭…")
+                self.log("关闭已延迟：正在等待多设备状态后台刷新结束，界面仍可响应")
+            event.ignore()
+            return
+        if dlg is not None:
+            dlg.close()
+            if dlg.isVisible() or dlg.view.has_pending_workers:
+                event.ignore()
+                return
+        if self.update_worker and self.update_worker.isRunning():
+            self.update_worker.wait(3000)
+        self._close_after_device_refresh = False
+        event.accept()
 
     def invalidate(self):
         if self.scan_token is not None:
