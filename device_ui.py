@@ -430,6 +430,10 @@ class DeviceStatusView(QWidget):
             except Exception as exc:
                 self.banner.setText(f"打开预览失败：{redact(exc)}")
 
+    def hideEvent(self, event):
+        self.cancel_refresh()
+        super().hideEvent(event)
+
     def closeEvent(self, event):
         self.cancel_refresh()
         if self._workers:
@@ -495,16 +499,58 @@ class DeviceStatusDialog(QDialog):
             self.view.end_close_wait()
             self.close()
 
-    def closeEvent(self, event):
+    def cancel_refresh(self, *, wait_close=False):
+        """取消当前刷新 guard/结果；wait_close 时若仍有 worker 则进入延迟关闭。"""
         self.view.cancel_refresh()
-        if self.view.has_pending_workers:
+        if wait_close and self.view.has_pending_workers:
             self._close_pending = True
             self.view.begin_close_wait()
+            return False
+        if not self.view.has_pending_workers:
+            self._close_pending = False
+            self.view.end_close_wait()
+            return True
+        return False
+
+    def _prepare_close(self):
+        return self.cancel_refresh(wait_close=True)
+
+    def closeEvent(self, event):
+        if not self._prepare_close():
             event.ignore()
             return
-        self._close_pending = False
-        self.view.end_close_wait()
         super().closeEvent(event)
+
+    def close(self):
+        if not self._prepare_close():
+            return False
+        return super().close()
+
+    def reject(self):
+        if not self._prepare_close():
+            return
+        super().reject()
+
+    def done(self, result):
+        if not self._prepare_close():
+            return
+        super().done(result)
+
+    def accept(self):
+        if not self._prepare_close():
+            return
+        super().accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.reject()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def hideEvent(self, event):
+        self.view.cancel_refresh()
+        super().hideEvent(event)
 
 
 class DeviceSettingsDialog(QDialog):

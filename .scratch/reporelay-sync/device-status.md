@@ -153,7 +153,7 @@
 
 ## 5. 独立 UI 模块（`device_ui.py`）
 
-- `DeviceStatusView(QWidget)`：中文总览面板。构造默认 `auto_load=False`，不调用 provider、不访问网络/真实仓库/QSettings。数据由注入 provider（无参可调用对象或带 `load()` 方法的对象）返回 `DeviceOverview`；`refresh()` 递增令牌并创建 `RefreshGuard(token)`（线程安全、可取消）；旧刷新结果或旧异常晚到一律忽略（不覆盖新结果、不弹出旧错误）；`cancel_refresh()` 递增令牌使在途结果失效并取消当前 guard；`set_overview()`、关闭视图/对话框与主窗口关闭也取消当前 guard（2026-12-29 第 6 条，详见 §14）。`provider_factory` 契约保持兼容：仅当签名可接收关键字 `guard`（`POSITIONAL_OR_KEYWORD`/`KEYWORD_ONLY`）或存在 `**kwargs` 时以 `guard=` 调用，`POSITIONAL_ONLY`/无参工厂/签名探测失败时不传；普通 `provider`/`load()` 对象不接收 guard。`has_pending_workers` 以 `_workers` 非空（含刚结束但尚未在界面线程收尾的线程）判定是否仍有未收尾线程，`worker.finished` 通过 QObject 绑定槽回到界面线程收尾，最后一个 worker 移除时发射一次 `workers_idle`；关闭或关闭对话框时取消刷新、不隐藏子面板，若仍有未收尾线程则 `ignore()` 并在界面显示中文等待提示（「后台刷新仍在进行，等待结束后自动关闭…」、刷新按钮禁用、`refresh()` 返回 0），待 `workers_idle` 后在界面线程自动关闭并清理 `deleteLater()`，避免 `QThread: Destroyed while thread is still running`；`showEvent`/`reopen()` 恢复面板显示并清除关闭挂起状态。独立视图直接 `close()` 同样遵循上述延迟关闭。`DeviceStatusDialog.showEvent` 显式调用 `view.show()`，`reopen()` 显式恢复显示、清挂起并刷新。
+- `DeviceStatusView(QWidget)`：中文总览面板。构造默认 `auto_load=False`，不调用 provider、不访问网络/真实仓库/QSettings。数据由注入 provider（无参可调用对象或带 `load()` 方法的对象）返回 `DeviceOverview`；`refresh()` 递增令牌并创建 `RefreshGuard(token)`（线程安全、可取消）；旧刷新结果或旧异常晚到一律忽略（不覆盖新结果、不弹出旧错误）；`cancel_refresh()` 递增令牌使在途结果失效并取消当前 guard；`set_overview()`、关闭视图/对话框与主窗口关闭也取消当前 guard（2026-12-29 第 6 条，详见 §14）。`provider_factory` 契约保持兼容：仅当签名可接收关键字 `guard`（`POSITIONAL_OR_KEYWORD`/`KEYWORD_ONLY`）或存在 `**kwargs` 时以 `guard=` 调用，`POSITIONAL_ONLY`/无参工厂/签名探测失败时不传；普通 `provider`/`load()` 对象不接收 guard。`has_pending_workers` 以 `_workers` 非空（含刚结束但尚未在界面线程收尾的线程）判定是否仍有未收尾线程，`worker.finished` 通过 QObject 绑定槽回到界面线程收尾，最后一个 worker 移除时发射一次 `workers_idle`；关闭或关闭对话框时取消刷新、不隐藏子面板，若仍有未收尾线程则 `ignore()` 并在界面显示中文等待提示（「后台刷新仍在进行，等待结束后自动关闭…」、刷新按钮禁用、`refresh()` 返回 0），待 `workers_idle` 后在界面线程自动关闭并清理 `deleteLater()`，避免 `QThread: Destroyed while thread is still running`；`showEvent`/`reopen()` 恢复面板显示并清除关闭挂起状态。独立视图直接 `close()` 同样遵循上述延迟关闭。`DeviceStatusDialog.showEvent` 显式调用 `view.show()`，`reopen()` 显式恢复显示、清挂起并刷新。`DeviceStatusDialog` 将 Esc/`reject()`/`done()`/`accept()`/`close()`/`closeEvent` 以及隐藏后的 `close()` 全部路由到统一 `_prepare_close()`：先取消当前 guard 与刷新结果，仍有未收尾 worker 时显示中文等待提示并保持可见/延迟到 `workers_idle` 后关闭，无 worker 时才实际隐藏；`hideEvent` 仅取消 guard 不自动关闭（hide-only），随后 `close()` 才标记等待关闭；详见 §15。
 - 控件：`device_filter`（全部设备/各设备）、`status_filter`（全部状态/仅风险仓/各状态码）、`search`（仓库/分支/设备/原因/摘要中文过滤）、`refresh_button`（刷新，不因加载中禁用，允许触发新刷新）、`banner`（总览状态与中文提示）、`summary_label`（总行数、可见数、风险数、刷新时间）、`table`（列：仓库、分支、设备、状态、来源、最后核验时间、上报时间、原因、操作）。空状态与错误/过期/未开启/离线/授权失败/损坏提示均为简体中文。
 - 过滤：`risk_only`/状态码/设备/关键字（大小写不敏感）由 `filter_rows(rows, ...)` 实现并供 UI 使用；风险筛选覆盖 `conflict/diverged/dirty/ahead/behind/unknown`（含过期），`synced` 非风险；无结果显示中文空状态行。
 - 风险行操作：仅本机（`is_local=True`、`repo_path` 存在且为目录）风险仓显示「进入预览」按钮；点击触发 `on_open_preview(repo_path, mode)` 回调并发射 `preview_requested = Signal(object, str)`（`Path`, `mode`），`mode` 来自 `suggested_preview_mode`；回调异常捕获并在横幅显示中文错误，不崩溃。其他设备行、非风险行、占位行不提供本机预览入口（显示「仅本机可操作」或空）。
@@ -165,7 +165,7 @@
 - 设置：复用主窗口 `QSettings`（`DeviceSettings.load(self.settings)` / `.save(self.settings)`，键 `device_status_v1`），字段为开关 `enabled`、快照远端 `remote`、分支 `branch`、目录 `directory`、设备名 `device_name`、过期阈值 `expiry_seconds`；设备 ID 自动生成并持久化。
 - 凭证：复用 `self.accounts`。快照存储操作使用 `self.accounts.identity(store_dir, settings.remote)`（标准 GitHub 远端按所有者自动匹配；所有者未配置时按现有规则返回未配置身份，展示授权失败中文原因，不静默降级；也可显式选择登录名）；业务仓库实测继续按现有逐仓 `self.accounts.identity(path, repo.url, self.accounts.selected(path, repo.url))`；不保存 token、不改全局账号。
 - 本机仓库范围：优先复用主窗口当前 `self.repos` 中已加载仓库（含外部目录项目，不含已忽略/缺失/关联工作树）的本地路径与凭证；无现成状态时回退：先用 `relay.scan(self.root)` 发现路径并按主线程快照的忽略集（精确路径匹配）与关联工作树排除，再对未排除路径解析凭证并调用 `measure_repo(..., fetch=settings.enabled)`（即 `measure_workspace(..., identity_for=..., fetch=..., exclude=...)`）；外部目录项目同样先过滤忽略/关联工作树，忽略路径零凭证解析、零测量、零远端 fetch。总览口径与主表当前扫描结果保持一致；外部目录、忽略、缺失、工作树按主窗口现有规则处理并在总览说明。（2026-12-29 第 4 条审查修复前移过滤顺序，详见 §13。）
-- 刷新时机：打开总览时、点击「刷新」时、批量同步/推送/拉取完成并已有新仓库状态后（非繁忙时）、启用或修改设备快照设置后。刷新流程（provider，在后台线程执行，配置与身份在主线程快照）：`enabled` 时先 `measure_workspace(..., fetch=True)`，再 `report_snapshot(..., is_current=...)` 上报本机快照，再 `collect_overview(..., pull_result=store.pull(key))`；未启用时仅 `collect_overview(..., pull_result=None)`，传入已有本机状态或 `fetch=False` 本地测量，不调用 `SnapshotStore`、不发网络请求。provider 捕获本次刷新 `RefreshGuard`（`_device_provider_factory(self, guard=None)`）：入口、paths/extras 每仓前、测量后、上报前后均检查 `is_current()`；过期/取消/关闭的代次返回不含旧本机行的中文 skip overview，跳过 `report_snapshot` 与远端 collect（2026-12-29 第 6 条，详见 §14）。
+- 刷新时机：打开总览时、点击「刷新」时、批量同步/推送/拉取完成并已有新仓库状态后（非繁忙时）、启用或修改设备快照设置后。刷新流程（provider，在后台线程执行，配置与身份在主线程快照）：`enabled` 时先 `measure_workspace(..., fetch=True)`，再 `report_snapshot(..., is_current=...)` 上报本机快照，再 `collect_overview(..., pull_result=store.pull(key))`；未启用时仅 `collect_overview(..., pull_result=None)`，传入已有本机状态或 `fetch=False` 本地测量，不调用 `SnapshotStore`、不发网络请求。provider 捕获本次刷新 `RefreshGuard`（`_device_provider_factory(self, guard=None)`）：入口、paths/extras 每仓前、测量后、上报前后均检查 `is_current()`；过期/取消/关闭的代次返回不含旧本机行的中文 skip overview，跳过 `report_snapshot` 与远端 collect（2026-12-29 第 6 条，详见 §14）。`_refresh_device_status_if_open()` 对隐藏对话框/主窗口忙碌且存在 `is_loading`/`has_pending_workers`/`_close_pending`/`_closing` 时取消 guard（隐藏且有 worker 时设等待关闭），关闭挂起期间不启动新刷新；`invalidate()`（切换工作区/重扫入口，位于 `scan_token` 早退之前）取消设备在途刷新；`open_device_status()` 重开/新建时清除 `_close_after_device_refresh`，避免延迟关闭期间重开后被新刷新意外关闭（2026-12-29 第 8 条，详见 §15）。
 - 上报 API：`report_snapshot(settings, local_statuses, *, key="", store=None, workdir=None, protected_remotes=(), protected_paths=(), now=None, is_current=None) -> PublishResult`；未启用立即返回 `disabled` 且不触网；配置/快照格式校验优先，随后 `is_current` 为假返回 `PUBLISH_STALE`（中文原因、不创建 store/不写不推）；`is_current` 传入 `SnapshotStore.publish`，在 store 锁内立即检查并在 fetch 后、commit 后、push 前与重试轮复核，过期返回 `PUBLISH_STALE` 不写入；已开始的 `git push` 无法撤回，若发生则由随后持同一锁的新代覆盖。失败原因中文展示，不阻断本机总览。
 - 预览回调：`on_open_preview(repo_path, mode)`；主窗口实现校验路径在当前 `self.repos`/`self.rows` 且未忽略（不在列表中时提示先重新扫描，不暗中改主表），随后调用现有 `self.operate_mode(mode, paths=[Path(repo_path)], repo_states=...)`；后续确认、结果中心、失败重试全部复用现有 `SyncResultCenter` 与 `operate()` 流程，不新增结果模型。`self.root` 为空时提示先选择工作目录。
 
@@ -186,6 +186,7 @@
   4. 本机风险仓「进入预览」触发 `on_open_preview(Path, mode)` 回调与 `preview_requested` 信号，参数正确；非风险/其他设备/占位行不触发；回调异常显示中文错误。
   5. `DeviceSettingsDialog` 默认关闭与默认值、启用必须填远端、分支/目录/过期小时校验中文错误、保存调用 `DeviceSettings.save()`、取消不改设置不生成 ID、启用生成 16 位十六进制 ID 并持久化、重新打开回填。
   6. `RefreshGuard` 取消幂等与并发、provider_factory 传 guard 签名兼容/旧无参契约、新刷新/set_overview/cancel 取消旧 guard、工厂异常/无 provider 取消新 guard。
+  7. Esc/reject/done/accept/close/closeEvent/隐藏后 close、hide-only、状态交换开关、工作区切换、延迟关闭期间重开等关闭路径测试与断言见 §15.4。
 - 隔离与清理：所有测试使用临时目录、临时 QSettings 与本地裸仓，测试结束清理并等待线程退出；不连接真实 GitHub、不读写用户真实仓库或 `~/.reporelay`。
 - 验证命令：`~/.venvs/reporelay/bin/python -m py_compile *.py`、`git -c core.whitespace=cr-at-eol diff --check`、`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（全量，含既有 164 项与新增测试）。
 
@@ -443,6 +444,8 @@ view = device_ui.DeviceStatusView(
 
 ## 14. 第 1/2 轮返工补充：PR #10 第 5/6/7 条审查修复（2026-12-29）
 
+> 注：本节记录第 5/6/7 条修复；Esc/reject/done/accept/hide 与隐藏后 close、状态交换/工作区切换取消规则见 §15（补充本节及 §5/§6 的关闭入口契约）。
+
 ### 14.1 代码前增量规格预审（第 5/6/7 条合并）
 
 - 审查来源：环境无 `spawn_teammate`，按 `AGENTS.md` 第 5 节降级为只读子智能体 `spec-reviewer`（Explore，只读，未修改任何文件）；未传入模型覆盖参数，沿用父会话原模型配置（`ccs-claude-syntecdsh--szit/deepseek-v4.1-flash[1m]`）。第 5/6 条预审完成后，因产品经理追加第 7 条审查，向同一 `spec-reviewer` 续发增量预审请求，沿用它已读上下文。
@@ -508,3 +511,63 @@ view = device_ui.DeviceStatusView(
 - 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 224 项，223 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 220.822 s，OK；正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`，日志无 `QThread: Destroyed` 告警；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能、第 1-4 条与第 5/6/7 条审查回归，未弱化既有断言。
 - 范围边界：仅修改 `app.py`、`device_status.py`、`device_ui.py`、`test_device_status.py`、`test_device_ui.py`、`test_device_integration.py` 与本规格；未改 README.md、docs/开发状态.md、docs/开发记录.md、version.py、CONTEXT.md、relay.py、large_files.py、tools/scan_bench.py、scheduled_sync.py、updater.py、build_win.py、.github/workflows/release.yml 及其他规格；未碰 PR #13（保持 `cf6597a`）/main，未合并、未批准、未打 tag、未发布；文档收尾留给后续 Copilot worker，真实在线/实机由独立盲验 worker 负责。
 - 残余边界：`measure_repo` 的 fetch 后 `inspect → dirty → _ahead_behind` 非原子，期间再次变化仍存在极小竞态窗口（使用 fetch 后最新值，不退回 fetch 前值）；已开始的 `git push` 无法撤回，若取消发生在最后一次检查与 push 之间可能完成该次旧推送，但锁内后续新代或重试可覆盖，测试覆盖取消在 fetch/commit 后及 app 测量后拦截路径。
+
+## 15. 第 1 轮返工 2/2：PR #10 第 8 条审查（Esc/reject 绕过取消与延迟关闭）与综合查漏（2026-12-29）
+
+### 15.1 代码前增量规格预审
+
+- 审查来源：环境无 `spawn_teammate`，按 `AGENTS.md` 第 5 节降级为只读子智能体 `spec-reviewer`（Explore，只读，未修改任何文件）；未传入模型覆盖参数，沿用父会话原模型配置（`ccs-claude-syntecdsh--szit/deepseek-v4.1-flash[1m]`）。
+- 预审范围：`AGENTS.md`/`CLAUDE.md`、`README.md`、`CONTEXT.md`、`docs/开发状态.md`、`docs/开发记录.md` 最近记录、本规格（§5/§6/§12/§13/§14 及历史段落）、`device_ui.py`、`app.py`、`device_status.py`（确认 guard/上报机制无需改动）、`test_device_ui.py`、`test_device_integration.py`。
+- 审查结论（有条件通过，逐条采纳）：
+  1. 预审在 PySide6 6.10.3 实测关闭调用链：可见 `QDialog.close()` 会进入 `closeEvent()`，默认 `super().closeEvent()` 会调用 `reject()`→`done()`→`hideEvent()`；`reject()`/Esc 后已隐藏的 `QDialog.close()` 返回 True 且**不触发** `closeEvent()`（第 8 条根因）；`hide()` 后的 `QDialog.close()` 与隐藏的 `QWidget.close()` 会触发 `closeEvent()`。因此必须重写 `close()`，不能只依赖 `closeEvent()`；`DeviceStatusView.close()` 不必额外重写（隐藏 QWidget close 已触发其 `closeEvent`），避免与对话框 `_close_pending` 双状态冲突。
+  2. 统一 `DeviceStatusDialog._prepare_close()`（内部 `cancel_refresh(wait_close=True)`）：调用 `view.cancel_refresh()` 取消 guard/令牌/在途结果；若仍有未收尾 worker 则 `_close_pending=True`、`view.begin_close_wait()`（中文等待提示、刷新禁用、不隐藏）返回 False，否则重置 `_close_pending`/`view.end_close_wait()` 返回 True。`closeEvent`/`close`/`reject`/`done`/`accept`/`keyPressEvent`（Esc 显式 `reject()`）全部路由到它；pending 分支在 `super()` 前直接 `ignore`/`return`，不发射 `rejected`/`finished`、不隐藏；多次进入保持幂等，正常关闭只发射一次结束信号。`close()` 在 False 时返回 False 且不调用 `super().close()`，确保隐藏对话框 `close()` 也取消/等待。
+  3. `hideEvent` 只取消 guard（`view.cancel_refresh()`），不设置 `_close_pending`、不自动关闭；隐藏后 worker 结束丢弃结果且对话框保持隐藏（除非后续显式 close 或 app 标记等待关闭）。`DeviceStatusDialog` 与 `DeviceStatusView` 的 `hideEvent` 均调用 `view.cancel_refresh()`；`hide()+close()` 则由 `close()` 设置 pending 并在 idle 后收尾。
+  4. `app.py:_refresh_device_status_if_open()` 显式判断 `is_loading or has_pending_workers or dlg._close_pending or view._closing`（不能仅用 `is_loading`，cancel/hide 会清 pending_token 但 `_workers` 仍在）：隐藏且有在途/挂起时 `cancel_refresh(wait_close=True)` 设置等待关闭、不新刷新；可见且处于关闭挂起时不调用 `refresh()`；主窗口忙碌时只取消在途 guard（`wait_close=False`）不启新刷新；可见、不忙、无挂起时走 `view.refresh()`（内部取消旧 guard）；隐藏且无在途保持不自动刷新。
+  5. `app.py:invalidate()` 在 `scan_token` 早退之前取消设备在途刷新（隐藏对话框时 `wait_close=True`，可见时取消 guard 保持对话框供后续刷新），避免切换工作区/重扫期间旧 provider 继续测量与上报；旧展示保留到新扫描 `finish()` 触发刷新。
+  6. 主窗口延迟关闭期间再次 `open_device_status()`/`reopen()`：在 `open_device_status()` 清除 `Window._close_after_device_refresh`，避免新刷新 idle 后意外关闭主窗口；新增集成测试覆盖。
+  7. 规格：追加 §15 并更新 §5/§6 当前关闭/隐藏/取消与设置/工作区切换契约；§10.2/§11.2/§12/§13/§14 注记由 §15 补充；`scan-performance.md` §1 第 73 行 docs 收尾边界措辞改为历史阶段说明（不改其他章节及 `test_scan_performance.py` 依赖文本）。
+- 冲突处理：无无法安全判断的阻塞冲突；保留 §14 残余边界（已开始 git push、Git 子进程不中断、无 guard 自定义 provider、直接销毁对话框等），并在 §15 补充隐藏/延迟关闭边界。
+- 文件边界：仅 `device_ui.py`、`app.py`、`test_device_ui.py`、`test_device_integration.py`、本规格与 `scan-performance.md` 该处措辞；不改 `device_status.py` 逻辑、README/docs/版本/构建/工作流/其他规格，不碰 PR #13/main，不构建、不打 tag、不发布。
+
+### 15.2 第 8 条审查复现证据（修复前，head `cc6f64f`）
+
+- 复现场景（隔离临时目录/本地裸仓/临时 QSettings/离屏 Qt，不访问真实网络）：窗口含 repoA 并开启设备状态交换（独立本地裸快照远端），打开总览等待初始 synced 上报；写入 dirty 文件后包装 `device_status.measure_repo` 使刷新 A 测得 dirty 后阻塞于 gate；删除 dirty 文件恢复工作区干净；分别执行 Esc 与 Esc 后再关闭主窗口。
+- 复现输出（仅按 Esc）：`QTest.keyClick(dlg, Qt.Key_Escape)` 后 `dialog_visible=False, view_visible=False, _close_pending=False, guard_current=True, has_pending=True, banner=快照远端暂无其他设备快照（仅本机快照），其他设备状态未知`；释放 gate 后 `report_calls=[(True,'ok','设备快照已上报')]`、`head_changed=True`、远端快照 `status=dirty`、隐藏对话框 `overview` 仍为 `repoA/dirty`。
+- 复现输出（Esc 后关闭主窗口）：Esc 后 `visible=False, guard=True, pending=True`；`w.close()` 后 `window_visible=True, _close_after_device_refresh=True, dlg_close_pending=False, guard_current=True, has_pending=True`；释放后仍 `reports=[(True,'ok')]`、`head_changed=True`、远端 `status=dirty`，随后窗口才关闭。
+- 对照点击「关闭」按钮路径（第 3 条修复）：`guard=False`、对话框保持可见、`_close_pending=True`、等待横幅；释放后 report=0、head 不变、自动关闭。确认第 8 条根因：`DeviceStatusDialog` 仅重写 `closeEvent()`，Esc 默认走 `reject()`/`done()` 隐藏且绕过取消；隐藏对话框 `close()` 也不触发 `closeEvent()`。
+
+### 15.3 统一关闭路径、综合查漏与实现
+
+- `device_ui.py`：
+  - `DeviceStatusDialog` 新增 `cancel_refresh(wait_close=False)` 与 `_prepare_close()`（= `cancel_refresh(wait_close=True)`）：调用 `view.cancel_refresh()` 取消 guard/令牌/在途结果；仍有 `has_pending_workers` 时设置 `_close_pending=True`、`view.begin_close_wait()`（中文等待提示、刷新禁用、保持可见/隐藏状态）返回 False，否则重置 `_close_pending=False`、`view.end_close_wait()` 返回 True。
+  - 统一路由：`closeEvent`（False `event.ignore()`）、`close()`（False 直接返回 False 不调用 `super().close()`，覆盖隐藏对话框/已隐藏 reject 后 close）、`reject()`、`done(result)`、`accept()`（False 不隐藏、不发信号）、`keyPressEvent`（Esc 显式调用 `reject()` 并 accept）；`hideEvent` 只调用 `view.cancel_refresh()` 取消 guard，不设 `_close_pending`、不自动关闭。`_prepare_close` 幂等，多次进入不产生递归/重复隐藏；pending 时 `rejected`/`finished` 不发射，正常收尾最多一次。
+  - `DeviceStatusView.hideEvent` 调用 `cancel_refresh()`，直接隐藏视图也取消 guard；保留既有 `closeEvent` 与延迟关闭逻辑，不额外重写 `view.close()` 以免与对话框双状态冲突。
+- `app.py`：
+  - `_refresh_device_status_if_open()`：判断 `is_loading or has_pending_workers or dlg._close_pending or view._closing`。隐藏且有在途/挂起 -> `dlg.cancel_refresh(wait_close=True)`（设等待关闭、不新刷新）；可见且处于关闭挂起 -> `cancel_refresh(wait_close=True)` 不启动新刷新；主窗口忙碌 -> `cancel_refresh(wait_close=False)` 仅取消 guard；可见、不忙、无挂起 -> `view.refresh()`（新刷新自身取消旧 guard）；隐藏且无在途保持不自动刷新。
+  - `invalidate()` 在 `scan_token` 早退之前检查设备对话框，存在在途/挂起时 `dlg.cancel_refresh(wait_close=not dlg.isVisible())`，防止切换工作区/重扫期间旧 provider 继续测量并上报；旧展示保留到新扫描 `finish()` 的刷新。
+  - `open_device_status()` 在重开/新建前清除 `Window._close_after_device_refresh`，避免主窗口延迟关闭期间用户重开总览后，新刷新 idle 又意外关闭主窗口。
+  - `Window.closeEvent()` 继续在设备刷新未收尾时调用 `dlg.close()`（现在覆盖隐藏/可见、close/reject/done/accept 路径）、设置 `_close_after_device_refresh` 并 `ignore()`；`_device_view_idle()` 在线程空闲后 `QTimer.singleShot(0, self.close)` 重试完整关闭。
+- 综合查漏结果：除 Esc/reject/done/accept 与隐藏 close 外，另确认并修复/覆盖：隐藏对话框 `dlg.hide()` 后 worker 结束丢弃结果且不自动关闭（hide-only）；隐藏后 close 进入等待收尾；隐藏+在途刷新时设置保存/`_refresh_device_status_if_open` 取消 guard 并等待收尾；可见+主窗口忙碌+在途刷新时只取消 guard 不启动新刷新；切换工作区/`invalidate` 取消旧工作区刷新且不阻断开新扫描后刷新新工作区；主窗口延迟关闭期间重开总览清除延迟标志并启动新刷新（旧 worker 释放后不覆盖新结果）；无 worker 残留 guard 时 Esc/close 也取消 guard；`device_status.py` 的 `RefreshGuard` 锁内 `is_current` 复核无需改动，继续阻断过期上报写入。
+
+### 15.4 新增/扩展测试
+
+- `test_device_ui.py`：
+  - `test_dialog_close_paths_cancel_refresh_and_delay_close`：逐一覆盖 Esc（`QTest.keyClick`）、`reject()`、`done(0)`、`accept()`、`close()`、直接 `QCloseEvent`；断言 guard 取消、对话框保持可见、`_close_pending`/`view._closing`、横幅为 `CLOSE_WAIT_HINT`、刷新按钮禁用、pending 期间不发射 `rejected`/`finished`、事件循环心跳响应、释放后自动关闭且 pending 复位、正常收尾信号最多一次；另验无 worker 残留 guard 时 `close()`/Esc 取消 guard 并隐藏、可再 show/refresh。
+  - `test_dialog_hide_only_cancels_guard_without_auto_close_and_hidden_close_waits`：`hide()` 只取消 guard/令牌，worker 释放后结果丢弃、对话框保持隐藏且不自动关闭；`hide()` 后 `close()` 设 `_close_pending`/`_closing`，释放后安全收尾并隐藏。
+- `test_device_integration.py`：
+  - `test_esc_cancels_slow_refresh_no_stale_snapshot_and_reopen_works`：慢刷新测到 dirty 后清空工作区按 Esc，断言对话框保持可见/等待提示/guard 取消/UI 心跳、释放后自动关闭、`report_snapshot` 0 次、快照远端 head 不变、第二设备读取仍为 synced；随后 `device_status_action.trigger()` 重开正常刷新并上报，第二设备读到 synced；无 worker 时 Esc 正常隐藏并取消 guard。
+  - `test_esc_and_hidden_window_close_cancel_without_stale_write`：覆盖 Esc 后 `w.close()` 与 `dlg.hide()` 后 `w.close()` 两种模式；断言对话框/窗口延迟关闭、`_close_after_device_refresh`/`_close_pending` 复位、guard 取消、事件循环心跳、释放后两窗口安全关闭、report 0、head 不变、第二设备仍读 synced。
+  - `test_disable_exchange_refresh_cancels_inflight_and_reenable_works`：刷新在途时保存设置关闭状态交换并调用 `_refresh_device_status_if_open()`，旧 guard 取消、新 disabled 刷新不写快照、释放后 report 0/head 不变/第二设备 synced；重新启用后刷新正常上报、第二设备读到 synced。
+  - `test_refresh_device_status_hidden_and_busy_branches_cancel_inflight`：隐藏对话框+在途刷新+关闭交换时设置 pending/等待关闭、guard 取消、release 后 report 0/head 不变/第二设备 synced；可见+主窗口忙碌+在途刷新时只取消 guard、不启动新刷新、不写快照，解除 busy 后刷新 disabled 正常生效。
+  - `test_workspace_change_invalidate_cancels_refresh_and_refreshes_new_root`：工作区切换（`folder.setText` 触发 `invalidate()`）取消在途刷新、guard 取消、release 后旧工作区 report 0/head 不变/第二设备仍读 synced；随后 `rescan()` 新工作区并刷新上报，第二设备读到新工作区仓库 synced。
+  - `test_reopen_during_pending_close_keeps_window_open_and_starts_new_refresh`：Esc 进入 pending 后 `w.close()` 延迟关闭，再 `device_status_action.trigger()` 重开清除 `_close_after_device_refresh`、取消旧挂起、新 guard/新刷新正常上报；释放旧 worker 后主窗口与对话框保持可见（不被旧 flag 意外关闭）、旧结果不覆盖、第二设备读 synced；最后正常 Esc/关闭窗口。
+- 既有第 1-7 条与 0.24/0.25 测试断言全部保留，未弱化；完整用例覆盖见全量回归。
+
+### 15.5 验证结果（macOS 26.3 arm64，Python 3.10.20，Git 2.50.1，PySide6 6.10.3）
+
+- `~/.venvs/reporelay/bin/python -m py_compile *.py tools/scan_bench.py`：通过。
+- `git -c core.whitespace=cr-at-eol diff --check`：通过。
+- 定向：新增 UI 关闭路径/隐藏测试全部通过（约 0.4 s）；新增 6 项集成测试全部通过（定向约 6 s）。
+- 离屏全量：`QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v` 共 232 项，231 项通过、1 项跳过（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换脚本实测），耗时 241.124 s，OK；正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`，日志无 `QThread: Destroyed` 告警；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能、第 1-7 条与第 8 条审查回归，未弱化既有断言。未重跑基准（未改扫描/基准代码）。
+- 范围边界：仅修改 `device_ui.py`、`app.py`、`test_device_ui.py`、`test_device_integration.py`、本规格与 `scan-performance.md` §1 历史措辞；未改 `device_status.py` 逻辑、README.md、docs/开发状态.md、docs/开发记录.md、version.py、CONTEXT.md、relay.py、large_files.py、tools/scan_bench.py、scheduled_sync.py、updater.py、build_win.py、.github/workflows/release.yml 及其他规格；未碰 PR #13（保持 `cf6597a`）/main，未合并、未批准、未打 tag、未发布；文档收尾留给后续 Copilot worker，真实在线/实机/最终盲验由后续独立 worker 负责。
+- 残余边界：`hide()` 仅取消 guard/令牌、不自动关闭且不中断已开始的测量/Git 子进程，worker 结束后结果被丢弃；已开始的 `git push` 不可撤回（同 §14）；直接销毁/删除父窗口而不经 close 事件、或使用不接收 guard 的自定义 provider 时仍不具备代次上报保护；这些场景不在第 8 条关闭入口范围内，已在规格注明。

@@ -1212,6 +1212,7 @@ class Window(QMainWindow):
     def open_device_status(self):
         if self._device_busy():
             return self.warn("扫描或任务正在进行，请等待结束后再打开多设备状态总览")
+        self._close_after_device_refresh = False
         if self.device_dialog is not None:
             self.device_dialog.reopen()
             return
@@ -1243,7 +1244,21 @@ class Window(QMainWindow):
 
     def _refresh_device_status_if_open(self):
         dlg = self.device_dialog
-        if dlg is None or not dlg.isVisible() or self._device_busy():
+        if dlg is None:
+            return
+        active = (dlg.view.is_loading or dlg.view.has_pending_workers
+                  or dlg._close_pending or dlg.view._closing)
+        if not dlg.isVisible():
+            if active:
+                dlg.cancel_refresh(wait_close=True)
+            return
+        if dlg._close_pending or dlg.view._closing:
+            if active:
+                dlg.cancel_refresh(wait_close=True)
+            return
+        if self._device_busy():
+            if active:
+                dlg.cancel_refresh(wait_close=False)
             return
         dlg.view.refresh()
 
@@ -1331,6 +1346,12 @@ class Window(QMainWindow):
         event.accept()
 
     def invalidate(self):
+        dlg = self.device_dialog
+        if dlg is not None:
+            active = (dlg.view.is_loading or dlg.view.has_pending_workers
+                      or dlg._close_pending or dlg.view._closing)
+            if active:
+                dlg.cancel_refresh(wait_close=not dlg.isVisible())
         if self.scan_token is not None:
             self.cancel_scan()
             return

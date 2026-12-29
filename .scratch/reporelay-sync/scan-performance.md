@@ -70,7 +70,7 @@ macOS 26.3 arm64，Python 3.10.20，Git 2.50.1，PySide6 6.10.3。在项目根�
 - 代码前预审：按 `AGENTS.md` 第 5 节执行，环境无 `spawn_teammate`，降级只读子智能体 `spec-reviewer`（Explore，未修改任何文件）；预审范围、逐条结论与处理决定见 `device-status.md` §12.1（同轮覆盖 3 项修复、基准迁移与 #13 衔接）。
 - 复现：修改前在仓库根检查 `scan_bench.py` 存在、`tools/` 不存在，且脚本依赖从当前目录导入 `app`/`catalog`/`relay`；按脚本位置硬规则（`.scratch/` 只放规格且脚本放 `tools/`/`scripts/`）确认 P1 成立。
 - 迁移：`git mv scan_bench.py tools/scan_bench.py`，根目录不再保留 `scan_bench.py`；脚本在导入 `app`/`catalog`/`relay` 前将仓库根（`Path(__file__).resolve().parents[1]`）插入 `sys.path`，因此可在仓库根直接运行 `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python tools/scan_bench.py`。不改基准方法、样本规模和断言。
-- 引用同步：本文件“计时”章节的现行运行入口已改为 `tools/scan_bench.py`；本文件及 `device-status.md` 历史章节中的 `scan_bench.py` 保留为迁移前历史记录，并注明现行路径；`docs/开发状态.md`、`docs/开发记录.md` 属本轮文档收尾边界（未修改），其旧路径按历史引用处理。新增 `test_scan_performance.py` 校验根目录无 `scan_bench.py`、`tools/scan_bench.py` 存在、规格现行入口一致，并从仓库根以临时 `HOME` 运行子进程基准。
+- 引用同步：本文件“计时”章节的现行运行入口已改为 `tools/scan_bench.py`；本文件及 `device-status.md` 历史章节中的 `scan_bench.py` 保留为迁移前历史记录，并注明现行路径；`docs/开发状态.md`、`docs/开发记录.md` 当轮由后续文档收尾 worker 统一更新（历史阶段说明：该轮未修改），其旧路径按历史引用处理。新增 `test_scan_performance.py` 校验根目录无 `scan_bench.py`、`tools/scan_bench.py` 存在、规格现行入口一致，并从仓库根以临时 `HOME` 运行子进程基准。
 
 ### 2. 迁移后基准复验（隔离临时 HOME）
 

@@ -11,7 +11,9 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 import device_status as ds
@@ -857,6 +859,161 @@ class DeviceStatusUiTests(unittest.TestCase):
         broken.refresh()
         self.assertEqual(len(broken_guards), 1)
         self.assertFalse(broken_guards[0].is_current())
+
+    def test_dialog_close_paths_cancel_refresh_and_delay_close(self):
+        overview = self.make_overview()
+        for action in ("esc", "reject", "done", "accept", "close", "close_event"):
+            with self.subTest(action=action):
+                gate = self.gate()
+                entered = threading.Event()
+                guards = []
+
+                def factory(guard=None):
+                    guards.append(guard)
+
+                    def provider():
+                        entered.set()
+                        gate.wait(10)
+                        return overview
+
+                    return provider
+
+                dialog = self.track_dialog(device_ui.DeviceStatusDialog(
+                    provider_factory=factory, auto_load=False))
+                rejected = []
+                finished = []
+                dialog.rejected.connect(lambda: rejected.append(1))
+                dialog.finished.connect(lambda result: finished.append(result))
+                dialog.show()
+                dialog.view.refresh()
+                self.assertTrue(entered.wait(5), action)
+                if action == "esc":
+                    QTest.keyClick(dialog, Qt.Key_Escape)
+                elif action == "reject":
+                    dialog.reject()
+                elif action == "done":
+                    dialog.done(0)
+                elif action == "accept":
+                    dialog.accept()
+                elif action == "close":
+                    self.assertFalse(dialog.close())
+                else:
+                    event = QCloseEvent()
+                    QApplication.sendEvent(dialog, event)
+                    self.assertFalse(event.isAccepted())
+                self.gui.processEvents()
+                self.assertFalse(guards[0].is_current(), action)
+                self.assertTrue(dialog.isVisible(), action)
+                self.assertTrue(dialog._close_pending, action)
+                self.assertTrue(dialog.view._closing, action)
+                self.assertEqual(dialog.view.banner.text(),
+                                 device_ui.DeviceStatusView.CLOSE_WAIT_HINT)
+                self.assertFalse(dialog.view.refresh_button.isEnabled(), action)
+                self.assertTrue(dialog.view.has_pending_workers, action)
+                self.assertEqual(rejected, [], action)
+                self.assertEqual(finished, [], action)
+                ticks = []
+                QTimer.singleShot(20, lambda: ticks.append(1))
+                self.wait_until(lambda: ticks)
+                self.assertTrue(dialog.isVisible(), action)
+                gate.set()
+                self.wait_until(lambda: not dialog.isVisible()
+                                and not dialog.view.has_pending_workers)
+                self.assertFalse(dialog._close_pending, action)
+                self.assertFalse(dialog.view._closing, action)
+                self.assertLessEqual(len(finished), 1, action)
+
+        # 无 worker 但已完成刷新仍有 guard 时，Esc/close 也取消 guard 并隐藏
+        guards_done = []
+
+        def fast_factory(guard=None):
+            guards_done.append(guard)
+            return lambda: overview
+
+        dialog = self.track_dialog(device_ui.DeviceStatusDialog(
+            provider_factory=fast_factory, auto_load=False))
+        dialog.show()
+        dialog.view.refresh()
+        self.wait_idle(dialog.view)
+        self.assertTrue(guards_done[0].is_current())
+        self.assertTrue(dialog.close())
+        self.assertFalse(dialog.isVisible())
+        self.assertFalse(guards_done[0].is_current())
+        dialog.show()
+        dialog.view.refresh()
+        self.wait_idle(dialog.view)
+        self.assertTrue(guards_done[1].is_current())
+        QTest.keyClick(dialog, Qt.Key_Escape)
+        self.gui.processEvents()
+        self.assertFalse(dialog.isVisible())
+        self.assertFalse(guards_done[1].is_current())
+
+    def test_dialog_hide_only_cancels_guard_without_auto_close_and_hidden_close_waits(self):
+        overview = self.make_overview()
+        gate = self.gate()
+        entered = threading.Event()
+        guards = []
+
+        def factory(guard=None):
+            guards.append(guard)
+
+            def provider():
+                entered.set()
+                gate.wait(10)
+                return overview
+
+            return provider
+
+        dialog = self.track_dialog(device_ui.DeviceStatusDialog(
+            provider_factory=factory, auto_load=False))
+        dialog.show()
+        dialog.view.refresh()
+        self.assertTrue(entered.wait(5))
+        dialog.hide()
+        self.gui.processEvents()
+        self.assertFalse(dialog.isVisible())
+        self.assertFalse(guards[0].is_current())
+        self.assertFalse(dialog._close_pending)
+        self.assertTrue(dialog.view.has_pending_workers)
+        gate.set()
+        self.wait_until(lambda: not dialog.view.has_pending_workers)
+        self.assertFalse(dialog.isVisible())
+        self.assertFalse(dialog._close_pending)
+        self.assertIsNone(dialog.view.overview)
+        self.assertTrue(dialog.close())
+
+        # 隐藏后 close()：仍有 worker 时进入等待关闭，释放后安全收尾
+        gate2 = self.gate()
+        entered2 = threading.Event()
+        guards2 = []
+
+        def factory2(guard=None):
+            guards2.append(guard)
+
+            def provider():
+                entered2.set()
+                gate2.wait(10)
+                return overview
+
+            return provider
+
+        dialog2 = self.track_dialog(device_ui.DeviceStatusDialog(
+            provider_factory=factory2, auto_load=False))
+        dialog2.show()
+        dialog2.view.refresh()
+        self.assertTrue(entered2.wait(5))
+        dialog2.hide()
+        self.gui.processEvents()
+        self.assertFalse(dialog2.isVisible())
+        self.assertFalse(guards2[0].is_current())
+        self.assertFalse(dialog2.close())
+        self.assertTrue(dialog2._close_pending)
+        self.assertTrue(dialog2.view._closing)
+        gate2.set()
+        self.wait_until(lambda: not dialog2.view.has_pending_workers)
+        self.assertFalse(dialog2._close_pending)
+        self.assertFalse(dialog2.isVisible())
+        self.assertIsNone(dialog2.view.overview)
 
 
 if __name__ == "__main__":

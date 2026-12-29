@@ -14,6 +14,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 import app
@@ -240,6 +241,31 @@ class DeviceIntegrationTests(unittest.TestCase):
             stack.enter_context(patch.object(ds, "measure_repo", measure))
             stack.enter_context(patch.object(relay, "fetch", fetch))
             yield calls
+
+    def make_device_snapshot_case(self, case_name, repo_names, *, device_id):
+        case = self.base / case_name
+        root = case / "代码"
+        root.mkdir(parents=True)
+        repos = {}
+        for name in repo_names:
+            repos[name], _ = self.clone_repo(case, root, name)
+        snap = case / "snapshots.git"
+        run(case, "init", "--bare", "-b", "main", snap.name)
+        store_dir = case / "device-store"
+        w, settings = self.make_window(root, case_name, store_dir=store_dir)
+        self.save_device_settings(
+            settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id=device_id)
+        return case, root, repos, snap, store_dir, w, settings
+
+    def read_snapshot_overview(self, case, root, snap, *, remotes=(), reader_id="readerdevice0001"):
+        settings = ds.DeviceSettings(
+            enabled=True, remote=str(snap), branch="main", directory="devices",
+            device_id=reader_id, device_name="读取方", expiry_seconds=3600)
+        return ds.collect_overview(
+            settings, [], workdir=case / f"{reader_id}-store",
+            protected_remotes=[str(r) for r in remotes],
+            protected_paths=[root])
 
     # ---------- 菜单、设置对话框与默认关闭隔离 ----------
 
@@ -1439,6 +1465,557 @@ class DeviceIntegrationTests(unittest.TestCase):
         self.assertEqual(overview.rows, ())
         self.assertIn(ds.PUBLISH_STALE_MESSAGE, overview.message)
         self.assertEqual(overview.state, ds.DEVICE_UNKNOWN)
+
+    def test_esc_cancels_slow_refresh_no_stale_snapshot_and_reopen_works(self):
+        case, root, repos, snap, store_dir, w, settings = self.make_device_snapshot_case(
+            "esc-cancel", ("repoA",), device_id="esccancel000001")
+        repo_a = repos["repoA"]
+        w.open_device_status()
+        self.wait_view(w)
+        dlg = w.device_dialog
+        view = dlg.view
+        initial_head = run(snap, "rev-parse", "main")
+        (repo_a / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        orig_measure = ds.measure_repo
+        orig_report = ds.report_snapshot
+        gate = threading.Event()
+        entered = threading.Event()
+        guards = []
+        reports = []
+        calls = {"measure": 0}
+        lock = threading.Lock()
+        orig_factory = view.provider_factory
+
+        def capture_factory(guard=None):
+            guards.append(guard)
+            return orig_factory(guard=guard)
+
+        view.provider_factory = capture_factory
+
+        def slow_measure(path, key="", **kwargs):
+            state = orig_measure(path, key, **kwargs)
+            if Path(path).resolve() == repo_a.resolve():
+                with lock:
+                    calls["measure"] += 1
+                    number = calls["measure"]
+                if number == 1:
+                    entered.set()
+                    gate.wait(10)
+            return state
+
+        def track_report(*args, **kwargs):
+            result = orig_report(*args, **kwargs)
+            with lock:
+                reports.append(result)
+            return result
+
+        ds.measure_repo = slow_measure
+        ds.report_snapshot = track_report
+        try:
+            view.refresh_button.click()
+            self.assertTrue(entered.wait(5))
+            (repo_a / "dirty.txt").unlink()
+            QTest.keyClick(dlg, Qt.Key_Escape)
+            self.gui.processEvents()
+            self.assertTrue(dlg.isVisible())
+            self.assertTrue(dlg._close_pending)
+            self.assertTrue(view._closing)
+            self.assertFalse(guards[-1].is_current())
+            self.assertTrue(view.has_pending_workers)
+            self.assertEqual(view.banner.text(), device_ui.DeviceStatusView.CLOSE_WAIT_HINT)
+            self.assertFalse(view.refresh_button.isEnabled())
+            ticks = []
+            QTimer.singleShot(30, lambda: ticks.append(1))
+            self.until(lambda: ticks)
+            self.assertTrue(dlg.isVisible())
+            gate.set()
+            self.until(lambda: not dlg.isVisible() and not view.has_pending_workers)
+            self.assertEqual(reports, [])
+            self.assertEqual(run(snap, "rev-parse", "main"), initial_head)
+            other = self.read_snapshot_overview(
+                case, root, snap, remotes=[case / "repoA.git"])
+            reported = [r for r in other.rows if r.source == ds.SOURCE_REPORTED]
+            self.assertEqual(len(reported), 1)
+            self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+
+            w.device_status_action.trigger()
+            self.wait_view(w)
+            self.assertTrue(dlg.isVisible())
+            self.assertFalse(dlg._close_pending)
+            self.assertTrue(guards[-1].is_current())
+            row = self.view_row(view, repo_path=repo_a)
+            self.assertEqual((row.source, row.status), (ds.SOURCE_LIVE, ds.STATUS_SYNCED))
+            self.assertGreaterEqual(len(reports), 1)
+            self.assertTrue(reports[-1].ok)
+            other = self.read_snapshot_overview(
+                case, root, snap, remotes=[case / "repoA.git"],
+                reader_id="readerdevice0002")
+            reported = [r for r in other.rows if r.source == ds.SOURCE_REPORTED]
+            self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+            QTest.keyClick(dlg, Qt.Key_Escape)
+            self.gui.processEvents()
+            self.assertFalse(dlg.isVisible())
+            self.assertFalse(guards[-1].is_current())
+        finally:
+            gate.set()
+            view.provider_factory = orig_factory
+            ds.measure_repo = orig_measure
+            ds.report_snapshot = orig_report
+
+    def test_esc_and_hidden_window_close_cancel_without_stale_write(self):
+        for mode in ("esc", "hidden"):
+            with self.subTest(mode=mode):
+                case, root, repos, snap, store_dir, w, settings = (
+                    self.make_device_snapshot_case(
+                        f"window-close-{mode}", ("repoA",),
+                        device_id=f"{mode}close0000001"))
+                repo_a = repos["repoA"]
+                w.open_device_status()
+                self.wait_view(w)
+                dlg = w.device_dialog
+                view = dlg.view
+                initial_head = run(snap, "rev-parse", "main")
+                (repo_a / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+                orig_measure = ds.measure_repo
+                orig_report = ds.report_snapshot
+                gate = threading.Event()
+                entered = threading.Event()
+                guards = []
+                reports = []
+                orig_factory = view.provider_factory
+
+                def capture_factory(guard=None):
+                    guards.append(guard)
+                    return orig_factory(guard=guard)
+
+                view.provider_factory = capture_factory
+
+                def slow_measure(path, key="", **kwargs):
+                    state = orig_measure(path, key, **kwargs)
+                    if not entered.is_set():
+                        entered.set()
+                        gate.wait(10)
+                    return state
+
+                def track_report(*args, **kwargs):
+                    result = orig_report(*args, **kwargs)
+                    reports.append(result)
+                    return result
+
+                ds.measure_repo = slow_measure
+                ds.report_snapshot = track_report
+                try:
+                    view.refresh_button.click()
+                    self.assertTrue(entered.wait(5))
+                    (repo_a / "dirty.txt").unlink()
+                    if mode == "esc":
+                        QTest.keyClick(dlg, Qt.Key_Escape)
+                        self.gui.processEvents()
+                        self.assertTrue(dlg.isVisible())
+                        self.assertTrue(dlg._close_pending)
+                    else:
+                        dlg.hide()
+                        self.gui.processEvents()
+                        self.assertFalse(dlg.isVisible())
+                        self.assertFalse(dlg._close_pending)
+                    self.assertFalse(guards[-1].is_current())
+                    self.assertTrue(view.has_pending_workers)
+                    w.close()
+                    self.gui.processEvents()
+                    self.assertTrue(w.isVisible())
+                    self.assertTrue(w._close_after_device_refresh)
+                    self.assertTrue(dlg._close_pending)
+                    self.assertFalse(guards[-1].is_current())
+                    ticks = []
+                    QTimer.singleShot(30, lambda: ticks.append(1))
+                    self.until(lambda: ticks)
+                    self.assertTrue(w.isVisible())
+                    gate.set()
+                    self.until(lambda: not w.isVisible() and not dlg.isVisible()
+                               and not view.has_pending_workers)
+                    self.assertFalse(w._close_after_device_refresh)
+                    self.assertFalse(dlg._close_pending)
+                    self.assertEqual(reports, [])
+                    self.assertEqual(run(snap, "rev-parse", "main"), initial_head)
+                    other = self.read_snapshot_overview(
+                        case, root, snap, remotes=[case / "repoA.git"],
+                        reader_id=f"reader{mode}0001")
+                    reported = [r for r in other.rows if r.source == ds.SOURCE_REPORTED]
+                    self.assertEqual(len(reported), 1)
+                    self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+                finally:
+                    gate.set()
+                    view.provider_factory = orig_factory
+                    ds.measure_repo = orig_measure
+                    ds.report_snapshot = orig_report
+
+    def test_disable_exchange_refresh_cancels_inflight_and_reenable_works(self):
+        case, root, repos, snap, store_dir, w, settings = self.make_device_snapshot_case(
+            "disable-exchange", ("repoA",), device_id="disabledevice001")
+        repo_a = repos["repoA"]
+        w.open_device_status()
+        self.wait_view(w)
+        dlg = w.device_dialog
+        view = dlg.view
+        initial_head = run(snap, "rev-parse", "main")
+        (repo_a / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        orig_measure = ds.measure_repo
+        orig_report = ds.report_snapshot
+        gate = threading.Event()
+        entered = threading.Event()
+        guards = []
+        reports = []
+        orig_factory = view.provider_factory
+
+        def capture_factory(guard=None):
+            guards.append(guard)
+            return orig_factory(guard=guard)
+
+        view.provider_factory = capture_factory
+
+        def slow_measure(path, key="", **kwargs):
+            state = orig_measure(path, key, **kwargs)
+            if Path(path).resolve() == repo_a.resolve() and not entered.is_set():
+                entered.set()
+                gate.wait(10)
+            return state
+
+        def track_report(*args, **kwargs):
+            result = orig_report(*args, **kwargs)
+            reports.append(result)
+            return result
+
+        ds.measure_repo = slow_measure
+        ds.report_snapshot = track_report
+        try:
+            view.refresh_button.click()
+            self.assertTrue(entered.wait(5))
+            (repo_a / "dirty.txt").unlink()
+            old_guard = guards[-1]
+            ds.DeviceSettings(
+                enabled=False, remote=str(snap), branch="main", directory="devices",
+                device_id="disabledevice001", device_name="本机电脑",
+                expiry_seconds=3600).save(settings)
+            w._refresh_device_status_if_open()
+            self.assertFalse(old_guard.is_current())
+            self.until(lambda: view.overview is not None and not view.overview.enabled)
+            gate.set()
+            self.wait_view(w)
+            self.assertEqual(reports, [])
+            self.assertEqual(run(snap, "rev-parse", "main"), initial_head)
+            other = self.read_snapshot_overview(
+                case, root, snap, remotes=[case / "repoA.git"])
+            reported = [r for r in other.rows if r.source == ds.SOURCE_REPORTED]
+            self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+
+            ds.DeviceSettings(
+                enabled=True, remote=str(snap), branch="main", directory="devices",
+                device_id="disabledevice001", device_name="本机电脑",
+                expiry_seconds=3600).save(settings)
+            w._refresh_device_status_if_open()
+            self.wait_view(w)
+            self.assertTrue(view.overview.enabled)
+            row = self.view_row(view, repo_path=repo_a)
+            self.assertEqual((row.source, row.status), (ds.SOURCE_LIVE, ds.STATUS_SYNCED))
+            self.assertGreaterEqual(len(reports), 1)
+            self.assertTrue(reports[-1].ok)
+            other = self.read_snapshot_overview(
+                case, root, snap, remotes=[case / "repoA.git"],
+                reader_id="readerdevice0002")
+            reported = [r for r in other.rows if r.source == ds.SOURCE_REPORTED]
+            self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+        finally:
+            gate.set()
+            view.provider_factory = orig_factory
+            ds.measure_repo = orig_measure
+            ds.report_snapshot = orig_report
+
+    def test_refresh_device_status_hidden_and_busy_branches_cancel_inflight(self):
+        case, root, repos, snap, store_dir, w, settings = self.make_device_snapshot_case(
+            "hidden-busy", ("repoA",), device_id="hiddenbusy000001")
+        repo_a = repos["repoA"]
+        w.open_device_status()
+        self.wait_view(w)
+        dlg = w.device_dialog
+        view = dlg.view
+        initial_head = run(snap, "rev-parse", "main")
+        orig_measure = ds.measure_repo
+        orig_report = ds.report_snapshot
+        guards = []
+        reports = []
+        orig_factory = view.provider_factory
+        state = {"gate": None, "entered": None}
+
+        def capture_factory(guard=None):
+            guards.append(guard)
+            return orig_factory(guard=guard)
+
+        view.provider_factory = capture_factory
+
+        def slow_measure(path, key="", **kwargs):
+            result = orig_measure(path, key, **kwargs)
+            if Path(path).resolve() == repo_a.resolve():
+                gate = state["gate"]
+                entered = state["entered"]
+                if gate is not None and not gate.is_set():
+                    entered.set()
+                    gate.wait(10)
+            return result
+
+        def track_report(*args, **kwargs):
+            result = orig_report(*args, **kwargs)
+            reports.append(result)
+            return result
+
+        ds.measure_repo = slow_measure
+        ds.report_snapshot = track_report
+        try:
+            # 隐藏对话框 + 在途刷新 + 设置关闭交换
+            state["gate"] = threading.Event()
+            state["entered"] = threading.Event()
+            (repo_a / "dirty1.txt").write_text("dirty\n", encoding="utf-8")
+            view.refresh_button.click()
+            self.assertTrue(state["entered"].wait(5))
+            (repo_a / "dirty1.txt").unlink()
+            dlg.hide()
+            self.gui.processEvents()
+            self.assertFalse(dlg.isVisible())
+            self.assertFalse(guards[-1].is_current())
+            ds.DeviceSettings(
+                enabled=False, remote=str(snap), branch="main", directory="devices",
+                device_id="hiddenbusy000001", device_name="本机电脑",
+                expiry_seconds=3600).save(settings)
+            w._refresh_device_status_if_open()
+            self.assertTrue(dlg._close_pending)
+            self.assertTrue(view._closing)
+            state["gate"].set()
+            self.until(lambda: not view.has_pending_workers)
+            self.assertFalse(dlg.isVisible())
+            self.assertFalse(dlg._close_pending)
+            self.assertEqual(reports, [])
+            self.assertEqual(run(snap, "rev-parse", "main"), initial_head)
+            other = self.read_snapshot_overview(
+                case, root, snap, remotes=[case / "repoA.git"])
+            reported = [r for r in other.rows if r.source == ds.SOURCE_REPORTED]
+            self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+
+            # 重新启用并打开；可见 + 主窗口忙碌 + 在途刷新时只取消 guard 不新刷新
+            ds.DeviceSettings(
+                enabled=True, remote=str(snap), branch="main", directory="devices",
+                device_id="hiddenbusy000001", device_name="本机电脑",
+                expiry_seconds=3600).save(settings)
+            w.device_status_action.trigger()
+            self.wait_view(w)
+            self.assertTrue(dlg.isVisible())
+            report_count = len(reports)
+            head_before_busy = run(snap, "rev-parse", "main")
+            (repo_a / "dirty2.txt").write_text("dirty\n", encoding="utf-8")
+            state["gate"] = threading.Event()
+            state["entered"] = threading.Event()
+            view.refresh_button.click()
+            self.assertTrue(state["entered"].wait(5))
+            (repo_a / "dirty2.txt").unlink()
+            guard_count = len(guards)
+            w.busy = True
+            ds.DeviceSettings(
+                enabled=False, remote=str(snap), branch="main", directory="devices",
+                device_id="hiddenbusy000001", device_name="本机电脑",
+                expiry_seconds=3600).save(settings)
+            try:
+                w._refresh_device_status_if_open()
+            finally:
+                w.busy = False
+            self.assertFalse(guards[-1].is_current())
+            self.assertEqual(len(guards), guard_count)
+            self.assertTrue(dlg.isVisible())
+            self.assertFalse(dlg._close_pending)
+            state["gate"].set()
+            self.wait_view(w)
+            self.assertEqual(len(reports), report_count)
+            self.assertEqual(run(snap, "rev-parse", "main"), head_before_busy)
+            w._refresh_device_status_if_open()
+            self.wait_view(w)
+            self.assertFalse(view.overview.enabled)
+        finally:
+            for key in ("gate", "entered"):
+                if state[key] is not None:
+                    state[key].set()
+            view.provider_factory = orig_factory
+            ds.measure_repo = orig_measure
+            ds.report_snapshot = orig_report
+
+    def test_workspace_change_invalidate_cancels_refresh_and_refreshes_new_root(self):
+        case = self.base / "workspace-change"
+        root1 = case / "工作区1"
+        root2 = case / "工作区2"
+        root1.mkdir(parents=True)
+        root2.mkdir(parents=True)
+        repo_a, _ = self.clone_repo(case, root1, "repoA")
+        repo_b, _ = self.clone_repo(case, root2, "repoB")
+        snap = case / "snapshots.git"
+        run(case, "init", "--bare", "-b", "main", snap.name)
+        store_dir = case / "device-store"
+        w, settings = self.make_window(root1, "workspace-change", store_dir=store_dir)
+        self.save_device_settings(
+            settings, remote=snap, device_name="本机电脑", store_dir=store_dir,
+            expiry_seconds=3600, device_id="workspace0000001")
+        w.open_device_status()
+        self.wait_view(w)
+        view = w.device_dialog.view
+        initial_head = run(snap, "rev-parse", "main")
+        (repo_a / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        orig_measure = ds.measure_repo
+        orig_report = ds.report_snapshot
+        gate = threading.Event()
+        entered = threading.Event()
+        guards = []
+        reports = []
+        orig_factory = view.provider_factory
+
+        def capture_factory(guard=None):
+            guards.append(guard)
+            return orig_factory(guard=guard)
+
+        view.provider_factory = capture_factory
+
+        def slow_measure(path, key="", **kwargs):
+            state = orig_measure(path, key, **kwargs)
+            if Path(path).resolve() == repo_a.resolve() and not entered.is_set():
+                entered.set()
+                gate.wait(10)
+            return state
+
+        def track_report(*args, **kwargs):
+            result = orig_report(*args, **kwargs)
+            reports.append(result)
+            return result
+
+        ds.measure_repo = slow_measure
+        ds.report_snapshot = track_report
+        try:
+            view.refresh_button.click()
+            self.assertTrue(entered.wait(5))
+            (repo_a / "dirty.txt").unlink()
+            w.folder.setText(str(root2))
+            self.gui.processEvents()
+            self.assertFalse(guards[-1].is_current())
+            gate.set()
+            self.until(lambda: not view.has_pending_workers)
+            self.assertEqual(reports, [])
+            self.assertEqual(run(snap, "rev-parse", "main"), initial_head)
+            other = self.read_snapshot_overview(
+                case, root1, snap, remotes=[case / "repoA.git"])
+            reported = [r for r in other.rows if r.source == ds.SOURCE_REPORTED]
+            self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+
+            w.rescan()
+            self.wait_window(w)
+            self.wait_view(w)
+            row = self.view_row(view, repo_path=repo_b)
+            self.assertEqual((row.source, row.status), (ds.SOURCE_LIVE, ds.STATUS_SYNCED))
+            self.assertGreaterEqual(len(reports), 1)
+            self.assertTrue(reports[-1].ok)
+            other = self.read_snapshot_overview(
+                case, root2, snap, remotes=[case / "repoB.git"],
+                reader_id="readerdevice0002")
+            reported = [r for r in other.rows if r.source == ds.SOURCE_REPORTED]
+            self.assertEqual(len(reported), 1)
+            self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+        finally:
+            gate.set()
+            view.provider_factory = orig_factory
+            ds.measure_repo = orig_measure
+            ds.report_snapshot = orig_report
+
+    def test_reopen_during_pending_close_keeps_window_open_and_starts_new_refresh(self):
+        case, root, repos, snap, store_dir, w, settings = self.make_device_snapshot_case(
+            "reopen-pending", ("repoA",), device_id="reopendevice0001")
+        repo_a = repos["repoA"]
+        w.open_device_status()
+        self.wait_view(w)
+        dlg = w.device_dialog
+        view = dlg.view
+        initial_head = run(snap, "rev-parse", "main")
+        (repo_a / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        orig_measure = ds.measure_repo
+        orig_report = ds.report_snapshot
+        gate = threading.Event()
+        entered = threading.Event()
+        guards = []
+        reports = []
+        calls = {"measure": 0}
+        lock = threading.Lock()
+        orig_factory = view.provider_factory
+
+        def capture_factory(guard=None):
+            guards.append(guard)
+            return orig_factory(guard=guard)
+
+        view.provider_factory = capture_factory
+
+        def slow_measure(path, key="", **kwargs):
+            state = orig_measure(path, key, **kwargs)
+            if Path(path).resolve() == repo_a.resolve():
+                with lock:
+                    calls["measure"] += 1
+                    number = calls["measure"]
+                if number == 1:
+                    entered.set()
+                    gate.wait(10)
+            return state
+
+        def track_report(*args, **kwargs):
+            result = orig_report(*args, **kwargs)
+            reports.append(result)
+            return result
+
+        ds.measure_repo = slow_measure
+        ds.report_snapshot = track_report
+        try:
+            view.refresh_button.click()
+            self.assertTrue(entered.wait(5))
+            (repo_a / "dirty.txt").unlink()
+            QTest.keyClick(dlg, Qt.Key_Escape)
+            self.gui.processEvents()
+            self.assertTrue(dlg.isVisible())
+            self.assertTrue(dlg._close_pending)
+            old_guard = guards[-1]
+            w.close()
+            self.gui.processEvents()
+            self.assertTrue(w._close_after_device_refresh)
+            self.assertTrue(w.isVisible())
+            w.device_status_action.trigger()
+            self.gui.processEvents()
+            self.assertFalse(w._close_after_device_refresh)
+            self.assertTrue(dlg.isVisible())
+            self.assertFalse(dlg._close_pending)
+            self.assertFalse(old_guard.is_current())
+            self.assertNotEqual(guards[-1], old_guard)
+            self.assertTrue(guards[-1].is_current())
+            gate.set()
+            self.wait_view(w)
+            self.assertTrue(w.isVisible())
+            self.assertTrue(dlg.isVisible())
+            self.assertTrue(view.overview.enabled)
+            row = self.view_row(view, repo_path=repo_a)
+            self.assertEqual((row.source, row.status), (ds.SOURCE_LIVE, ds.STATUS_SYNCED))
+            self.assertGreaterEqual(len(reports), 1)
+            self.assertTrue(reports[-1].ok)
+            other = self.read_snapshot_overview(
+                case, root, snap, remotes=[case / "repoA.git"])
+            reported = [r for r in other.rows if r.source == ds.SOURCE_REPORTED]
+            self.assertEqual(reported[0].status, ds.STATUS_SYNCED)
+            QTest.keyClick(dlg, Qt.Key_Escape)
+            self.gui.processEvents()
+            self.assertFalse(dlg.isVisible())
+            w.close()
+            self.gui.processEvents()
+            self.assertFalse(w.isVisible())
+        finally:
+            gate.set()
+            view.provider_factory = orig_factory
+            ds.measure_repo = orig_measure
+            ds.report_snapshot = orig_report
 
 
 if __name__ == "__main__":
