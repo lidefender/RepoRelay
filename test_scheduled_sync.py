@@ -1947,3 +1947,168 @@ class ReviewRound2Tests(unittest.TestCase):
         self.assertEqual(report.outcomes[0].action, "ran")
         self.assertEqual(calls, ["stale"])
         self.assertEqual(engine.get("stale").generation, 1)
+
+    def test_run_now_validates_scope_and_plan_config_before_lease(self):
+        clock = FakeClock(1000.0)
+        calls = []
+        valid = [True]
+        holder = {}
+
+        def scope_for(root):
+            fn = holder.get("fn")
+            return fn(root) if fn is not None else ss.WorkspaceScope(root=self.root)
+
+        def runner(plan, context, scope):
+            calls.append(plan.plan_id)
+            return make_batch(plan, context, clock)
+
+        store = ss.MemoryPlanStore()
+        engine = ss.ScheduledSyncEngine(
+            store, clock=clock, runner=runner, scope_for=scope_for,
+            scope_validator=lambda: valid[0])
+        engine.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id="p",
+                                    schedule_kind="daily", daily_time="09:00"))
+        self.enable(engine, "p", now=1000.0)
+        before = engine.get("p")
+        saves_before = store.save_count
+
+        valid[0] = False
+        out = engine.run_now("p", now=1000.0)
+        self.assertFalse(out.started)
+        self.assertIn("工作区范围", out.reason)
+        self.assertEqual(calls, [])
+        self.assertEqual(store.save_count, saves_before)
+        after = engine.get("p")
+        for field_name in ("generation", "last_slot", "next_run_at", "last_skip_reason",
+                           "last_skip_at", "last_run_at", "last_trigger", "running_lease",
+                           "running_trigger", "running_started_at"):
+            self.assertEqual(getattr(after, field_name), getattr(before, field_name), field_name)
+        self.assertFalse(engine.is_busy())
+
+        def broken_validator():
+            raise RuntimeError("校验器异常")
+
+        engine.scope_validator = broken_validator
+        out = engine.run_now("p", now=1000.0)
+        self.assertFalse(out.started)
+        self.assertIn("工作区范围", out.reason)
+        self.assertEqual(calls, [])
+        self.assertEqual(store.save_count, saves_before)
+
+        engine.scope_validator = lambda: valid[0]
+        valid[0] = True
+
+        def flip_scope(root):
+            valid[0] = False
+            return ss.WorkspaceScope(root=self.root)
+
+        holder["fn"] = flip_scope
+        out = engine.run_now("p", now=1000.0)
+        self.assertFalse(out.started)
+        self.assertIn("工作区范围", out.reason)
+        self.assertEqual(calls, [])
+        self.assertEqual(store.save_count, saves_before)
+        self.assertEqual(engine.get("p").generation, 0)
+        self.assertEqual(engine.get("p").last_slot, "")
+
+        valid[0] = True
+        state = {}
+
+        def mutate_config_scope(root):
+            engine.set_auto_snapshot("p", True, acknowledged=True)
+            state["saves"] = store.save_count
+            return ss.WorkspaceScope(root=self.root)
+
+        holder["fn"] = mutate_config_scope
+        out = engine.run_now("p", now=1000.0)
+        self.assertFalse(out.started)
+        self.assertIn("计划配置", out.reason)
+        self.assertEqual(calls, [])
+        self.assertEqual(store.save_count, state["saves"])
+        plan = engine.get("p")
+        self.assertTrue(plan.auto_snapshot)
+        self.assertEqual(plan.generation, 0)
+        self.assertEqual(plan.last_trigger, "")
+        self.assertEqual(plan.running_lease, "")
+        self.assertEqual(plan.next_run_at, before.next_run_at)
+
+        holder["fn"] = None
+        out = engine.run_now("p", now=1000.0)
+        self.assertTrue(out.started)
+        self.assertEqual(calls, ["p"])
+        self.assertEqual(engine.get("p").generation, 1)
+        self.assertEqual(engine.get("p").last_trigger, "manual")
+
+    def test_process_due_config_snapshot_mismatch_leaves_slot_for_latest_config(self):
+        clock = FakeClock(1000.0)
+        calls = []
+        holder = {}
+        engine = ss.ScheduledSyncEngine(
+            ss.MemoryPlanStore(), clock=clock,
+            runner=lambda plan, context, scope: (
+                calls.append(plan.plan_id) or make_batch(plan, context, clock)),
+            scope_for=lambda root: (
+                (holder["fn"](root) if holder.get("fn") else ss.WorkspaceScope(root=root))))
+        engine.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id="p",
+                                    schedule_kind="daily", daily_time="09:00"))
+        self.enable(engine, "p", now=1000.0)
+        due = engine.get("p").next_run_at
+
+        def mutate(root):
+            engine.set_auto_snapshot("p", True, acknowledged=True)
+            return ss.WorkspaceScope(root=self.root)
+
+        holder["fn"] = mutate
+        report = engine.tick(now=due)
+        self.assertEqual(report.outcomes, ())
+        self.assertEqual(calls, [])
+        plan = engine.get("p")
+        self.assertTrue(plan.auto_snapshot)
+        self.assertEqual(plan.generation, 0)
+        self.assertEqual(plan.last_slot, "")
+        self.assertEqual(plan.next_run_at, due)
+
+        holder["fn"] = None
+        report = engine.tick(now=due)
+        self.assertEqual(len(report.outcomes), 1)
+        self.assertEqual(report.outcomes[0].action, "ran")
+        self.assertEqual(calls, ["p"])
+        self.assertEqual(engine.get("p").generation, 1)
+        self.assertEqual(engine.get("p").last_trigger, "scheduled")
+
+    def test_skip_busy_only_consumes_due_slots_without_executing(self):
+        clock = FakeClock(1000.0)
+        calls = []
+        engine = ss.ScheduledSyncEngine(
+            ss.MemoryPlanStore(), clock=clock,
+            runner=lambda plan, context, scope: (
+                calls.append(plan.plan_id) or make_batch(plan, context, clock)),
+            scope_for=lambda root: ss.WorkspaceScope(root=root))
+        for plan_id, minutes in (("plan-a", 1), ("plan-b", 2), ("paused", 1)):
+            engine.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id=plan_id,
+                                        schedule_kind="interval", interval_minutes=minutes))
+            self.enable(engine, plan_id, now=1000.0)
+        engine.pause("paused")
+        clock.set(1120.0)
+        report = engine.tick(1120.0, skip_busy_only=True, busy_plan_id="plan-a")
+        self.assertEqual([(o.plan_id, o.action) for o in report.outcomes],
+                         [("plan-b", "skipped")])
+        outcome = report.outcomes[0]
+        self.assertIn("已有计划 plan-a 正在执行", outcome.reason)
+        self.assertIn("不排队", outcome.reason)
+        self.assertEqual(outcome.due_at, 1120.0)
+        self.assertEqual(outcome.slot_id, "plan-b@1120")
+        self.assertEqual(outcome.generation, 0)
+        self.assertEqual(calls, [])
+        plan_b = engine.get("plan-b")
+        self.assertEqual(plan_b.generation, 0)
+        self.assertEqual(plan_b.last_slot, "plan-b@1120")
+        self.assertEqual(plan_b.last_skip_at, 1120.0)
+        self.assertIn("已有计划 plan-a 正在执行", plan_b.last_skip_reason)
+        self.assertEqual(plan_b.next_run_at, 1240.0)
+        self.assertEqual(plan_b.last_trigger, "")
+        self.assertEqual(engine.get("plan-a").last_slot, "")
+        self.assertTrue(engine.get("paused").paused)
+        # 重复 skip-only 无新到期槽位不重复消费
+        again = engine.tick(1120.0, skip_busy_only=True, busy_plan_id="plan-a")
+        self.assertEqual(again.outcomes, ())

@@ -58,13 +58,16 @@ class BaseCase(unittest.TestCase):
                     dlg.close()
                 except RuntimeError:
                     pass
+            workers = list(getattr(w, "_scheduled_tick_workers", set()) or ())
             for attr in ("scheduled_tick_worker", "scheduled_run_worker"):
                 worker = getattr(w, attr, None)
-                if worker is not None:
-                    try:
-                        worker.wait(5000)
-                    except RuntimeError:
-                        pass
+                if worker is not None and worker not in workers:
+                    workers.append(worker)
+            for worker in workers:
+                try:
+                    worker.wait(5000)
+                except RuntimeError:
+                    pass
             try:
                 w.close()
             except RuntimeError:
@@ -74,10 +77,13 @@ class BaseCase(unittest.TestCase):
             self.gui.processEvents()
             running = False
             for w in self.windows:
+                workers = list(getattr(w, "_scheduled_tick_workers", set()) or ())
                 for attr in ("scheduled_tick_worker", "scheduled_run_worker"):
                     worker = getattr(w, attr, None)
-                    if worker is not None and worker.isRunning():
-                        running = True
+                    if worker is not None and worker not in workers:
+                        workers.append(worker)
+                if any(worker.isRunning() for worker in workers):
+                    running = True
             if not running:
                 break
             time.sleep(0.005)
@@ -101,7 +107,9 @@ class BaseCase(unittest.TestCase):
 
     def wait_tick(self, w, timeout=40):
         self.until(
-            lambda: (w.scheduled_tick_worker is None and not w.scheduled_engine.is_busy()),
+            lambda: (w.scheduled_tick_worker is None
+                     and not getattr(w, "_scheduled_tick_workers", set())
+                     and not w.scheduled_engine.is_busy()),
             timeout, "等待定时同步检查结束超时")
         self.gui.processEvents()
 
@@ -532,10 +540,13 @@ class ScheduledTickerTests(BaseCase):
         self.gui.processEvents()
         self.assertIsNotNone(w.scheduled_tick_worker)
         self.assertIs(w.scheduled_engine.active_lease().plan_id, plan.plan_id)
-        # 定时执行中重复触发不新建并发线程、不重复排队
-        same_worker = w.scheduled_tick_worker
+        # 定时执行中重复触发不并发执行、不重复排队（可创建只消费到期槽位的检查线程）
+        calls_before = list(calls)
         w._scheduled_tick()
-        self.assertIs(w.scheduled_tick_worker, same_worker)
+        self.gui.processEvents()
+        self.assertIsNotNone(w.scheduled_tick_worker)
+        self.assertIs(w.scheduled_engine.active_lease().plan_id, plan.plan_id)
+        self.assertEqual(calls, calls_before)
         # UI 线程仍可处理事件
         self.gui.processEvents()
         release.set()
@@ -2157,3 +2168,213 @@ class ScheduledEndToEndTests(BaseCase):
         self.assertIn(repo, w.ignored)
         self.assertEqual(w._manual_guard_depth, 0)
         self.assertEqual(w.scheduled_engine._manual_flag, "")
+
+    def test_run_now_rejects_stale_scope_after_gate_changes(self):
+        for kind in ("ignore", "invalidate", "config"):
+            with self.subTest(kind=kind):
+                root = self.make_workspace(f"runnow-gate-{kind}")
+                repo_a, remote_a = self.init_repo(root, "a", bare_name=f"{kind}-a.git")
+                repo_b, remote_b = self.init_repo(root, "b", bare_name=f"{kind}-b.git")
+                ahead_a = self.write_commit(repo_a, "a-ahead.txt", "a\n")
+                ahead_b = self.write_commit(repo_b, "b-ahead.txt", "b\n")
+                remote_a_before = run(self.base, "ls-remote", str(remote_a),
+                                      "refs/heads/main").split()[0]
+                remote_b_before = run(self.base, "ls-remote", str(remote_b),
+                                      "refs/heads/main").split()[0]
+                w = self.make_window(root)
+                plan_id = f"gate-{kind}"
+                w.scheduled_engine.add_plan(ss.new_plan(
+                    root, ["a", "b"], "main", plan_id=plan_id,
+                    schedule_kind="daily", daily_time="09:00"))
+                w.scheduled_engine.enable(plan_id, now=self.clock.now())
+                plan_before = w.scheduled_engine.get(plan_id)
+                real_scope = w.scheduled_engine.scope_for
+                entered, release = threading.Event(), threading.Event()
+
+                def gated_scope(value):
+                    scope = real_scope(value)
+                    entered.set()
+                    release.wait(10)
+                    return scope
+
+                w.scheduled_engine.scope_for = gated_scope
+                self.assertTrue(w.start_scheduled_run(plan_id, None))
+                self.assertTrue(entered.wait(5))
+                warnings = []
+                with patch.object(w, "warn", side_effect=lambda text: warnings.append(str(text))):
+                    if kind == "ignore":
+                        w.ignore_project(repo_b)
+                        self.wait_window(w)
+                        self.assertIn(repo_b, w.ignored)
+                        persisted = json.loads(w.settings.value(w.ignored_key(), "[]"))
+                        self.assertIn(str(repo_b), persisted)
+                    elif kind == "invalidate":
+                        w.invalidate()
+                        self.assertIsNone(w.root)
+                    else:
+                        w.scheduled_engine.set_auto_snapshot(plan_id, True, acknowledged=True)
+                        self.assertTrue(w.scheduled_engine.get(plan_id).auto_snapshot)
+                    release.set()
+                    self.wait_run(w)
+                log = w.details.toPlainText()
+                self.assertIn("立即试跑未开始", log)
+                expected = "计划配置" if kind == "config" else "工作区范围"
+                self.assertIn(expected, log)
+                self.assertIsNone(w.batch_result)
+                self.assertEqual(run(repo_a, "rev-parse", "HEAD"), ahead_a)
+                self.assertEqual(run(repo_b, "rev-parse", "HEAD"), ahead_b)
+                self.assertEqual(run(self.base, "ls-remote", str(remote_a),
+                                     "refs/heads/main").split()[0], remote_a_before)
+                self.assertEqual(run(self.base, "ls-remote", str(remote_b),
+                                     "refs/heads/main").split()[0], remote_b_before)
+                after = w.scheduled_engine.get(plan_id)
+                self.assertEqual(after.generation, 0)
+                self.assertEqual(after.last_trigger, "")
+                self.assertEqual(after.running_lease, "")
+                self.assertEqual(after.last_run_at, None)
+                self.assertEqual(after.last_slot, "")
+                self.assertEqual(after.last_skip_reason, "")
+                self.assertEqual(after.next_run_at, plan_before.next_run_at)
+                self.assertFalse(w.scheduled_engine.is_busy())
+                self.assertIsNone(w.scheduled_run_worker)
+
+    def test_background_batch_consumes_new_due_plan_slot(self):
+        root = self.make_workspace("new-due-while-running")
+        repo, _remote = self.init_repo(root, "p")
+        w = self.make_window(root)
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def fake_batch(plan, context):
+            item = ss.ScheduledRepoResult(
+                repo_key="p", path=repo, name="p", mode=ss.MODE_SYNC,
+                branch="main", remote="origin", target="main",
+                category=ss.RESULT_NOOP, action=ss.ACTION_NONE, reason="无需同步",
+                suggestion="无需操作", detail="", started_at=context.now,
+                finished_at=self.clock.now())
+            return ss.ScheduledBatchResult(
+                plan_id=plan.plan_id, mode=ss.MODE_SYNC, trigger=context.trigger,
+                root=root, started_at=context.now, finished_at=self.clock.now(),
+                items=(item,), slot_id=context.slot_id,
+                generation=context.generation, lease_id=context.lease_id)
+
+        def runner(plan, context, scope):
+            calls.append((plan.plan_id, context.now, self.clock.now()))
+            if plan.plan_id == "plan-a":
+                entered.set()
+                release.wait(10)
+                self.clock.set(1180.0)
+            return fake_batch(plan, context)
+
+        w.scheduled_engine.runner = runner
+        for plan_id, minutes in (("plan-a", 1), ("plan-b", 2), ("paused", 1)):
+            w.scheduled_engine.add_plan(ss.new_plan(
+                root, ["p"], "main", plan_id=plan_id,
+                schedule_kind="interval", interval_minutes=minutes))
+            w.scheduled_engine.enable(plan_id, now=1000.0)
+        w.scheduled_engine.pause("paused")
+        self.clock.set(1060.0)
+        w._scheduled_tick()
+        self.assertTrue(entered.wait(5))
+        self.assertEqual(w.scheduled_engine.active_lease().plan_id, "plan-a")
+        self.clock.set(1120.0)
+        w._scheduled_tick()
+        deadline = time.monotonic() + 10
+        while (w.scheduled_engine.get("plan-b").last_slot != "plan-b@1120"
+               and time.monotonic() < deadline):
+            self.gui.processEvents()
+            time.sleep(0.002)
+        plan_b = w.scheduled_engine.get("plan-b")
+        self.assertEqual(plan_b.last_slot, "plan-b@1120")
+        self.assertEqual(plan_b.generation, 0)
+        self.assertIn("已有计划 plan-a 正在执行", plan_b.last_skip_reason)
+        self.assertIn("不排队", plan_b.last_skip_reason)
+        self.assertEqual(plan_b.last_skip_at, 1120.0)
+        self.assertEqual(plan_b.next_run_at, 1240.0)
+        self.assertEqual(plan_b.last_trigger, "")
+        self.assertEqual([call for call in calls if call[0] == "plan-b"], [])
+        self.assertTrue(w.scheduled_engine.get("paused").paused)
+        # 运行期间重复触发不重复消费、不并发执行
+        w._scheduled_tick()
+        self.gui.processEvents()
+        self.assertEqual(w.scheduled_engine.get("plan-b").last_slot, "plan-b@1120")
+        self.assertEqual(w.scheduled_engine.get("plan-b").next_run_at, 1240.0)
+        self.assertEqual([call for call in calls if call[0] == "plan-b"], [])
+        self.assertIsNotNone(w.scheduled_tick_worker)
+        release.set()
+        self.wait_tick(w)
+        self.assertEqual([call[0] for call in calls], ["plan-a"])
+        self.assertEqual(calls[0][1], 1060.0)
+        self.assertEqual(self.clock.now(), 1180.0)
+        self.assertEqual(w.scheduled_engine.get("plan-b").generation, 0)
+        self.assertEqual(w.scheduled_engine.get("plan-b").next_run_at, 1240.0)
+        self.assertIn("已有计划 plan-a 正在执行", w.details.toPlainText())
+        # A 在 1180 完成后，B 下一槽位 1240 未到，不延迟执行 B
+        w._scheduled_tick()
+        self.wait_tick(w)
+        self.assertEqual([call[0] for call in calls], ["plan-a"])
+        w.scheduled_engine.disable("plan-a")
+        self.clock.set(1240.0)
+        w._scheduled_tick()
+        self.wait_tick(w)
+        self.assertEqual([call[0] for call in calls], ["plan-a", "plan-b"])
+        self.assertEqual(calls[-1][1], 1240.0)
+        self.assertEqual(w.scheduled_engine.get("plan-b").generation, 1)
+        self.assertEqual(set(w._scheduled_tick_workers), set())
+        self.assertIsNone(w.scheduled_tick_worker)
+        self.assertIsNone(w.scheduled_busy_tick_worker)
+
+    def test_folder_changed_atomic_guard_race_and_exception_release(self):
+        root = self.make_workspace("folder-atomic")
+        self.init_repo(root, "p1")
+        other = self.base / "other-folder"
+        other.mkdir()
+        w = self.make_window(root)
+        initial_text = w.folder.text()
+        initial_epoch = w._workspace_epoch
+        initial_state = (w.root, dict(w.rows), set(w.repos), w.scan_ready)
+        warnings = []
+
+        def busy_begin(reason="手动操作"):
+            return False, "定时同步任务正在执行（模拟抢占）"
+
+        with patch.object(w.scheduled_engine, "begin_manual", side_effect=busy_begin), \
+                patch.object(w, "warn", side_effect=lambda text: warnings.append(str(text))):
+            w.folder.setText(str(other))
+            w.folder.setText(str(other / "again"))
+        self.assertEqual(w.folder.text(), initial_text)
+        self.assertEqual(w._folder_accepted_text, initial_text)
+        self.assertEqual(w._workspace_epoch, initial_epoch)
+        self.assertEqual((w.root, dict(w.rows), set(w.repos), w.scan_ready), initial_state)
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("暂不能修改工作目录", warnings[0])
+
+        # 正常路径在原子守卫内更新文本并 invalidate
+        w.folder.setText(str(other))
+        self.assertEqual(w.folder.text(), str(other))
+        self.assertIsNone(w.root)
+        self.assertEqual(w._folder_accepted_text, str(other))
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertNotEqual(w._workspace_epoch, initial_epoch)
+        self.assertFalse(w._folder_change_warning_active)
+
+        # invalidate 抛异常时守卫仍释放，后续可正常使用
+        w2 = self.make_window(root)
+        with patch.object(w2, "invalidate", side_effect=RuntimeError("invalidate 失败")):
+            with self.assertRaisesRegex(RuntimeError, "invalidate 失败"):
+                w2._folder_changed(str(other))
+        self.assertEqual(w2._manual_guard_depth, 0)
+        self.assertEqual(w2.scheduled_engine._manual_flag, "")
+        self.assertFalse(w2.scheduled_engine.status().manual_busy)
+        self.assertEqual(w2._folder_accepted_text, str(other))
+        self.assertIsNotNone(w2.root)
+        w2.folder.setText(str(other))
+        self.assertIsNone(w2.root)
+        w2.folder.setText(str(root))
+        self.assertIsNone(w2.root)
+        w2.rescan()
+        self.wait_window(w2)
+        self.assertEqual(w2.root, root)

@@ -110,6 +110,14 @@ _CHANNEL_SKIP_HINTS = (
 )
 
 
+def _plan_config_key(plan):
+    return (
+        plan.root, tuple(plan.repos), plan.branch, plan.remote, plan.target_branch,
+        bool(plan.auto_snapshot), plan.schedule_kind, int(plan.interval_minutes),
+        plan.daily_time,
+    )
+
+
 def format_local_time(timestamp, local_time=None):
     """将 epoch 秒按本机/注入本地时区格式化为中文可读时间。"""
     if timestamp is None:
@@ -2020,6 +2028,14 @@ class ScheduledSyncEngine:
             return float(now)
         return float(self.clock.now())
 
+    def _scope_valid(self):
+        if self.scope_validator is None:
+            return True
+        try:
+            return bool(self.scope_validator())
+        except Exception:
+            return False
+
     def _load_from_store(self):
         try:
             result = self.store.load()
@@ -2419,10 +2435,10 @@ class ScheduledSyncEngine:
             lease_id=context.lease_id,
         )
 
-    def _consume_skip_locked(self, plan, slot, due_at, now_ts, reason):
+    def _consume_skip_locked(self, plan, slot, due_at, now_ts, reason, *, next_ref=None):
         updated = replace(plan, last_slot=slot, last_skip_reason=reason, last_skip_at=now_ts)
         try:
-            updated = self._with_next_run(updated, now_ts)
+            updated = self._with_next_run(updated, now_ts if next_ref is None else next_ref)
             self._replace_and_save(updated, old_plan=plan)
         except ScheduleError as exc:
             return TickOutcome(
@@ -2554,19 +2570,16 @@ class ScheduledSyncEngine:
                 return self._consume_skip_locked(
                     latest, slot, due_at, now_ts,
                     f"{manual_reason}，已跳过本次定时同步（不排队）")
+            if _plan_config_key(latest) != _plan_config_key(snapshot):
+                return None
             if scope_error:
                 return self._consume_skip_locked(
                     latest, slot, due_at, now_ts,
                     f"工作区作用域不可用：{scope_error}")
-            if self.scope_validator is not None:
-                try:
-                    scope_current = bool(self.scope_validator())
-                except Exception:
-                    scope_current = False
-                if not scope_current:
-                    return self._consume_skip_locked(
-                        latest, slot, due_at, now_ts,
-                        "工作区范围在调度检查期间已变化，未执行定时同步；已跳过本次槽位，不排队")
+            if not self._scope_valid():
+                return self._consume_skip_locked(
+                    latest, slot, due_at, now_ts,
+                    "工作区范围在调度检查期间已变化，未执行定时同步；已跳过本次槽位，不排队")
             generation = latest.generation + 1
             lease_id = secrets.token_hex(8)
             lease = RunLease(
@@ -2659,8 +2672,43 @@ class ScheduledSyncEngine:
                 self.persist_error = changed_error
                 self.last_error = changed_error
 
-    def tick(self, now=None):
+    def tick(self, now=None, *, skip_busy_only=False, busy_plan_id=""):
         now_ts = self._now(now)
+        if skip_busy_only:
+            with self._lock:
+                owner = str(busy_plan_id or "").strip()
+                if not owner and self._active is not None:
+                    owner = self._active.plan_id
+                if not owner:
+                    return TickReport(now=now_ts, outcomes=())
+                try:
+                    current_ref = max(now_ts, float(self.clock.now()))
+                except Exception:
+                    current_ref = now_ts
+                due_plans = sorted(
+                    (plan for plan in self._plans.values()
+                     if plan.plan_id != owner and plan.enabled and not plan.paused
+                     and plan.next_run_at is not None and plan.next_run_at <= now_ts),
+                    key=lambda item: (item.next_run_at, item.plan_id))
+                outcomes = []
+                for item in due_plans:
+                    latest = self._plans.get(item.plan_id)
+                    if (latest is None or not latest.enabled or latest.paused
+                            or latest.next_run_at is None or latest.next_run_at > now_ts):
+                        continue
+                    due_at = latest.next_run_at
+                    slot = f"{latest.plan_id}@{int(due_at)}"
+                    if latest.last_slot == slot:
+                        outcome = self._consume_skip_locked(
+                            latest, slot, due_at, now_ts, "重复槽位已忽略，未重复执行",
+                            next_ref=current_ref)
+                    else:
+                        outcome = self._consume_skip_locked(
+                            latest, slot, due_at, now_ts,
+                            f"已有计划 {owner} 正在执行，本次定时同步已跳过，不排队",
+                            next_ref=current_ref)
+                    outcomes.append(outcome)
+                return TickReport(now=now_ts, outcomes=tuple(outcomes))
         due = []
         with self._lock:
             for plan in sorted(self._plans.values(), key=lambda item: item.plan_id):
@@ -2726,6 +2774,12 @@ class ScheduledSyncEngine:
             manual_reason = self._manual_busy_reason()
             if manual_reason:
                 return RunOutcome(plan_id, False, f"{manual_reason}，立即试跑已跳过，请稍后重试")
+            if _plan_config_key(plan) != _plan_config_key(snapshot):
+                return RunOutcome(
+                    plan_id, False, "计划配置在试跑准备期间已变化，未执行立即试跑；请重新试跑")
+            if not self._scope_valid():
+                return RunOutcome(
+                    plan_id, False, "工作区范围在试跑准备期间已变化，未执行立即试跑；请重新试跑")
             generation = plan.generation + 1
             lease_id = secrets.token_hex(8)
             slot = f"manual@{generation}@{int(now_ts)}"

@@ -396,3 +396,56 @@
   - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`）：全量 **279 项，278 项通过、1 项跳过**（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换实测），耗时 **319.327 秒**，OK；无 QThread Destroyed 告警、无重复覆盖；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能/第一轮 8 条修复、0.26.0 定时同步及第 2/2 轮前 4 条与本轮第 5 条审查修复。
   - `tools/scan_bench.py` 临时 HOME 隔离复跑（代码未改，仅确认哨兵隔离保持）：退出码 0，30/100 仓冷热 12 行有效、每轮 Git 调用 3 次，真实 `~/.reporelay` 未创建、临时 HOME 无 `.reporelay`；中位数与 §12 记录持平或略优。
 - 待确认/限制：真实 GitHub 网络/Windows 实机/大型仓库/真实睡眠唤醒待现场验证；忽略/恢复等模态持守卫期间到期槽位会被消费跳过，恢复后不自动补跑（按新 `next_run_at`）；QSettings/重扫异常仅保证守卫释放与后续可用，不承诺已写入设置回滚；未修改 `README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`（保持 `0.26.0`）、`CONTEXT.md`（文档由后续 Copilot worker 收尾）；PR #13 审查评论修复前只读核查为 5 条（`5070813801`/`5072839085`/`5072923362`/`5073032196`/`5085137140`），无新增；未合并、未批准、未打 tag、未发布、未触发 Windows Release 工作流。
+
+
+## 14. 第 2/2 轮返工 2/2：PR #13 新增两条 P2（run_now 作用域校验、运行期新到期槽位消费）与 `_folder_changed` 加固（2026-12-29）
+
+### 14.1 基线、预审来源与结论
+
+- 基线：`SYNTEC-20104411/reporelay-026-integration` head `1578738`（PR #13 base `main`，含第 5 条审查修复 `0fa38ce` 与文档交接；工作树干净）。
+- 增量规格预审：环境无 `spawn_teammate`，按 AGENTS 第 5 节降级只读子智能体 `spec-reviewer`（Explore，未修改任何文件；未传模型覆盖参数，沿用父会话原模型配置）。预审范围：`AGENTS.md`/`CLAUDE.md` 第 5 节、`CONTEXT.md`、本规格 §3.1/§10–§13、`app.py` 调度 worker/`_scheduled_tick`/`_scheduled_tick_done`/`_folder_changed`/`closeEvent`/手动守卫、`scheduled_sync.py` `tick/_process_due/run_now/scope_validator/_consume_skip_locked`、相关测试。
+- 审查结论与处理决定：
+  1. **run_now 预留前校验（采纳）**：新增 `_plan_config_key(plan)`（`root`/`repos`/`branch`/`remote`/`target_branch`/`auto_snapshot`/`schedule_kind`/`interval_minutes`/`daily_time`，不含运行时/状态字段）与 `ScheduledSyncEngine._scope_valid()`（`scope_validator` 为 `None` 为真、异常按 `False`）。`run_now` 第二次 `with self._lock` 内、完成 stopped/plan/paused/active/manual busy 检查后，依次比对最新 plan 配置与 `snapshot` 配置、调用 `_scope_valid()`；不一致/失效返回 `RunOutcome(plan_id, False, "计划配置在试跑准备期间已变化，未执行立即试跑；请重新试跑" / "工作区范围在试跑准备期间已变化，未执行立即试跑；请重新试跑")`，不写槽位/不增 generation/不改 next_run/last_* /不保存/不调用 runner、不设置 `_active`。`_process_due` 第二锁在 active/last_slot/manual 检查之后、`scope_error`/validator/预留之前增加同一配置快照比对，不一致返回 `None`（不消费槽位，下一 tick 按最新配置处理）；`scope_validator` 异常按 False。
+  2. **运行期新到期槽位消费（采纳 skip-only 专用线程）**：保留执行单飞（引擎锁/active lease/`last_slot`/next_run 保证同一时刻最多一个执行者），新增 `ScheduledSyncEngine.tick(now=None, *, skip_busy_only=False, busy_plan_id="")`：skip 模式在引擎锁内按 due 排序只消费 `plan_id != owner` 且最新仍到期的启用/非暂停计划，调用 `_consume_skip_locked` 写 `last_slot`、`last_skip_at=now_ts`、中文“已有计划 {owner} 正在执行，本次定时同步已跳过，不排队”，并按 `next_ref=max(now_ts, 当前时钟)` 推进 `next_run_at` 到严格未来（`_consume_skip_locked` 新增可选 `next_ref`，不改变普通路径默认语义）；不执行任何计划、不调用 runner、不写执行结果/generation。`ScheduledTickWorker` 支持 `skip_busy_only`/`busy_plan_id`/`trigger_now`。`Window` 新增 `_scheduled_tick_workers` 集合与 `scheduled_busy_tick_worker`：已有 tick 线程运行且 `engine.active_lease()` 存在时，允许启动一个后台 skip-only 消费线程（带捕获的 owner 与触发时刻，即使执行租约在消费线程运行前释放也仍按该 owner 消费新到期槽位，不变成执行者）；`scheduled_tick_worker` 在任一 worker 未清理前保持非 None，仅全部清空后为 None；`_scheduled_tick_done` 在 finally 中清理集合/引用并归还剩余 worker、`wait/deleteLater`；`closeEvent` 对全部 tick worker（含集合/引用）拒绝关闭。`engine.tick()` 直接并发调用仍由引擎单飞；`run_now` 活跃租约时普通 tick 的 active 分支行为不变。
+  3. **预审指出 pre-reservation 窗口**：主 tick 线程仍在作用域解析、尚未取得活动租约期间出现的新到期槽位不在 `active_lease` 分支内；本实现保持 `_scheduled_tick` 在该窗口不启动第二个执行者（避免优先级倒置），由正常 timer/后续 tick 处理；明确记录为已知残余边界（见 §14.5）。主任务复现场景（A 已持有执行租约阻塞）由 skip-only 线程准确消费 B。
+  4. **`_folder_changed` 原子守卫加固（采纳）**：新增 `_restore_blocked_folder_change()`；`_folder_changed` 在 `_manual_guard_depth==0` 且存在 engine 时直接调用 `engine.begin_manual("应用正在执行手动操作（修改工作区范围）")`，失败（含异常）不更新 accepted 文本/不递增 epoch/depth、恢复旧 folder 文本（`blockSignals` 防递归）、记录中文并仅首次弹提示；成功后设置 depth=1/epoch++，在 `try/finally` 内更新 accepted 文本并调用嵌套 `invalidate()`，`finally` 调 `_end_manual_guard()` 释放。外层守卫路径保持嵌套语义；不改变扫描中 `invalidate` 的 `cancel_scan()` 行为，也不额外引入扫描/worker 拒绝以免改变既有测试行为。
+  5. **规格与测试边界**：§5.2 构造签名以 §13/§14 补充 `scope_validator`；§10.3/§11 “重复 tick 不新建线程”修订为“不并发执行；运行期间允许新建只消费跳过槽位的检查线程”（见 §14.4 适配说明）；`_plan_config_key` 字段、拒绝原因、`skip_busy_only` 语义、worker 跟踪与 close/teardown 约定在此记录；文档最终收尾仍由 Copilot worker 负责。
+
+### 14.2 两条 P2 修复前复现证据（head `1578738`）
+
+1. **r5085808415 run_now 作用域/配置校验缺失**
+   - 核心：`scope_validator=lambda: False` 时 `engine.run_now('rn')` 输出 `started=True`、`runner_calls=['rn']`（`REPRO6 core run_now validator false: started= True reason= 定时同步执行异常：执行器返回值不是 ScheduledBatchResult runner_calls= ['rn']`），执行器已被调用。
+   - Window：`engine.scope_for` gate 返回旧 `WorkspaceScope` 后阻塞；期间 `ignore_project(b)` 成功并等待重扫完成（`b_ignored=True`）；释放 gate 后立即试跑仍以旧范围执行，A/B 远端均更新为本地领先提交（`REPRO6 after gate: a_remote_ahead=8f2121db expected_a=8f2121db b_remote=df3741d7 expected_b=df3741d7`），日志 `一键同步（立即试跑） · 成功 2 个`。
+   - Window invalidate：gate 期间 `invalidate()` 后 `root=None`，释放后仍推送旧工作区仓库（`REPRO6 invalidate during gate: root= None ... after: remote= df585e6b expected df585e6b`，日志 `一键同步（立即试跑） · 成功 1 个`）。
+2. **r5085808422 后台批次期间丢弃新到期槽位**
+   - Window 计划 `plan-a` interval 1（due 1060）、`plan-b` interval 2（due 1120），A runner 阻塞并将假时钟推进到 1180；A 执行期间 1120 调用 `_scheduled_tick()` 返回早退：`during A: B next_run= 1120 B last_skip= ''`；A 完成后 `after A: clock=1180 calls=[('plan-a',1060,1060)] B generation=0 B next=1120`；下一次 tick 在 1180 以旧槽位补跑 B：`calls=[('plan-a',1060,1060),('plan-b',1180,1180)] B generation=1`，验证“延迟执行/排队”缺陷。
+3. **低风险 `_folder_changed` 竞态**：原实现先 `engine.is_busy()` 再调用被装饰 `invalidate()`；若 `engine.begin_manual` 在两者之间被租约抢占，`invalidate` 被拒但 folder 文本/accepted 已更新；已用 patch `begin_manual` 返回失败的测试固定该窗口并验证修复后恢复旧文本、epoch 不推进、无守卫泄漏。
+
+### 14.3 修复实现与综合查漏
+
+- `scheduled_sync.py`：
+  - `_plan_config_key`、`_scope_valid()`、`_consume_skip_locked(..., next_ref=None)`、`tick(..., skip_busy_only=False, busy_plan_id="")` 跳过消费路径；
+  - `_process_due` 配置快照比对与 validator 复用；`run_now` 第二锁在预留前完成配置快照比对 + validator 校验并返回中文未开始。
+- `app.py`：
+  - `ScheduledTickWorker` 支持 skip-only 参数；`_scheduled_tick` 在有 tick 线程运行且持有活动租约时启动后台 skip-only 线程（捕获 owner/触发时刻），`_scheduled_tick_workers`/`scheduled_busy_tick_worker`/`scheduled_tick_worker` 维护；`_scheduled_tick_done` finally 清理；`closeEvent` 拒绝存在任意 tick worker 时关闭；
+  - `_folder_changed`/`_restore_blocked_folder_change` 原子守卫加固；`Window` 初始化新增 worker 集合/并发引用；
+  - 既有 `_scheduled_scope_valid`/`_workspace_epoch`/手动守卫/范围变更互斥与第 5 条修复协同，无新接口破坏。
+- 新增测试：
+  - 核心 `test_run_now_validates_scope_and_plan_config_before_lease`：validator False/抛异常/scope_for 回调翻转 validator/scope_for 回调 `set_auto_snapshot` 配置变化均 `started=False` 中文原因、runner 零调用、store 零额外保存、plan 全字段不变、无 busy；正常 validator True 时 run_now 正常执行。
+  - 核心 `test_process_due_config_snapshot_mismatch_leaves_slot_for_latest_config`：`set_auto_snapshot` 在 scope 解析期间改变配置（保持 next_run/generation）时 tick 无 outcome、无 runner、槽位未消费；下一 tick 使用新配置正常执行。
+  - 核心 `test_skip_busy_only_consumes_due_slots_without_executing`：skip-only 在 `busy_plan_id="plan-a"` 时仅消费 plan-b（日/间隔 due，排除 owner 与 paused），中文原因/next 1240/generation 0/runner 零调用；重复 skip-only 无重复消费。
+  - 集成 `test_run_now_rejects_stale_scope_after_gate_changes`：真实 Window 在 `scope_for` 返回旧作用域后 gate，期间分别 `ignore_project(b)` 并等待重扫、`invalidate()`、`set_auto_snapshot` 变化配置，释放后立即试跑均中文“立即试跑未开始”且原因含“工作区范围/计划配置”，无批次/无 Git/远端不变/plan 字段不变/无 busy；`ignore` 场景 B 保持 ignored 且持久化。
+  - 集成 `test_background_batch_consumes_new_due_plan_slot`：真实 Window 计划 A/B 不同间隔、A runner 阻塞并推进假时钟 1180；1120 调用 `_scheduled_tick()` 后后台 skip-only 将 B 记为 skipped（`已有计划 plan-a 正在执行`/`不排队`、`last_slot=plan-b@1120`、`last_skip_at=1120`、`next_run_at=1240`、generation 0、`last_trigger=""`、B 零 runner 调用），混合 paused 保持；重复触发不重复消费；释放 A 后 A 正常完成，1180 再 tick 不执行 B，禁用 A 后 1240 的下一槽位 B 正常执行 generation 1；结束后 worker 集合/引用全部清理。
+  - 集成 `test_folder_changed_atomic_guard_race_and_exception_release`：patch `engine.begin_manual` 返回忙失败时 folder 文本/accepted/epoch/root/rows/repos 不变、守卫不泄漏、仅一次“暂不能修改工作目录”提示；正常路径守卫内更新并 invalidate；`invalidate` 抛异常时 finally 释放守卫且后续 folder 变更/重扫可用。
+  - 既有测试适配：`test_background_tick_mapping...` 中“重复触发不新建线程”断言改为“不并发执行、不重复 runner 调用且仍有活动 worker”（引擎单飞/worker 集合维护语义）；`BaseCase.tearDown`/`wait_tick` 扩展等待 `_scheduled_tick_workers` 全部清理；其余断言未弱化。
+- 综合查漏：PR #13 评论修复前/提交前核查为 7 条（`5070813801`/`5072839085`/`5072923362`/`5073032196`/`5085137140`/`5085808415`/`5085808422`），无新增；`run_now`、`tick`、`skip_busy_only`、manual guard、scope_validator/epoch、other due plans、Dsh/设备/范围入口、worker 清理与关闭路径均已复核；未修改 `README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`（保持 0.26.0）、`CONTEXT.md`。
+- 验证命令与结果：
+  - `~/.venvs/reporelay/bin/python -m py_compile *.py tools/scan_bench.py`：通过。
+  - `git -c core.whitespace=cr-at-eol diff --check`：通过。
+  - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`）：全量 **285 项，284 项通过、1 项跳过**（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换实测），耗时 **334.789 秒**，OK；无 QThread Destroyed 告警、无重复覆盖；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能/第一轮 8 条修复、0.26.0 定时同步及 PR #13 前 5 条 + 本次 2 条审查修复。
+  - `HOME=$(mktemp -d) QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python tools/scan_bench.py`：退出码 0，30/100 仓冷热 12 行有效、每轮 Git 调用 3 次；真实 `~/.reporelay` 未创建、临时 HOME 无 `.reporelay`；哨兵隔离（临时 plan_path/scheduled_tick_ms=0）保持。
+- 待确认/限制：
+  - 真实 GitHub 网络（SSH/gh 授权、私有远端）、Windows 实机、大型仓库、真实睡眠/唤醒待现场验证；
+  - skip-only 消费在后台执行租约期间对 `next_run_at` 使用 `max(触发时刻, 当前时钟)` 计算以保证严格未来；主 tick 尚处于作用域解析且未取得租约的极窄 pre-reservation 窗口仍等待下一次定时器/正常 tick（不启动第二个执行者）；
+  - QSettings/重扫异常仅保证守卫释放与后续可用；worker 关闭/teardown 已覆盖集合清理，直接销毁对话框等外部边界仍受既有 Qt 生命周期限制；
+  - 文档最终收尾由后续 Copilot worker 完成；未合并、未批准、未打 tag、未发布、未触发 Windows Release 工作流。

@@ -824,6 +824,8 @@ class Window(QMainWindow):
         self.scheduled_engine = None
         self.scheduled_tick_timer = None
         self.scheduled_tick_worker = None
+        self.scheduled_busy_tick_worker = None
+        self._scheduled_tick_workers = set()
         self.scheduled_run_worker = None
         self.scheduled_dialog = None
         self.scheduled_last_batch = None
@@ -1258,27 +1260,42 @@ class Window(QMainWindow):
             return True
         return False
 
+    def _restore_blocked_folder_change(self):
+        restore = str(self.root) if self.root is not None else self._folder_accepted_text
+        self._folder_programmatic = True
+        self.folder.blockSignals(True)
+        self.folder.setText(restore)
+        self.folder.blockSignals(False)
+        self._folder_programmatic = False
+        message = "定时同步正在执行，暂不能修改工作目录；请等待完成后再切换"
+        self.log(message)
+        if not self._folder_change_warning_active:
+            self._folder_change_warning_active = True
+            self.warn(message)
+
     def _folder_changed(self, text):
         if self._folder_programmatic:
             return
         engine = getattr(self, "scheduled_engine", None)
-        if (self._manual_guard_depth == 0 and engine is not None
-                and engine.is_busy()):
-            restore = str(self.root) if self.root is not None else self._folder_accepted_text
-            self._folder_programmatic = True
-            self.folder.blockSignals(True)
-            self.folder.setText(restore)
-            self.folder.blockSignals(False)
-            self._folder_programmatic = False
-            message = "定时同步正在执行，暂不能修改工作目录；请等待完成后再切换"
-            self.log(message)
-            if not self._folder_change_warning_active:
-                self._folder_change_warning_active = True
-                self.warn(message)
-            return
-        self._folder_change_warning_active = False
-        self._folder_accepted_text = text
-        self.invalidate()
+        acquired = False
+        if self._manual_guard_depth == 0 and engine is not None:
+            try:
+                ok, _message = engine.begin_manual("应用正在执行手动操作（修改工作区范围）")
+            except Exception:
+                ok = False
+            if not ok:
+                self._restore_blocked_folder_change()
+                return
+            self._manual_guard_depth = 1
+            self._workspace_epoch += 1
+            acquired = True
+        try:
+            self._folder_change_warning_active = False
+            self._folder_accepted_text = text
+            self.invalidate()
+        finally:
+            if acquired:
+                self._end_manual_guard()
 
     def _log_scheduled_persist_error(self, plan_id, persist_error):
         if not persist_error:
@@ -1292,11 +1309,27 @@ class Window(QMainWindow):
         engine = getattr(self, "scheduled_engine", None)
         if engine is None:
             return
-        worker = self.scheduled_tick_worker
-        if worker is not None and worker.isRunning():
-            return
-        snapshot = self._scheduled_workspace_snapshot()
-        worker = ScheduledTickWorker(self, engine, snapshot)
+        workers = self._scheduled_tick_workers
+        if workers:
+            busy_worker = self.scheduled_busy_tick_worker
+            if busy_worker is not None and busy_worker in workers:
+                return
+            lease = engine.active_lease() if engine.is_busy() else None
+            if lease is None:
+                return
+            try:
+                trigger_now = float(engine.clock.now())
+            except Exception:
+                trigger_now = None
+            snapshot = self._scheduled_workspace_snapshot()
+            worker = ScheduledTickWorker(
+                self, engine, snapshot, skip_busy_only=True,
+                busy_plan_id=lease.plan_id, trigger_now=trigger_now)
+            self.scheduled_busy_tick_worker = worker
+        else:
+            snapshot = self._scheduled_workspace_snapshot()
+            worker = ScheduledTickWorker(self, engine, snapshot)
+        workers.add(worker)
         self.scheduled_tick_worker = worker
         worker.completed.connect(lambda report, error, w=worker: self._scheduled_tick_done(w, report, error))
         worker.start()
@@ -1308,8 +1341,14 @@ class Window(QMainWindow):
             elif report is not None:
                 self._handle_scheduled_tick_report(report)
         finally:
+            workers = self._scheduled_tick_workers
+            workers.discard(worker)
+            if self.scheduled_busy_tick_worker is worker:
+                self.scheduled_busy_tick_worker = None
             if self.scheduled_tick_worker is worker:
-                self.scheduled_tick_worker = None
+                self.scheduled_tick_worker = next(iter(workers), None)
+            elif self.scheduled_tick_worker is None and workers:
+                self.scheduled_tick_worker = next(iter(workers))
             if worker.isRunning():
                 worker.wait(1000)
             worker.deleteLater()
@@ -1895,12 +1934,15 @@ class Window(QMainWindow):
             event.ignore()
             self.warn("定时同步正在执行，请等待完成后退出")
             return
-        for worker in (getattr(self, "scheduled_tick_worker", None),
-                       getattr(self, "scheduled_run_worker", None)):
-            if worker is not None and worker.isRunning():
-                event.ignore()
-                self.warn("定时同步正在检查或执行，请等待完成后退出")
-                return
+        tick_workers = list(getattr(self, "_scheduled_tick_workers", set()) or ())
+        tick_worker = getattr(self, "scheduled_tick_worker", None)
+        if tick_worker is not None and tick_worker not in tick_workers:
+            tick_workers.append(tick_worker)
+        run_worker = getattr(self, "scheduled_run_worker", None)
+        if tick_workers or (run_worker is not None and run_worker.isRunning()):
+            event.ignore()
+            self.warn("定时同步正在检查或执行，请等待完成后退出")
+            return
         dsh_dlg = getattr(self, "_dsh_pack_dialog", None)
         if dsh_dlg is not None:
             event.ignore()
@@ -4148,16 +4190,24 @@ class Window(QMainWindow):
 class ScheduledTickWorker(QThread):
     completed = Signal(object, object)
 
-    def __init__(self, window, engine, snapshot):
+    def __init__(self, window, engine, snapshot, *, skip_busy_only=False,
+                 busy_plan_id="", trigger_now=None):
         super().__init__()
         self.window = window
         self.engine = engine
         self.snapshot = snapshot
+        self.skip_busy_only = bool(skip_busy_only)
+        self.busy_plan_id = busy_plan_id
+        self.trigger_now = trigger_now
 
     def run(self):
         self.window._scheduled_thread_context.snapshot = self.snapshot
         try:
-            report = self.engine.tick()
+            if self.skip_busy_only:
+                report = self.engine.tick(
+                    self.trigger_now, skip_busy_only=True, busy_plan_id=self.busy_plan_id)
+            else:
+                report = self.engine.tick()
         except Exception as exc:
             self.completed.emit(None, exc)
         else:
