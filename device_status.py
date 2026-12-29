@@ -62,6 +62,9 @@ DEVICE_CORRUPTED = "corrupted"
 DEVICE_INVALID = "invalid"
 DEVICE_UNKNOWN = "unknown"
 DEVICE_PARTIAL = "partial"
+PUBLISH_STALE = "stale_refresh"
+PUBLISH_STALE_MESSAGE = "刷新已过期或已取消，已跳过旧快照上报（未写入旧状态）"
+MULTI_COPY_SUMMARY = "同仓库同分支存在多个本地副本且状态不一致，状态未知"
 DEVICE_STATE_LABELS = {
     DEVICE_OK: "正常",
     DEVICE_DISABLED: "未开启",
@@ -460,6 +463,10 @@ def snapshot_summary(state):
         return f"待拉取 {state.behind} 个提交"
     if status == STATUS_SYNCED:
         return "与远端一致，本地干净"
+    if (state.summary == MULTI_COPY_SUMMARY and not state.dirty
+            and state.dirty_count == 0 and state.ahead == 0
+            and state.behind == 0 and not state.diverged and not state.conflict):
+        return MULTI_COPY_SUMMARY
     return "状态未知"
 
 
@@ -508,11 +515,13 @@ def _repo_state_from_snapshot_dict(data):
         raise SnapshotFormatError(f"快照仓库最后核验时间无效：{exc}") from exc
     summary = _strict_text(data.get("summary"), "repos[].summary", limit=200)
     _validate_state_consistency(status, dirty, dirty_count, ahead, behind, diverged, conflict)
+    state = RepoState(
+        key, branch, status, dirty, dirty_count, ahead, behind, diverged, conflict,
+        summary=summary)
     return RepoState(
         repo_key=key, branch=branch, status=status, dirty=dirty, dirty_count=dirty_count,
         ahead=ahead, behind=behind, diverged=diverged, conflict=conflict,
-        verified_at=verified, summary=snapshot_summary(RepoState(
-            key, branch, status, dirty, dirty_count, ahead, behind, diverged, conflict)),
+        verified_at=verified, summary=snapshot_summary(state),
         realtime=False,
     )
 
@@ -551,20 +560,14 @@ class DeviceSnapshot:
         if not isinstance(device_name, str) or not device_name:
             raise SnapshotFormatError("设备名不能为空")
         stamp = utc_now_iso(now)
-        normalized = []
-        seen = set()
+        groups = {}
+        order = []
         for state in states:
             if not isinstance(state, RepoState):
                 raise SnapshotFormatError("仓库状态项类型无效")
-            key = state.repo_key
-            branch = state.branch
-            duplicate_key = (key, branch)
-            if duplicate_key in seen:
-                raise SnapshotFormatError(f"快照包含重复的仓库键与分支：{key} / {branch}")
-            seen.add(duplicate_key)
-            normalized.append(RepoState(
-                repo_key=key,
-                branch=branch,
+            entry = RepoState(
+                repo_key=state.repo_key,
+                branch=state.branch,
                 status=state.status,
                 dirty=bool(state.dirty),
                 dirty_count=int(state.dirty_count),
@@ -575,7 +578,53 @@ class DeviceSnapshot:
                 verified_at=state.verified_at or stamp,
                 summary=snapshot_summary(state),
                 realtime=False,
-            ))
+            )
+            group_key = (entry.repo_key, entry.branch)
+            if group_key not in groups:
+                groups[group_key] = []
+                order.append(group_key)
+            groups[group_key].append(entry)
+
+        def earliest_verified(entries):
+            parsed = []
+            for entry in entries:
+                try:
+                    parsed.append((parse_utc(entry.verified_at), entry.verified_at))
+                except ValueError:
+                    return entries[0].verified_at
+            return min(parsed, key=lambda item: item[0])[1]
+
+        def signature(entry):
+            return (entry.status, entry.dirty, entry.dirty_count, entry.ahead,
+                    entry.behind, entry.diverged, entry.conflict)
+
+        normalized = []
+        for group_key in order:
+            entries = groups[group_key]
+            if len(entries) == 1:
+                normalized.append(entries[0])
+                continue
+            verified = earliest_verified(entries)
+            if len({signature(entry) for entry in entries}) == 1:
+                first = entries[0]
+                canonical = RepoState(
+                    repo_key=first.repo_key, branch=first.branch,
+                    status=first.status, dirty=first.dirty,
+                    dirty_count=first.dirty_count, ahead=first.ahead,
+                    behind=first.behind, diverged=first.diverged,
+                    conflict=first.conflict, summary="")
+                normalized.append(RepoState(
+                    repo_key=first.repo_key, branch=first.branch,
+                    status=first.status, dirty=first.dirty,
+                    dirty_count=first.dirty_count, ahead=first.ahead,
+                    behind=first.behind, diverged=first.diverged,
+                    conflict=first.conflict, verified_at=verified,
+                    summary=snapshot_summary(canonical), realtime=False))
+            else:
+                normalized.append(RepoState(
+                    repo_key=group_key[0], branch=group_key[1],
+                    status=STATUS_UNKNOWN, verified_at=verified,
+                    summary=MULTI_COPY_SUMMARY, realtime=False))
         return cls(device_id=device_id, device_name=device_name,
                    generated_at=stamp, repos=tuple(normalized))
 
@@ -1220,7 +1269,10 @@ class SnapshotStore:
             return PullResult(True, DEVICE_OK, snapshots=tuple(snapshots),
                               errors=tuple(errors), message="已读取设备快照（设备最后上报，非实时状态）")
 
-    def publish(self, snapshot, key=""):
+    def publish(self, snapshot, key="", *, is_current=None):
+        def stale():
+            return is_current is not None and not is_current()
+
         try:
             settings = self.validate_config()
         except DeviceSettingsError as exc:
@@ -1240,6 +1292,8 @@ class SnapshotStore:
             return PublishResult(False, DEVICE_INVALID,
                                  message=f"设备快照超过大小上限 {MAX_SNAPSHOT_BYTES} 字节")
         with self._lock:
+            if stale():
+                return PublishResult(False, PUBLISH_STALE, message=PUBLISH_STALE_MESSAGE)
             try:
                 self._check_key(key)
             except (Stop, OSError) as exc:
@@ -1248,12 +1302,16 @@ class SnapshotStore:
             rel_path = f"{settings.directory}/{validated.device_id}.json"
             initial_base = None
             for attempt in range(2):
+                if stale():
+                    return PublishResult(False, PUBLISH_STALE, message=PUBLISH_STALE_MESSAGE)
                 try:
                     base = self._ensure_bare(settings)
                     base_sha = self._fetch_tracking(base, settings.branch, key)
                 except (Stop, OSError) as exc:
                     state = self._failure_state(str(exc))
                     return PublishResult(False, state, message=self._failure_message(state, str(exc), key))
+                if stale():
+                    return PublishResult(False, PUBLISH_STALE, message=PUBLISH_STALE_MESSAGE)
                 if attempt == 0:
                     initial_base = base_sha
                 elif base_sha != initial_base:
@@ -1272,6 +1330,8 @@ class SnapshotStore:
                     return PublishResult(False, state, message=self._failure_message(state, str(exc), key))
                 if not changed:
                     return PublishResult(True, DEVICE_OK, "设备快照未变化，无需推送", commit=base_sha)
+                if stale():
+                    return PublishResult(False, PUBLISH_STALE, message=PUBLISH_STALE_MESSAGE)
                 try:
                     relay.run(base, "push", "--no-follow-tags", "origin",
                               f"{commit}:refs/heads/{settings.branch}", key=key)
@@ -1315,7 +1375,7 @@ class SnapshotStore:
 
 
 def report_snapshot(settings, local_statuses, *, key="", store=None, workdir=None,
-                    protected_remotes=(), protected_paths=(), now=None):
+                    protected_remotes=(), protected_paths=(), now=None, is_current=None):
     """显式上报当前设备快照；未开启时立即返回且不做任何网络/磁盘写入。"""
     if not settings or not settings.enabled:
         return PublishResult(False, DEVICE_DISABLED,
@@ -1330,9 +1390,11 @@ def report_snapshot(settings, local_statuses, *, key="", store=None, workdir=Non
             device_id=normalized.device_id, device_name=normalized.device_name, now=now)
     except (SnapshotFormatError, DeviceSettingsError) as exc:
         return PublishResult(False, DEVICE_INVALID, message=f"设备快照设置无效：{exc}")
+    if is_current is not None and not is_current():
+        return PublishResult(False, PUBLISH_STALE, message=PUBLISH_STALE_MESSAGE)
     store = store or SnapshotStore(
         normalized, workdir, protected_remotes=protected_remotes, protected_paths=protected_paths)
-    return store.publish(snapshot, key=key)
+    return store.publish(snapshot, key=key, is_current=is_current)
 
 
 def collect_overview(settings, local_statuses=(), *, key="", store=None, workdir=None,
@@ -1470,13 +1532,75 @@ def measure_repo(path, key="", *, now=None, fetch=True):
     try:
         upstream = relay.fetch(repo, key, allow_new=True)
     except (Stop, OSError) as exc:
+        branch, url = _local_identity_info(path)
+        try:
+            current_dirty = _dirty_count(path)
+        except (Stop, OSError):
+            current_dirty = dirty
         return RepoState(
-            repo_key=repo_key(repo.url, path), branch=repo.branch, status=STATUS_UNKNOWN,
-            dirty=dirty > 0, dirty_count=dirty, verified_at=stamp,
-            summary="状态未知（远端核验失败）",
+            repo_key=repo_key(url or repo.url, path), branch=branch or repo.branch,
+            status=STATUS_UNKNOWN, dirty=current_dirty > 0, dirty_count=current_dirty,
+            verified_at=stamp, summary="状态未知（远端核验失败）",
             reason=f"远端核验失败：{exc}；状态未知，未沿用旧值",
             repo_path=path, realtime=True, verified_remote=True)
 
+    try:
+        after = relay.inspect(path)
+    except MergeConflict as exc:
+        branch, url = _local_identity_info(path)
+        try:
+            current_dirty = _dirty_count(path)
+        except (Stop, OSError):
+            current_dirty = dirty
+        return RepoState(
+            repo_key=repo_key(url or repo.url, path), branch=branch or repo.branch,
+            status=STATUS_CONFLICT, dirty=current_dirty > 0, dirty_count=current_dirty,
+            conflict=True, verified_at=stamp, summary="存在未解决合并冲突",
+            reason=str(exc) or "存在未解决的合并冲突",
+            repo_path=path, realtime=True, verified_remote=True)
+    except MergePending as exc:
+        branch, url = _local_identity_info(path)
+        try:
+            current_dirty = _dirty_count(path)
+        except (Stop, OSError):
+            current_dirty = dirty
+        return RepoState(
+            repo_key=repo_key(url or repo.url, path), branch=branch or repo.branch,
+            status=STATUS_UNKNOWN, dirty=current_dirty > 0, dirty_count=current_dirty,
+            conflict=False, verified_at=stamp, summary="合并待提交",
+            reason=str(exc) or "合并待提交，请核对后执行 git merge --continue",
+            repo_path=path, realtime=True, verified_remote=True)
+    except (Stop, OSError) as exc:
+        branch, url = _local_identity_info(path)
+        try:
+            current_dirty = _dirty_count(path)
+        except (Stop, OSError):
+            current_dirty = dirty
+        return RepoState(
+            repo_key=repo_key(url or repo.url, path), branch=branch or repo.branch,
+            status=STATUS_UNKNOWN, dirty=current_dirty > 0, dirty_count=current_dirty,
+            verified_at=stamp, summary="状态未知（测量期间仓库变化）",
+            reason=f"远端核验期间仓库状态发生变化或无法读取：{exc}；状态未知，请刷新重试",
+            repo_path=path, realtime=True, verified_remote=True)
+
+    try:
+        after_dirty = _dirty_count(path)
+    except (Stop, OSError) as exc:
+        return RepoState(
+            repo_key=repo_key(after.url, path), branch=after.branch,
+            status=STATUS_UNKNOWN, verified_at=stamp, summary="状态未知（测量期间仓库变化）",
+            reason=f"远端核验后读取本地状态失败：{exc}；状态未知，请刷新重试",
+            repo_path=path, realtime=True, verified_remote=True)
+    if (after.branch != repo.branch or after.remote != repo.remote
+            or after.target != repo.target or after.url != repo.url):
+        return RepoState(
+            repo_key=repo_key(after.url or repo.url, path), branch=after.branch,
+            status=STATUS_UNKNOWN, dirty=after_dirty > 0, dirty_count=after_dirty,
+            verified_at=stamp, summary="状态未知（测量期间仓库变化）",
+            reason="远端核验期间当前分支或远端配置发生变化，状态未知，请刷新重试",
+            repo_path=path, realtime=True, verified_remote=True)
+    repo = after
+    dirty = after_dirty
     try:
         ahead, behind = _ahead_behind(path, repo.head, upstream)
     except (Stop, OSError, ValueError) as exc:
@@ -1542,13 +1666,16 @@ class WorkspaceMeasurement:
     errors: tuple[str, ...] = ()
 
 
-def measure_workspace(root, *, key="", identity_for=None, now=None, fetch=True):
+def measure_workspace(root, *, key="", identity_for=None, now=None, fetch=True, exclude=None):
+    """复用 relay.scan 测量工作区仓库；exclude(path) 为真时在凭证解析与测量前跳过。"""
     try:
         paths, scan_errors = relay.scan(root)
     except (Stop, OSError) as exc:
         return WorkspaceMeasurement((), (str(exc),))
     states = []
     for path in sorted(paths):
+        if exclude is not None and exclude(path):
+            continue
         chosen = identity_for(path) if identity_for is not None else key
         states.append(measure_repo(path, chosen, now=now, fetch=fetch))
     return WorkspaceMeasurement(tuple(states), tuple(scan_errors))

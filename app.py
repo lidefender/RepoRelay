@@ -803,6 +803,7 @@ class Window(QMainWindow):
         self.accounts = Accounts(self.settings)
         self.device_store_dir = Path(device_store_dir) if device_store_dir is not None else None
         self.device_dialog = None
+        self._close_after_device_refresh = False
         self.last_device_overview = None
         self.worker = None
         self.scan_token = None
@@ -1428,8 +1429,22 @@ class Window(QMainWindow):
         clone.legacy = self.accounts.legacy
         return clone
 
-    def _device_provider_factory(self):
+    def _device_provider_factory(self, guard=None):
         """在主线程快照工作区、设置与凭证，返回供后台线程执行的数据源。"""
+        def is_current():
+            return guard is None or guard.is_current()
+
+        def stale_overview(active_settings, message=None):
+            detail = message or device_status.PUBLISH_STALE_MESSAGE
+            overview = device_status.build_overview(
+                active_settings, (),
+                pull_result=device_status.PullResult(
+                    False, device_status.DEVICE_UNKNOWN, message=detail))
+            if detail not in overview.message:
+                overview = replace(
+                    overview, message=overview.message + "；" + detail)
+            return overview
+
         root = self.root
         settings = device_status.DeviceSettings.load(self.settings)
         busy_now = self._device_busy()
@@ -1441,13 +1456,14 @@ class Window(QMainWindow):
         fallback = None
         if root is not None:
             ignored = {Path(p) for p in self.ignored}
-            worktrees = [Path(p) for p in self.worktrees]
+            worktrees = tuple(Path(p) for p in self.worktrees)
+
+            def skip_repo(path):
+                return path in ignored or any(
+                    path == wt or wt in path.parents for wt in worktrees)
+
             candidates = {Path(p) for p in (*self.rows, *self.repos)}
-            paths = sorted(
-                (p for p in candidates
-                 if p not in ignored
-                 and not any(p == wt or wt in p.parents for wt in worktrees)),
-                key=str)
+            paths = sorted((p for p in candidates if not skip_repo(p)), key=str)
             for p in paths:
                 url = repo_urls.get(p, "")
                 identities[p] = clone.identity(p, url) if url else clone.identity(p, "")
@@ -1455,9 +1471,9 @@ class Window(QMainWindow):
                 extras = sorted(
                     (Path(p) for p in self.extras
                      if Path(p).is_dir() and not linked(Path(p))
-                     and not any(Path(p) == wt or wt in Path(p).parents for wt in worktrees)),
+                     and not skip_repo(Path(p))),
                     key=str)
-                fallback = (Path(root), ignored, worktrees, extras, clone)
+                fallback = (Path(root), skip_repo, extras, clone)
         secret_paths = set()
         if clone.legacy:
             secret_paths.add(str(clone.legacy))
@@ -1493,10 +1509,14 @@ class Window(QMainWindow):
             states = []
             if paths:
                 for p in paths:
+                    if not is_current():
+                        return sanitized(states)
                     states.append(device_status.measure_repo(
                         p, identities.get(p, ""), fetch=fetch))
             elif fallback is not None:
-                fb_root, fb_ignored, fb_worktrees, fb_extras, fb_accounts = fallback
+                if not is_current():
+                    return sanitized(states)
+                fb_root, fb_skip, fb_extras, fb_accounts = fallback
 
                 def identity_for(p):
                     try:
@@ -1506,25 +1526,34 @@ class Window(QMainWindow):
                     return fb_accounts.identity(p, repo.url)
 
                 measurement = device_status.measure_workspace(
-                    fb_root, identity_for=identity_for, fetch=fetch)
+                    fb_root, identity_for=identity_for, fetch=fetch,
+                    exclude=lambda p: fb_skip(p) or not is_current())
                 seen = set()
                 for state in measurement.repos:
                     if state.repo_path is None:
                         continue
                     p = Path(state.repo_path)
-                    if p in fb_ignored or any(p == wt or wt in p.parents for wt in fb_worktrees):
+                    if fb_skip(p):
                         continue
                     seen.add(p)
                     states.append(state)
                 for ext in fb_extras:
+                    if not is_current():
+                        return sanitized(states)
+                    if fb_skip(ext):
+                        continue
                     if ext not in seen:
                         states.append(device_status.measure_repo(
                             ext, identity_for(ext), fetch=fetch))
             return sanitized(states)
 
         def provider():
+            if not is_current():
+                return stale_overview(settings)
             if not settings.enabled:
                 states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(settings)
                 overview = device_status.collect_overview(settings, states)
                 if busy_now:
                     overview = replace(
@@ -1533,6 +1562,8 @@ class Window(QMainWindow):
                 return overview
             if busy_now:
                 states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(settings)
                 pull = device_status.PullResult(
                     False, device_status.DEVICE_UNKNOWN,
                     message="工作区扫描或任务进行中，本次未核验远端也未上报快照（其他设备状态未知）")
@@ -1545,6 +1576,8 @@ class Window(QMainWindow):
                 active = normalized.ensure_device()
             except device_status.DeviceSettingsError as exc:
                 states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(settings)
                 return device_status.build_overview(
                     settings, states,
                     pull_result=device_status.PullResult(
@@ -1556,20 +1589,33 @@ class Window(QMainWindow):
                 store.validate_config()
             except device_status.DeviceSettingsError as exc:
                 states = measure_local(fetch=False)
+                if not is_current():
+                    return stale_overview(active)
                 return device_status.build_overview(
                     active, states,
                     pull_result=device_status.PullResult(
                         False, device_status.DEVICE_INVALID, message=str(exc)))
             states = measure_local(fetch=True)
+            if not is_current():
+                return stale_overview(active)
             publish_note = ""
             if states:
                 published = device_status.report_snapshot(
                     active, states, key=store_key, store=store,
-                    protected_remotes=protected_remotes, protected_paths=protected_paths)
+                    protected_remotes=protected_remotes, protected_paths=protected_paths,
+                    is_current=is_current)
+                if published.state == device_status.PUBLISH_STALE or (
+                        not published.ok and not is_current()):
+                    return stale_overview(
+                        active,
+                        published.message
+                        if published.state == device_status.PUBLISH_STALE else None)
                 if not published.ok:
                     publish_note = f"本机快照上报未完成：{published.message}"
             else:
                 publish_note = "本机暂无可上报仓库，未上报本机快照"
+            if not is_current():
+                return stale_overview(active)
             overview = device_status.collect_overview(
                 active, states, key=store_key, store=store,
                 protected_remotes=protected_remotes, protected_paths=protected_paths)
@@ -1585,11 +1631,9 @@ class Window(QMainWindow):
     def open_device_status(self):
         if self._device_busy():
             return self.warn("扫描或任务正在进行，请等待结束后再打开多设备状态总览")
+        self._close_after_device_refresh = False
         if self.device_dialog is not None:
-            self.device_dialog.show()
-            self.device_dialog.raise_()
-            self.device_dialog.activateWindow()
-            self.device_dialog.view.refresh()
+            self.device_dialog.reopen()
             return
         dlg = device_ui.DeviceStatusDialog(
             self, provider_factory=self._device_provider_factory,
@@ -1597,6 +1641,7 @@ class Window(QMainWindow):
             on_open_settings=lambda: self.open_device_settings(parent=self.device_dialog),
             auto_load=True)
         dlg.view.updated.connect(self._device_overview_updated)
+        dlg.view.workers_idle.connect(self._device_view_idle)
         self.device_dialog = dlg
         dlg.show()
 
@@ -1618,9 +1663,33 @@ class Window(QMainWindow):
 
     def _refresh_device_status_if_open(self):
         dlg = self.device_dialog
-        if dlg is None or not dlg.isVisible() or self._device_busy():
+        if dlg is None:
+            return
+        active = (dlg.view.is_loading or dlg.view.has_pending_workers
+                  or dlg._close_pending or dlg.view._closing)
+        if not dlg.isVisible():
+            if active:
+                dlg.cancel_refresh(wait_close=True)
+            return
+        if dlg._close_pending or dlg.view._closing:
+            if active:
+                dlg.cancel_refresh(wait_close=True)
+            return
+        if self._device_busy():
+            if active:
+                dlg.cancel_refresh(wait_close=False)
             return
         dlg.view.refresh()
+
+    def _device_view_idle(self):
+        if not self._close_after_device_refresh:
+            return
+        dlg = self.device_dialog
+        if dlg is not None and dlg.view.has_pending_workers:
+            return
+        self._close_after_device_refresh = False
+        if self.isVisible():
+            QTimer.singleShot(0, self.close)
 
     def open_device_preview(self, path, mode):
         def reject(message):
@@ -1690,11 +1759,23 @@ class Window(QMainWindow):
                 event.ignore()
                 self.warn("定时同步正在检查或执行，请等待完成后退出")
                 return
+        dlg = self.device_dialog
+        if dlg is not None and dlg.view.has_pending_workers:
+            dlg.close()
+            if not self._close_after_device_refresh:
+                self._close_after_device_refresh = True
+                self.summary.setText("多设备状态刷新仍在进行，完成后将自动关闭…")
+                self.log("关闭已延迟：正在等待多设备状态后台刷新结束，界面仍可响应")
+            event.ignore()
+            return
+        if dlg is not None:
+            dlg.close()
+            if dlg.isVisible() or dlg.view.has_pending_workers:
+                event.ignore()
+                return
         timer = getattr(self, "scheduled_tick_timer", None)
         if timer is not None:
             timer.stop()
-        if self.device_dialog is not None:
-            self.device_dialog.close()
         if engine is not None:
             engine.stop()
         if getattr(self, "scheduled_dialog", None) is not None:
@@ -1703,9 +1784,16 @@ class Window(QMainWindow):
             dialog.close()
         if self.update_worker and self.update_worker.isRunning():
             self.update_worker.wait(3000)
+        self._close_after_device_refresh = False
         event.accept()
 
     def invalidate(self):
+        dlg = self.device_dialog
+        if dlg is not None:
+            active = (dlg.view.is_loading or dlg.view.has_pending_workers
+                      or dlg._close_pending or dlg.view._closing)
+            if active:
+                dlg.cancel_refresh(wait_close=not dlg.isVisible())
         if self.scan_token is not None:
             self.cancel_scan()
             return

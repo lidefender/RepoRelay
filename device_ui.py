@@ -1,6 +1,8 @@
 """RepoRelay · 多设备同步状态总览界面（可独立集成到主窗口）。"""
 from __future__ import annotations
 
+import inspect
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -22,6 +24,23 @@ def _plain(text, name="hint", *, wrap=True):
     label.setObjectName(name)
     label.setWordWrap(wrap)
     return label
+
+
+class RefreshGuard:
+    """单次刷新代次的线程安全有效标记；新刷新、取消或关闭会使旧代失效。"""
+
+    def __init__(self, token):
+        self.token = token
+        self._lock = threading.Lock()
+        self._active = True
+
+    def cancel(self):
+        with self._lock:
+            self._active = False
+
+    def is_current(self):
+        with self._lock:
+            return self._active
 
 
 class _OverviewWorker(QThread):
@@ -52,6 +71,9 @@ class DeviceStatusView(QWidget):
 
     preview_requested = Signal(object, str)
     updated = Signal(object)
+    workers_idle = Signal()
+
+    CLOSE_WAIT_HINT = "后台刷新仍在进行，等待结束后自动关闭…"
 
     def __init__(self, parent=None, *, provider=None, provider_factory=None,
                  on_open_preview=None, auto_load=False):
@@ -65,6 +87,9 @@ class DeviceStatusView(QWidget):
         self._token = 0
         self._pending_token = 0
         self._workers = set()
+        self._guard = None
+        self._closing = False
+        self._close_pending = False
         self.last_error = ""
         self._build_ui()
         if auto_load:
@@ -134,23 +159,59 @@ class DeviceStatusView(QWidget):
     def is_loading(self):
         return self._pending_token != 0
 
+    @property
+    def has_pending_workers(self):
+        """仍有后台刷新线程尚未在界面线程完成收尾（含刚结束待处理的线程）。"""
+        return bool(self._workers)
+
     def visible_rows(self):
         """当前筛选后可见的状态行列表。"""
         return list(self._visible_rows)
 
+    def _cancel_guard(self):
+        guard = self._guard
+        self._guard = None
+        if guard is not None:
+            guard.cancel()
+
+    def _create_provider(self, guard):
+        factory = self.provider_factory
+        try:
+            signature = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return factory()
+        accepts_guard = False
+        for parameter in signature.parameters.values():
+            if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+                accepts_guard = True
+                break
+            if (parameter.name == "guard"
+                    and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                           inspect.Parameter.KEYWORD_ONLY)):
+                accepts_guard = True
+                break
+        return factory(guard=guard) if accepts_guard else factory()
+
     def refresh(self):
         """后台刷新；返回本次刷新令牌（供测试/集成判断旧结果）。"""
-        if self.provider is None and self.provider_factory is None:
-            self.last_error = "尚未配置设备状态数据源"
-            self.banner.setText("尚未配置设备状态数据源，无法刷新")
+        if self._closing:
             return 0
         self._token += 1
         token = self._token
+        self._cancel_guard()
+        if self.provider is None and self.provider_factory is None:
+            self._pending_token = 0
+            self.refresh_button.setText("刷新")
+            self.last_error = "尚未配置设备状态数据源"
+            self.banner.setText("尚未配置设备状态数据源，无法刷新")
+            return 0
+        guard = RefreshGuard(token)
         provider = self.provider
         if self.provider_factory is not None:
             try:
-                provider = self.provider_factory()
+                provider = self._create_provider(guard)
             except Exception as exc:
+                guard.cancel()
                 self._pending_token = 0
                 self.refresh_button.setText("刷新")
                 self.last_error = redact(exc)
@@ -158,36 +219,66 @@ class DeviceStatusView(QWidget):
                 self.summary_label.setText("刷新失败，未更新设备状态")
                 return token
         if provider is None:
+            guard.cancel()
             self._pending_token = 0
             self.refresh_button.setText("刷新")
             self.last_error = "尚未配置设备状态数据源"
             self.banner.setText("尚未配置设备状态数据源，无法刷新")
             return token
+        self._guard = guard
         self._pending_token = token
         self.refresh_button.setText("刷新中…")
         worker = _OverviewWorker(token, provider)
         worker.loaded.connect(self._on_loaded)
-        worker.finished.connect(lambda w=worker: self._worker_finished(w))
+        worker.finished.connect(self._on_worker_finished)
         self._workers.add(worker)
         worker.start()
         return token
 
     def cancel_refresh(self):
         """使在途刷新结果失效（不阻塞等待线程结束）。"""
+        self._cancel_guard()
         self._token += 1
         self._pending_token = 0
         self.refresh_button.setText("刷新")
 
+    def begin_close_wait(self):
+        self._closing = True
+        self.refresh_button.setEnabled(False)
+        self.banner.setText(self.CLOSE_WAIT_HINT)
+
+    def end_close_wait(self):
+        was_closing = self._closing
+        self._closing = False
+        self.refresh_button.setEnabled(True)
+        if was_closing:
+            if self.overview is not None:
+                self.banner.setText(self.overview.message)
+            else:
+                self.banner.setText("尚未刷新：点击「刷新」读取设备与本机仓库状态")
+
     def set_overview(self, overview):
         """直接从核心接口注入总览（不触网、不调用 provider）。"""
+        self._cancel_guard()
         self._token += 1
         self._pending_token = 0
         self.refresh_button.setText("刷新")
         self._apply_overview(overview)
 
+    def _on_worker_finished(self):
+        worker = self.sender()
+        if isinstance(worker, _OverviewWorker):
+            self._worker_finished(worker)
+
     def _worker_finished(self, worker):
         self._workers.discard(worker)
         worker.deleteLater()
+        if not self._workers:
+            self.workers_idle.emit()
+            if self._close_pending:
+                self._close_pending = False
+                self.end_close_wait()
+                self.close()
 
     def _on_loaded(self, token, overview, error):
         if token != self._token:
@@ -339,15 +430,24 @@ class DeviceStatusView(QWidget):
             except Exception as exc:
                 self.banner.setText(f"打开预览失败：{redact(exc)}")
 
+    def hideEvent(self, event):
+        self.cancel_refresh()
+        super().hideEvent(event)
+
     def closeEvent(self, event):
         self.cancel_refresh()
-        for worker in list(self._workers):
-            worker.wait(3000)
+        if self._workers:
+            self._close_pending = True
+            self.begin_close_wait()
+            event.ignore()
+            return
+        self._close_pending = False
+        self.end_close_wait()
         super().closeEvent(event)
 
 
 class DeviceStatusDialog(QDialog):
-    """非模态总览对话框：包装 DeviceStatusView，关闭时取消并清理后台刷新。"""
+    """非模态总览对话框：包装 DeviceStatusView，关闭时取消刷新并等待后台线程安全收尾。"""
 
     def __init__(self, parent=None, *, provider=None, provider_factory=None,
                  on_open_preview=None, on_open_settings=None, auto_load=True):
@@ -355,12 +455,14 @@ class DeviceStatusDialog(QDialog):
         self.setWindowTitle("多设备状态总览")
         self.resize(1180, 720)
         self.setModal(False)
+        self._close_pending = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.view = DeviceStatusView(
             self, provider=provider, provider_factory=provider_factory,
             on_open_preview=on_open_preview)
+        self.view.workers_idle.connect(self._on_workers_idle)
         layout.addWidget(self.view, 1)
         bottom = QHBoxLayout()
         bottom.setContentsMargins(20, 0, 20, 14)
@@ -376,9 +478,79 @@ class DeviceStatusDialog(QDialog):
         if auto_load:
             self.view.refresh()
 
+    def showEvent(self, event):
+        self._close_pending = False
+        self.view.end_close_wait()
+        self.view.show()
+        super().showEvent(event)
+
+    def reopen(self):
+        self._close_pending = False
+        self.view.end_close_wait()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.view.show()
+        self.view.refresh()
+
+    def _on_workers_idle(self):
+        if self._close_pending and not self.view.has_pending_workers:
+            self._close_pending = False
+            self.view.end_close_wait()
+            self.close()
+
+    def cancel_refresh(self, *, wait_close=False):
+        """取消当前刷新 guard/结果；wait_close 时若仍有 worker 则进入延迟关闭。"""
+        self.view.cancel_refresh()
+        if wait_close and self.view.has_pending_workers:
+            self._close_pending = True
+            self.view.begin_close_wait()
+            return False
+        if not self.view.has_pending_workers:
+            self._close_pending = False
+            self.view.end_close_wait()
+            return True
+        return False
+
+    def _prepare_close(self):
+        return self.cancel_refresh(wait_close=True)
+
     def closeEvent(self, event):
-        self.view.close()
+        if not self._prepare_close():
+            event.ignore()
+            return
         super().closeEvent(event)
+
+    def close(self):
+        if not self._prepare_close():
+            return False
+        return super().close()
+
+    def reject(self):
+        if not self._prepare_close():
+            return
+        super().reject()
+
+    def done(self, result):
+        if not self._prepare_close():
+            return
+        super().done(result)
+
+    def accept(self):
+        if not self._prepare_close():
+            return
+        super().accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.reject()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def hideEvent(self, event):
+        self.view.cancel_refresh()
+        super().hideEvent(event)
 
 
 class DeviceSettingsDialog(QDialog):
