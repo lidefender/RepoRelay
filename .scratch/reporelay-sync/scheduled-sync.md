@@ -347,3 +347,52 @@
 ```
     三次中位数：30 冷首行/完成/最大间隔 11.5/64.2/11.5 ms，30 热 24.8/59.0/10.5 ms，100 冷 14.7/178.6/15.4 ms，100 热 31.7/170.3/15.9 ms；与 0.26.0 前次记录和 main 迁移后记录整体持平或略优，未见退化。
 - 待确认/限制：真实 GitHub 网络（SSH/gh 授权、私有远端）、Windows 实机、大型仓库与真实睡眠/唤醒待现场验证；跨根计划仍仅当前已扫描工作区执行；定时完成后仅刷新白名单动作的受影响仓库内部缓存，不自动改写表格列/结果中心/勾选，不刷新设备总览；DSH 直接实例化 `DshPackDialog` 无主窗口守卫（经菜单 `open_dsh_pack` 才受定时互斥保护）；`docs/开发状态.md`/`docs/开发记录.md` 文档最终收尾由后续 Copilot worker 完成；未合并、未批准、未打 tag、未发布、未触发 Windows Release 工作流。
+
+
+## 13. 第 2/2 轮返工：PR #13 第 5 条审查 r5085137140 忽略/恢复管理与定时同步互斥（2026-12-29）
+
+### 13.1 基线、预审来源与结论
+
+- 基线：分支 `SYNTEC-20104411/reporelay-026-integration`，head `533353c`（PR #13 base `main`；已合 main `6e4c491` 与第 2/2 轮前 4 条修复 `6e98ef3`）。
+- 增量规格预审：环境无 `spawn_teammate`，按 AGENTS 第 5 节降级只读子智能体 `spec-reviewer`（Explore，未修改任何文件；未传模型覆盖参数，沿用父会话原模型配置）。预审范围：`AGENTS.md`/`CLAUDE.md`、`CONTEXT.md`、`README.md` 0.26.0、本规格 §4.1/§10–§12、`device-status.md`、`scan-performance.md`、`app.py` 忽略/恢复/外部目录/清单/工作区/文件夹信号/手动守卫相关实现、`scheduled_sync.py` 调度与作用域预检、`project_ui.py`、`test_device_integration.py` 及既有忽略/范围测试。
+- 审查结论与处理决定：
+  1. **冻结快照 ABA 风险（采纳）**：新增 `Window._workspace_epoch` 与 `ScheduledWorkspaceSnapshot.epoch`；`_begin_manual_guard` 成功获取外层守卫及 `_end_manual_guard` 释放到 0 时递增 epoch，`invalidate()` 清空状态与扫描完成置 `scan_ready` 时递增；`_scheduled_scope_for` 对过期 epoch 返回 `None`，并新增 `ScheduledSyncEngine(scope_validator=...)` 可选构造参数（默认 `None`，保持直接构造 `WorkspaceScope` 的核心测试兼容），在 `_process_due` 预留租约前持锁复核 `Window._scheduled_scope_valid()`；失效则消费槽位并返回中文“工作区范围在调度检查期间已变化，未执行定时同步；已跳过本次槽位，不排队”。主线程直接调用引擎时 `_scheduled_scope_valid` 兜底允许（保持调试/直接调用可用）。
+  2. **拒绝语义与批次一致性（定案）**：忽略/恢复在定时租约活跃时被共享守卫拒绝且零状态变化；拒绝后仓库仍在启动时的计划/就绪范围内，所以当前批次释放阻塞后仍会按启动时范围处理 A、B（不伪造“忽略成功”的假象）。验证拆分为：A 阻塞期间 ignore/manage 被拒且内存/QSettings/界面零变化；释放后当前批次按启动范围完成 A、B；tick 前已成功忽略 B 则 B 跳过且零 Git 副作用；批次结束后空闲成功忽略 B，则下一轮 B 跳过零副作用；恢复显示后下一轮重新参与。
+  3. **folder.textChanged 与 invalidate（采纳）**：`folder.textChanged` 改接 `_folder_changed`；定时 lease 活跃且无守卫时恢复旧文本（`blockSignals` 防递归）、保留 root/rows/selection/QSettings、仅首次中文提示一次避免警告风暴；正常路径更新 accepted 文本并调用 `invalidate()`。`invalidate` 加 `@_manual_guard("修改工作区范围")`，保留扫描中 `cancel_scan()` 既有语义（不套用扫描拒绝）；新增 `_folder_programmatic`/`_folder_change_warning_active` 状态；`rescan` 保留扫描中取消并排队语义；`open_folder`/`choose_root` 加守卫与忙检查，拒绝时不改 folder/root/状态。
+  4. **忙策略矩阵（采纳）**：范围管理入口在修改前使用 `_reject_if_range_busy(action)` 统一拒绝定时租约（`_scheduled_busy_message`）、扫描中、手动 worker/下载/确认中，中文原因含具体动作，零状态变化；`save_ignored`/`save_extras` 加防御性装饰器并同样忙碌检查；`rescan`/`invalidate` 保留内部扫描取消/清理语义；`load_manifest`/`choose_restore`/`setup_project` 在文件/选项对话框及 `start()` 前加忙检查，避免扫描中启动 worker 错连 `scan_finished`。
+  5. **异步完成回调再取得守卫（采纳）**：`choose_restore` 与 `load_manifest` 的 `restored()` 回调在修改 `accounts`/`extras`/QSettings 前重新 `_begin_manual_guard(...)`，失败则跳过所有修改（含 rescan），`finally` 释放；不再依赖外层装饰器已结束的假设。
+  6. **拒绝文案与零状态定义（采纳）**：`_begin_manual_guard` 在引擎租约忙碌时按 action 生成中文提示（“定时同步正在执行（计划…·…），暂不能{action}；请等待完成后重试”），仍保留 `engine.begin_manual` 自身核心文案不变；范围为“业务内存状态、列表、选择、结果、QSettings、磁盘/Git 不变；允许一条中文拒绝日志/提示”。
+  7. **QSettings/重扫异常与回滚（定案）**：装饰器 `finally` 保证异常/取消/早退都释放共享守卫；QSettings/重扫异常仅保证释放与后续可用，不承诺已写入的设置回滚（避免在 `QSettings.sync()` 可能静默失败下制造更复杂不一致）；`remove_extra` 的 ignored 写入补充 `settings.sync()`，由 `save_extras` 统一重扫。
+  8. **文件对话框持守卫范围（定案）**：`open_dsh_pack`/`manage_ignored`/`choose_root`/`add_external_project`/`make_project`/`choose_catalog_file`/`load_manifest`/`choose_restore` 等模态入口从对话框打开前持有守卫至取消/完成（取消也会消费期间到期的定时槽位，与既有手动/管理守卫语义一致）；配置类同步入口（ignore/remove/add）在动作前立即检查并持守卫。
+  9. **display_catalog（不改）**：其为生成器且仅在扫描 `done()` tail 中调用，已有扫描忙保护，不加装饰器避免生成器提前释放守卫。
+  10. **测试预期矛盾修正**：按审查建议采用第 2 条一致语义测试；并在 §13.3 记录任务原文“拒绝后 B 仍应无副作用”与“拒绝不改状态”的矛盾处理方式。
+
+### 13.2 第 5 条审查修复前复现证据（head `533353c`）
+
+- 隔离临时双仓 `a`/`b`（`b` 本地落后远端 1 个提交）+ 离屏真实 Window + 计划包含 a、b；patch `relay.inspect` 在 a 阻塞（gate）；a 阻塞期间调用 `w.ignore_project(b)`：
+  - 观察结果：`REPRO5 during block: b_in_memory= True persisted_names= ['b'] warnings= ['定时同步任务正在执行（计划 p5 · 定时），暂不能执行手动操作；请等待完成后重试']` —— `ignore_project` 在 `save_ignored()->rescan()` 才被守卫拒绝，但内存 `self.ignored` 与 QSettings 已修改并持久化。
+  - 释放 gate 后：`REPRO5 after release: b_head_before= da9b6f7b b_head_after= f0d4ea85 remote= f0d4ea85`；`batch: [('b', '成功', '成功 · 快进 · 已安全快进 1 个提交至 f0d4ea85'), ('a', '无需同步', ...)]` —— 旧作用域快照继续对已“界面忽略”的 b 执行快进并改变本地 HEAD；自动快照模式同理可在旧快照下提交并推送。
+
+### 13.3 修复实现与综合查漏
+
+- `scheduled_sync.py`：`ScheduledSyncEngine.__init__` 新增可选 `scope_validator=None`；`_process_due` 在租约预留前锁内调用 validator，失效则消费槽位并中文跳过。
+- `app.py`：
+  - 工作区 epoch/作用域校验：`_workspace_epoch`、`ScheduledWorkspaceSnapshot.epoch`、`_scheduled_scope_for` 过期拒绝、`_scheduled_scope_valid` 传给引擎；`_begin_manual_guard`/`_end_manual_guard` 外层获取/释放时递增，`invalidate` 与扫描完成递增。
+  - 共享守卫入口：`ignore_project`（忽略仓库）、`manage_ignored`（恢复已忽略仓库）、`save_ignored`（保存忽略设置）、`save_extras`（保存外部目录设置）、`remove_extra`（移除外部目录）、`add_external_path`/`add_external_project`（新增外部目录）、`make_project`/`setup_project`（项目建仓）、`choose_catalog_file`（切换地址清单）、`reset_catalog_file`（恢复默认地址清单）、`open_folder`（切换工作目录）、`choose_root`（选择工作目录）、`load_manifest`（从清单恢复）、`choose_restore`（恢复仓库）、`invalidate`（修改工作区范围）均持同一 `_manual_guard`（共享 `engine.begin_manual` 标志）并在修改状态前执行 `_reject_if_range_busy(action)`；`rescan` 已有 `_manual_guard("扫描工作区")`，保留扫描中取消排队语义；`rescan_single`、`edit_rules`、`sync_rules`、`operate`、`approve`、`retry_*`、DSH 导出、更新安装等既有守卫保持。
+  - `_reject_if_range_busy(action)`：定时租约/active lease、扫描中、手动 worker/下载/确认中返回中文拒绝并零状态修改；`_begin_manual_guard` 失败文案包含具体 action。
+  - `_folder_changed`：定时租约中恢复旧 folder 文本、不递归、仅提示一次，不修改 root/rows/selection/QSettings；正常编辑保留原 `invalidate` 行为（扫描中仍取消扫描）。
+  - 异步回调：`choose_restore`/`load_manifest` 的 `restored()` 重新取得守卫后再修改 extras/账号绑定并 rescan，异常/拒绝均释放且不修改。
+  - 综合查漏结果：工作区内直接改 `self.ignored`/`self.extras`/清单设置/root 的入口已全部覆盖；`display_catalog` 仅在扫描 tail 内运行且受扫描 busy 保护，未加生成器不安全装饰器；`choose_restore`、`restore_missing`、`load_manifest`、`setup_project`、`add_external_*`、`remove_extra`、`save_*`、`open_folder`、`choose_root`、`invalidate`、`rescan` 均已核对；`ScheduledSyncDialog.choose_root` 未改动；未改变忽略/恢复/嵌套边界/清单父仓保护语义。
+- `test_device_integration.py`：6 处未传隔离参数的 `Window` 构造（all-ignored、partial、blank、blank_window、extras、partial-window 场景）全部补唯一临时 `plan_path` 与 `scheduled_tick_ms=0`；新增 `test_all_window_constructions_use_temp_plan_and_disabled_timer` 静态核查本文件所有 `app.Window(...)` 调用均含 `plan_path=`、`scheduled_tick_ms=0` 且不含 `~/.reporelay`。
+- 新增测试：
+  - 核心 `test_scheduled_sync.ReviewRound2Tests.test_scope_validator_rejects_stale_workspace_snapshot_before_lease`：validator 失效时 tick 跳过、消费槽位、无 runner 调用、next 未来、generation 0，恢复后下一槽位正常执行。
+  - 集成 `test_scheduled_integration.ScheduledEndToEndTests.test_ignore_rejected_during_scheduled_batch_and_next_round_skips`：A 阻塞时 ignore B/manage_ignored 均被拒且 `self.ignored`/QSettings/rows/repos/selected/scan_ready 不变、无 `ignored_projects` 调用；释放后当前批次按启动范围完成 A、B（B 安全快进）；空闲成功忽略 B 持久化，下一轮 B 跳过中文原因且 patch `inspect/fetch` 断言 B 零调用、HEAD/远端不变、A 正常处理；恢复显示后 B 下一轮正常推送。
+  - 集成 `test_manage_ignored_guard_blocks_tick_run_now_and_releases_on_error`：`manage_ignored` 持有守卫（`_manual_guard_depth==1`、`_manual_flag`/`manual_reason` 含“恢复已忽略仓库”）时直接 tick 跳过中文“不排队”、`run_now` 拒绝；释放后下一槽位正常执行；管理异常、save 异常、rescan 异常均零残留守卫，后续忽略/定时正常。
+  - 集成 `test_range_change_entrypoints_rejected_during_scheduled_lease`：活跃租约下逐一调用 ignore/manage/remove_extra/add_external_path/add_external_project/make_project/choose_catalog_file/reset_catalog_file/open_folder/choose_root/invalidate/rescan/load_manifest/choose_restore，全部中文拒绝、零内存/QSettings/UI 状态变化、无文件选择器/模态弹出、守卫归零；`folder.setText` 恢复旧文本且只提示一次；过期 snapshot 被 `_scheduled_scope_for`/`_scheduled_scope_valid` 拒绝；租约释放后正常忽略可用。
+  - 既有测试仅最小适配：`test_scope_cross_root_unscanned_ignored_and_external_no_fallback` 在 `ignore_project` 后等待其自动重扫完成再 `add_external_path`（新忙检查会拒绝扫描中新增外部目录）；未删除/弱化断言。
+- 验证命令与结果：
+  - `~/.venvs/reporelay/bin/python -m py_compile *.py tools/scan_bench.py`：通过。
+  - `git -c core.whitespace=cr-at-eol diff --check`：通过。
+  - `QT_QPA_PLATFORM=offscreen ~/.venvs/reporelay/bin/python -m unittest -v`（正常环境未设置 `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`）：全量 **279 项，278 项通过、1 项跳过**（`test_windows_updater_script_replaces_files_and_cleans_stale_internal`，Windows 原地替换实测），耗时 **319.327 秒**，OK；无 QThread Destroyed 告警、无重复覆盖；覆盖 0.24.0 三项 P0、0.25.0 多设备/扫描性能/第一轮 8 条修复、0.26.0 定时同步及第 2/2 轮前 4 条与本轮第 5 条审查修复。
+  - `tools/scan_bench.py` 临时 HOME 隔离复跑（代码未改，仅确认哨兵隔离保持）：退出码 0，30/100 仓冷热 12 行有效、每轮 Git 调用 3 次，真实 `~/.reporelay` 未创建、临时 HOME 无 `.reporelay`；中位数与 §12 记录持平或略优。
+- 待确认/限制：真实 GitHub 网络/Windows 实机/大型仓库/真实睡眠唤醒待现场验证；忽略/恢复等模态持守卫期间到期槽位会被消费跳过，恢复后不自动补跑（按新 `next_run_at`）；QSettings/重扫异常仅保证守卫释放与后续可用，不承诺已写入设置回滚；未修改 `README.md`、`docs/开发状态.md`、`docs/开发记录.md`、`version.py`（保持 `0.26.0`）、`CONTEXT.md`（文档由后续 Copilot worker 收尾）；PR #13 审查评论修复前只读核查为 5 条（`5070813801`/`5072839085`/`5072923362`/`5073032196`/`5085137140`），无新增；未合并、未批准、未打 tag、未发布、未触发 Windows Release 工作流。

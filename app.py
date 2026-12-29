@@ -194,6 +194,7 @@ class ScheduledWorkspaceSnapshot:
     root: Path | None = None
     scan_ready: bool = False
     scanning: bool = False
+    epoch: int = 0
     boundaries: tuple = ()
     worktrees: tuple = ()
     ignored: frozenset = frozenset()
@@ -829,6 +830,9 @@ class Window(QMainWindow):
         self.scheduled_last_batches = {}
         self._scheduled_thread_context = thread_local()
         self._manual_guard_depth = 0
+        self._workspace_epoch = 0
+        self._folder_programmatic = False
+        self._folder_change_warning_active = False
         self._scheduled_logged_skips = {}
         self._scheduled_logged_errors = {}
         self._scheduled_logged_persist = {}
@@ -873,7 +877,8 @@ class Window(QMainWindow):
              self.update_button)
         self.folder = QLineEdit(initial or self.settings.value("root", ""))
         self.folder.setPlaceholderText("选择包含各个项目的 code 目录")
-        self.folder.textChanged.connect(self.invalidate)
+        self._folder_accepted_text = self.folder.text()
+        self.folder.textChanged.connect(self._folder_changed)
         self.folder.returnPressed.connect(self.rescan)
         self.key = QLineEdit(self.settings.value("key", ""))
         self.key.setPlaceholderText("仅用于默认凭证。多账号请点右侧「管理账号」，每个仓库可单独选择")
@@ -1063,6 +1068,7 @@ class Window(QMainWindow):
             scope_for=self._scheduled_scope_for,
             manual_busy=self._scheduled_manual_busy_reason,
             runner=None,
+            scope_validator=self._scheduled_scope_valid,
         )
         errors = tuple(self.scheduled_engine.load_errors or ())
         if errors:
@@ -1097,6 +1103,7 @@ class Window(QMainWindow):
             root=Path(root) if root is not None else None,
             scan_ready=bool(self.scan_ready),
             scanning=self.scan_token is not None,
+            epoch=int(self._workspace_epoch),
             boundaries=tuple(Path(p) for p in self.boundaries),
             worktrees=tuple(Path(p) for p in self.worktrees),
             ignored=ignored,
@@ -1111,6 +1118,8 @@ class Window(QMainWindow):
                 return None
             snapshot = self._scheduled_workspace_snapshot()
         if not snapshot.scan_ready or snapshot.scanning or snapshot.root is None:
+            return None
+        if snapshot.epoch != self._workspace_epoch:
             return None
         try:
             root_path = Path(root)
@@ -1150,6 +1159,12 @@ class Window(QMainWindow):
             ignored=frozenset(str(p) for p in snapshot.ignored),
             workspace_repos=tuple(workspace_repos),
         )
+
+    def _scheduled_scope_valid(self):
+        snapshot = getattr(self._scheduled_thread_context, "snapshot", None)
+        if snapshot is None:
+            return get_ident() == self._main_thread_id
+        return snapshot.epoch == self._workspace_epoch
 
     def _scheduled_identity_for(self, repo):
         snapshot = getattr(self._scheduled_thread_context, "snapshot", None)
@@ -1197,14 +1212,22 @@ class Window(QMainWindow):
             return True
         if engine is None:
             self._manual_guard_depth = 1
+            self._workspace_epoch += 1
             return True
         ok, message = engine.begin_manual(f"应用正在执行手动操作（{action}）")
         if not ok:
-            message = message or f"定时同步正在执行，暂不能{action}；请等待完成后重试"
+            lease = engine.active_lease()
+            if lease is not None:
+                label = scheduled.TRIGGER_LABELS.get(lease.trigger, lease.trigger)
+                message = (f"定时同步正在执行（计划 {lease.plan_id} · {label}），"
+                           f"暂不能{action}；请等待完成后重试")
+            else:
+                message = message or f"定时同步正在执行，暂不能{action}；请等待完成后重试"
             self.log(message)
             self.warn(message)
             return False
         self._manual_guard_depth = 1
+        self._workspace_epoch += 1
         return True
 
     def _end_manual_guard(self):
@@ -1212,9 +1235,50 @@ class Window(QMainWindow):
             return
         self._manual_guard_depth -= 1
         if self._manual_guard_depth == 0:
+            self._workspace_epoch += 1
             engine = getattr(self, "scheduled_engine", None)
             if engine is not None:
                 engine.end_manual()
+
+    def _reject_if_range_busy(self, action):
+        scheduled_busy = self._scheduled_busy_message(action)
+        if scheduled_busy:
+            self.log(scheduled_busy)
+            self.warn(scheduled_busy)
+            return True
+        if self.scan_token is not None:
+            message = f"工作区正在扫描，暂不能{action}；请等待扫描完成后再试"
+            self.log(message)
+            self.warn(message)
+            return True
+        if self.busy or self.worker is not None or self.download_worker is not None or self.confirming:
+            message = f"任务正在执行或等待确认，暂不能{action}；请等待完成后再试"
+            self.log(message)
+            self.warn(message)
+            return True
+        return False
+
+    def _folder_changed(self, text):
+        if self._folder_programmatic:
+            return
+        engine = getattr(self, "scheduled_engine", None)
+        if (self._manual_guard_depth == 0 and engine is not None
+                and engine.is_busy()):
+            restore = str(self.root) if self.root is not None else self._folder_accepted_text
+            self._folder_programmatic = True
+            self.folder.blockSignals(True)
+            self.folder.setText(restore)
+            self.folder.blockSignals(False)
+            self._folder_programmatic = False
+            message = "定时同步正在执行，暂不能修改工作目录；请等待完成后再切换"
+            self.log(message)
+            if not self._folder_change_warning_active:
+                self._folder_change_warning_active = True
+                self.warn(message)
+            return
+        self._folder_change_warning_active = False
+        self._folder_accepted_text = text
+        self.invalidate()
 
     def _log_scheduled_persist_error(self, plan_id, persist_error):
         if not persist_error:
@@ -1875,6 +1939,7 @@ class Window(QMainWindow):
         self._scheduled_timer_paused_for_close = False
         event.accept()
 
+    @_manual_guard("修改工作区范围")
     def invalidate(self):
         dlg = self.device_dialog
         if dlg is not None:
@@ -1885,6 +1950,7 @@ class Window(QMainWindow):
         if self.scan_token is not None:
             self.cancel_scan()
             return
+        self._workspace_epoch += 1
         self.scan_ready = False
         self.root = None
         self.rows.clear()
@@ -1926,9 +1992,12 @@ class Window(QMainWindow):
     def has_custom_catalog(self):
         return bool(self.root and self.settings.value(self.catalog_key(), ""))
 
+    @_manual_guard("切换地址清单")
     def choose_catalog_file(self):
         if not self.root:
             return self.warn("请先选择并扫描工作目录")
+        if self._reject_if_range_busy("切换地址清单"):
+            return
         current = self.catalog_file()
         raw = QFileDialog.getOpenFileName(
             self, "选择地址清单 JSON", str(current.parent if current else self.root), "JSON (*.json)")[0]
@@ -1947,8 +2016,11 @@ class Window(QMainWindow):
         self.log(f"已切换地址清单位置 · {chosen}")
         self.rescan(unchecked=set(self.rows).difference(self.selected()))
 
+    @_manual_guard("恢复默认地址清单")
     def reset_catalog_file(self):
         if not self.root:
+            return
+        if self._reject_if_range_busy("恢复默认地址清单"):
             return
         self.settings.remove(self.catalog_key())
         self.settings.sync()
@@ -1956,19 +2028,26 @@ class Window(QMainWindow):
         self.log(f"已恢复默认地址清单位置 · {self.root / catalog.FILENAME}")
         self.rescan(unchecked=set(self.rows).difference(self.selected()))
 
+    @_manual_guard("保存外部目录设置")
     def save_extras(self):
+        if self._reject_if_range_busy("保存外部目录设置"):
+            return
         self.settings.setValue(self.extra_key(), json.dumps(sorted(map(str, self.extras))))
         self.settings.sync()
         self.rescan(unchecked=set(self.rows).difference(self.selected()))
 
+    @_manual_guard("移除外部目录")
     def remove_extra(self, path):
-        if self.worker or not self.root:
+        if not self.root:
+            return
+        if self._reject_if_range_busy("移除外部目录"):
             return
         self.log(f"【{self.name(path)}】已从当前列表移除，磁盘文件保留")
         self.extras.discard(path)
         if self.book and any(e.location == "external" and e.target(self.root) == path for e in self.book.entries):
             self.ignored.add(path)
             self.settings.setValue(self.ignored_key(), json.dumps(sorted(map(str, self.ignored))))
+            self.settings.sync()
         self.save_extras()
 
     def install_remove(self, row, path):
@@ -1984,19 +2063,30 @@ class Window(QMainWindow):
         self.ignored_action.setText(f"已忽略项目 ({count})")
         self.ignored_action.setEnabled(bool(count))
 
+    @_manual_guard("保存忽略设置")
     def save_ignored(self):
+        if self._reject_if_range_busy("保存忽略设置"):
+            return
         self.settings.setValue(self.ignored_key(), json.dumps(sorted(map(str, self.ignored))))
         self.settings.sync()
         self.rescan(unchecked=set(self.rows).difference(self.selected()))
 
+    @_manual_guard("忽略仓库")
     def ignore_project(self, path):
-        if self.worker or not self.root:
+        if not self.root:
+            return
+        if self._reject_if_range_busy("忽略仓库"):
             return
         self.log(f"【{self.name(path)}】已从本机列表忽略，可在「已忽略」中恢复")
         self.ignored.add(path)
         self.save_ignored()
 
+    @_manual_guard("恢复已忽略仓库")
     def manage_ignored(self):
+        if not self.root:
+            return self.warn("请先选择并扫描工作目录")
+        if self._reject_if_range_busy("恢复已忽略仓库"):
+            return
         restored = project_ui.ignored_projects(self, sorted(self.ignored))
         if restored:
             self.ignored.difference_update(restored)
@@ -2361,7 +2451,10 @@ class Window(QMainWindow):
         self.count()
         self.log(f"【{self.name(path)}】单仓重扫 · {self.table.item(row, 4).text()}")
         self._refresh_device_status_if_open()
+    @_manual_guard("选择工作目录")
     def choose_root(self):
+        if self._reject_if_range_busy("选择工作目录"):
+            return
         path = QFileDialog.getExistingDirectory(self, "选择工作目录", self.folder.text())
         if path:
             self.folder.setText(path)
@@ -2754,6 +2847,7 @@ class Window(QMainWindow):
             self.warn("请选择已存在的目录")
             return
         self.root = Path(raw).resolve()
+        self._folder_accepted_text = str(self.root)
         self.settings.setValue("root", str(self.root))
         if self.batch_result is not None and self.batch_result.root != self.root:
             self.batch_result = None
@@ -2965,6 +3059,8 @@ class Window(QMainWindow):
             self.scan_entries = cache.snapshot()
             self.scan_scope = scope
             self.scan_ready = True
+            self._workspace_epoch += 1
+            self._folder_accepted_text = str(self.root)
 
         self.scan_tail = done()
         self.start("扫描", task)
@@ -3055,7 +3151,10 @@ class Window(QMainWindow):
         self.restore_action.setEnabled(bool(self.missing))
         self.count()
 
+    @_manual_guard("切换工作目录")
     def open_folder(self, path):
+        if self._reject_if_range_busy("切换工作目录"):
+            return
         self.folder.setText(str(path))
         self.rescan()
 
@@ -3064,6 +3163,8 @@ class Window(QMainWindow):
 
     @_manual_guard("恢复仓库")
     def choose_restore(self, book, entries, *, single=False):
+        if self._reject_if_range_busy("恢复仓库"):
+            return
         entries = [e for e in entries if e.target(self.root) is None or e.target(self.root) not in self.ignored]
         if not entries:
             return self.warn("没有可恢复的仓库，请核对目录和清单")
@@ -3074,18 +3175,23 @@ class Window(QMainWindow):
         keys = {e: self.accounts.identity(target_overrides[e], e.url, choice)
                 for e, choice in selected.items()}
         def restored():
-            extras_changed = False
-            for e, choice in selected.items():
-                path = target_overrides[e]
-                if isinstance(self.events.get(path), str):
-                    self.accounts.bind(path, e.url, choice)
-                    if e.location == "external" and not path.is_relative_to(self.root) and path not in self.extras:
-                        self.extras.add(path)
-                        extras_changed = True
-            if extras_changed:
-                self.settings.setValue(self.extra_key(), json.dumps(sorted(map(str, self.extras))))
-                self.settings.sync()
-            self.rescan()
+            if not self._begin_manual_guard("恢复仓库后更新范围"):
+                return
+            try:
+                extras_changed = False
+                for e, choice in selected.items():
+                    path = target_overrides[e]
+                    if isinstance(self.events.get(path), str):
+                        self.accounts.bind(path, e.url, choice)
+                        if e.location == "external" and not path.is_relative_to(self.root) and path not in self.extras:
+                            self.extras.add(path)
+                            extras_changed = True
+                if extras_changed:
+                    self.settings.setValue(self.extra_key(), json.dumps(sorted(map(str, self.extras))))
+                    self.settings.sync()
+                self.rescan()
+            finally:
+                self._end_manual_guard()
         self.start("恢复", lambda emit: catalog.restore(self.root, book, keys, emit, target_overrides=target_overrides),
                    len(keys), restored)
     @_manual_guard("执行同步或预览")
@@ -3684,18 +3790,24 @@ class Window(QMainWindow):
                 self.warn(exc)
         self.single("查询 GitHub 子仓库", query, choose)
 
+    @_manual_guard("新增外部目录")
     def add_external_project(self):
         if not self.root:
             return self.warn("请先选择并扫描工作目录")
+        if self._reject_if_range_busy("新增外部目录"):
+            return
         raw = QFileDialog.getExistingDirectory(self, "选择要加入列表的其他目录项目",
             str(self.root.parent), QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
         if not raw:
             return
         self.add_external_path(Path(raw))
 
+    @_manual_guard("新增外部目录")
     def add_external_path(self, raw_path):
         if not self.root:
             return self.warn("请先选择并扫描工作目录")
+        if self._reject_if_range_busy("新增外部目录"):
+            return
         path = Path(raw_path)
         if not path.is_dir() or linked(path):
             return self.warn("请选择存在的普通文件夹（不支持符号链接）")
@@ -3719,9 +3831,12 @@ class Window(QMainWindow):
         self.log(f"已新增其他目录项目 · {chosen}")
         self.save_extras()
 
+    @_manual_guard("项目建仓")
     def make_project(self):
         if not self.root:
             return self.warn("请先选择并扫描工作目录")
+        if self._reject_if_range_busy("项目建仓"):
+            return
         raw = QFileDialog.getExistingDirectory(self, "选择要独立建仓的项目文件夹",
             str(self.root), QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
         if not raw:
@@ -3730,6 +3845,8 @@ class Window(QMainWindow):
 
     @_manual_guard("项目建仓")
     def setup_project(self, path, *, default_mode=0, allow_external=False):
+        if self._reject_if_range_busy("项目建仓"):
+            return
         if path in self.ignored:
             return self.warn("此项目已忽略，请先在「已忽略」中恢复显示")
         choice = (project_ui.setup(self, path, default_mode=default_mode)
@@ -3855,6 +3972,8 @@ class Window(QMainWindow):
     def load_manifest(self):
         if not self.root:
             return self.warn("请先选择并扫描目标目录，可以是空目录")
+        if self._reject_if_range_busy("从清单恢复"):
+            return
         file = QFileDialog.getOpenFileName(self, "选择可信的仓库清单", "", "JSON (*.json)")[0]
         if not file:
             return
@@ -3878,12 +3997,17 @@ class Window(QMainWindow):
         keys = {e["path"]: self.accounts.identity(self.root / e["path"], e["url"], choices[e["path"]])
                 for e in entries}
         def restored():
-            for entry in entries:
-                rel = entry["path"]
-                path = self.root / rel
-                if isinstance(self.events.get(path), str):
-                    self.accounts.bind(path, entry["url"], choices[rel])
-            self.rescan()
+            if not self._begin_manual_guard("清单恢复后更新范围"):
+                return
+            try:
+                for entry in entries:
+                    rel = entry["path"]
+                    path = self.root / rel
+                    if isinstance(self.events.get(path), str):
+                        self.accounts.bind(path, entry["url"], choices[rel])
+                self.rescan()
+            finally:
+                self._end_manual_guard()
         self.start("恢复", lambda emit: manifest.restore(self.root, entries, keys, emit),
                    len(entries), restored)
     def check_updates(self, *, silent=False):

@@ -1905,3 +1905,45 @@ class ReviewRound2Tests(unittest.TestCase):
         self.assertIn("作用域", outcomes5["a"].reason)
         self.assertEqual(outcomes5["b"].action, "ran")
         self.assertEqual(calls5, ["b"])
+
+    def test_scope_validator_rejects_stale_workspace_snapshot_before_lease(self):
+        clock = FakeClock(1000.0)
+        calls = []
+        valid = [True]
+
+        def runner(plan, context, scope):
+            calls.append(plan.plan_id)
+            return make_batch(plan, context, clock)
+
+        engine = ss.ScheduledSyncEngine(
+            ss.MemoryPlanStore(), clock=clock, runner=runner,
+            scope_for=lambda root: ss.WorkspaceScope(root=self.root),
+            scope_validator=lambda: valid[0])
+        engine.add_plan(ss.new_plan(self.root, ["proj"], "main", plan_id="stale",
+                                    schedule_kind="interval", interval_minutes=30))
+        self.enable(engine, "stale", now=1000.0)
+        due = engine.get("stale").next_run_at
+        clock.set(due)
+        valid[0] = False
+        report = engine.tick(now=due)
+        self.assertEqual(len(report.outcomes), 1)
+        outcome = report.outcomes[0]
+        self.assertEqual((outcome.action, outcome.started), ("skipped", False))
+        self.assertIn("工作区范围", outcome.reason)
+        self.assertIn("不排队", outcome.reason)
+        self.assertEqual(calls, [])
+        plan = engine.get("stale")
+        self.assertEqual(plan.generation, 0)
+        self.assertEqual(plan.last_slot, f"stale@{int(due)}")
+        self.assertEqual(plan.last_skip_at, due)
+        self.assertIn("工作区范围", plan.last_skip_reason)
+        self.assertGreater(plan.next_run_at, due)
+        self.assertFalse(engine.is_busy())
+        # 版本恢复后下一槽位正常执行
+        valid[0] = True
+        next_due = plan.next_run_at
+        clock.set(next_due)
+        report = engine.tick(now=next_due)
+        self.assertEqual(report.outcomes[0].action, "ran")
+        self.assertEqual(calls, ["stale"])
+        self.assertEqual(engine.get("stale").generation, 1)

@@ -1266,7 +1266,9 @@ class ScheduledEndToEndTests(BaseCase):
 
         w = self.make_window(root_a)
         w.ignore_project(ignored_repo)
+        self.wait_window(w)
         w.add_external_path(ext_repo)
+        self.wait_window(w)
         w.rescan()
         self.wait_window(w)
 
@@ -1837,3 +1839,321 @@ class ScheduledEndToEndTests(BaseCase):
         self.gui.processEvents()
         self.assertFalse(w.scheduled_tick_timer.isActive())
         self.assertTrue(w.scheduled_engine.status().stopped)
+
+    def test_ignore_rejected_during_scheduled_batch_and_next_round_skips(self):
+        root = self.make_workspace("ignore-during-tick")
+        repo_a, remote_a = self.init_repo(root, "a")
+        repo_b, remote_b = self.init_repo(root, "b")
+        other_b = self.clone_repo(remote_b, "b-other")
+        b_remote_head = self.write_commit(other_b, "remote.txt", "remote\n")
+        run(other_b, "push", "origin", "HEAD:refs/heads/main")
+        b_before = run(repo_b, "rev-parse", "HEAD")
+        w = self.make_window(root)
+        plan_id = "ignore-plan"
+        w.scheduled_engine.add_plan(ss.new_plan(
+            root, ["a", "b"], "main", plan_id=plan_id,
+            schedule_kind="interval", interval_minutes=1))
+        w.scheduled_engine.enable(plan_id, now=self.clock.now())
+        due = w.scheduled_engine.get(plan_id).next_run_at
+        entered, release = threading.Event(), threading.Event()
+        warnings = []
+        real_inspect = relay.inspect
+
+        def gated(path, *args, **kwargs):
+            if Path(path) == repo_a:
+                entered.set()
+                release.wait(10)
+            return real_inspect(path, *args, **kwargs)
+
+        with patch.object(relay, "inspect", side_effect=gated), \
+                patch.object(w, "warn", side_effect=lambda text: warnings.append(str(text))), \
+                patch("project_ui.ignored_projects",
+                      side_effect=AssertionError("不应打开已忽略管理")):
+            self.clock.set(due)
+            w._scheduled_tick()
+            self.assertTrue(entered.wait(5))
+            before_state = (dict(w.rows), set(w.repos), list(w.selected()), w.scan_ready)
+            before_settings = w.settings.value(w.ignored_key(), None)
+            w.ignore_project(repo_b)
+            w.manage_ignored()
+            self.assertNotIn(repo_b, w.ignored)
+            self.assertEqual(w.settings.value(w.ignored_key(), None), before_settings)
+            self.assertEqual((dict(w.rows), set(w.repos), list(w.selected()), w.scan_ready),
+                             before_state)
+            self.assertTrue(any("忽略仓库" in text for text in warnings), warnings)
+            self.assertTrue(any("恢复已忽略仓库" in text for text in warnings), warnings)
+            self.assertEqual(w._manual_guard_depth, 0)
+            self.assertEqual(w.scheduled_engine._manual_flag, "")
+            release.set()
+            self.wait_tick(w)
+        self.assertEqual(run(repo_b, "rev-parse", "HEAD"), b_remote_head)
+        self.assertEqual(run(self.base, "ls-remote", str(remote_b), "refs/heads/main").split()[0],
+                         b_remote_head)
+        self.assertNotIn(repo_b, w.ignored)
+        self.assertEqual(w.settings.value(w.ignored_key(), None), before_settings)
+        raw = {item.repo_key: item for item in w.scheduled_last_batch.items}
+        self.assertEqual(raw["b"].category, "成功")
+        self.assertEqual(raw["b"].action, ss.ACTION_FAST_FORWARD)
+        self.assertNotEqual(b_before, b_remote_head)
+
+        # 空闲时成功忽略 B：下一轮 B 跳过且零 Git 副作用，A 正常同步
+        w.ignore_project(repo_b)
+        self.wait_window(w)
+        self.assertIn(repo_b, w.ignored)
+        self.assertNotIn(repo_b, w.repos)
+        persisted = json.loads(w.settings.value(w.ignored_key(), "[]"))
+        self.assertIn(str(repo_b), persisted)
+        next_due = w.scheduled_engine.get(plan_id).next_run_at
+        calls = []
+
+        def tracking_inspect(path, *args, **kwargs):
+            calls.append(("inspect", Path(path)))
+            return real_inspect(path, *args, **kwargs)
+
+        real_fetch = relay.fetch
+
+        def tracking_fetch(repo, *args, **kwargs):
+            calls.append(("fetch", Path(repo.path)))
+            return real_fetch(repo, *args, **kwargs)
+
+        b_head_ignored = run(repo_b, "rev-parse", "HEAD")
+        with patch.object(relay, "inspect", side_effect=tracking_inspect), \
+                patch.object(relay, "fetch", side_effect=tracking_fetch):
+            self.clock.set(next_due)
+            w._scheduled_tick()
+            self.wait_tick(w)
+        raw = {item.repo_key: item for item in w.scheduled_last_batch.items}
+        self.assertEqual(raw["b"].category, "跳过")
+        self.assertIn("忽略", raw["b"].reason)
+        self.assertEqual([path for _name, path in calls if path == repo_b], [])
+        self.assertEqual(run(repo_b, "rev-parse", "HEAD"), b_head_ignored)
+        self.assertEqual(run(self.base, "ls-remote", str(remote_b), "refs/heads/main").split()[0],
+                         b_remote_head)
+        self.assertIn("a", raw)
+
+        # 恢复显示后 B 重新参与下一轮并按规则同步
+        with patch("project_ui.ignored_projects", return_value={repo_b}):
+            w.manage_ignored()
+            self.wait_window(w)
+        self.assertNotIn(repo_b, w.ignored)
+        self.assertIn(repo_b, w.repos)
+        new_head = self.write_commit(repo_b, "restored.txt", "restored\n")
+        self.clock.set(w.scheduled_engine.get(plan_id).next_run_at)
+        w._scheduled_tick()
+        self.wait_tick(w)
+        raw = {item.repo_key: item for item in w.scheduled_last_batch.items}
+        self.assertEqual(raw["b"].category, "成功")
+        self.assertEqual(raw["b"].action, ss.ACTION_PUSH)
+        self.assertEqual(run(self.base, "ls-remote", str(remote_b), "refs/heads/main").split()[0],
+                         new_head)
+
+    def test_manage_ignored_guard_blocks_tick_run_now_and_releases_on_error(self):
+        root = self.make_workspace("manage-guard")
+        repo, remote = self.init_repo(root, "p1")
+        w = self.make_window(root)
+        plan_id = "manage-plan"
+        w.scheduled_engine.add_plan(ss.new_plan(
+            root, ["p1"], "main", plan_id=plan_id,
+            schedule_kind="interval", interval_minutes=1))
+        w.scheduled_engine.enable(plan_id, now=self.clock.now())
+        due = w.scheduled_engine.get(plan_id).next_run_at
+        observed = {}
+
+        def blocked_manage(parent, ignored_paths):
+            observed["depth"] = w._manual_guard_depth
+            observed["flag"] = w.scheduled_engine._manual_flag
+            observed["reason"] = w.scheduled_engine.status().manual_reason
+            self.clock.set(due)
+            report = w.scheduled_engine.tick(now=due)
+            observed["outcomes"] = [(o.plan_id, o.action, o.started, o.reason)
+                                    for o in report.outcomes]
+            refused = w.scheduled_engine.run_now(plan_id, now=due)
+            observed["run_now"] = (refused.started, refused.reason)
+            return set()
+
+        with patch("project_ui.ignored_projects", side_effect=blocked_manage):
+            w.manage_ignored()
+        self.assertEqual(observed["depth"], 1)
+        self.assertIn("恢复已忽略仓库", observed["flag"])
+        self.assertIn("恢复已忽略仓库", observed["reason"])
+        self.assertEqual(len(observed["outcomes"]), 1)
+        plan, action, started, reason = observed["outcomes"][0]
+        self.assertEqual((plan, action, started), (plan_id, "skipped", False))
+        self.assertIn("恢复已忽略仓库", reason)
+        self.assertIn("不排队", reason)
+        self.assertFalse(observed["run_now"][0])
+        self.assertIn("恢复已忽略仓库", observed["run_now"][1])
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertFalse(w.scheduled_engine.status().manual_busy)
+        self.assertIsNone(w.batch_result)
+        plan_obj = w.scheduled_engine.get(plan_id)
+        self.assertEqual(plan_obj.generation, 0)
+        self.assertIn("恢复已忽略仓库", plan_obj.last_skip_reason)
+        self.assertGreater(plan_obj.next_run_at, due)
+
+        # 守卫释放后下一槽位正常执行
+        self.clock.set(plan_obj.next_run_at)
+        w._scheduled_tick()
+        self.wait_tick(w)
+        self.assertEqual(w.scheduled_engine.get(plan_id).generation, 1)
+        self.assertIsNotNone(w.batch_result)
+
+        # 管理异常释放守卫，后续管理仍可用
+        with patch("project_ui.ignored_projects", side_effect=RuntimeError("管理失败")):
+            with self.assertRaisesRegex(RuntimeError, "管理失败"):
+                w.manage_ignored()
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertFalse(w.scheduled_engine.status().manual_busy)
+
+        # 保存/重扫异常释放守卫，后续定时/忽略仍可用
+        ghost = root / "ghost"
+        settings_before = w.settings.value(w.ignored_key(), None)
+        with patch.object(w, "save_ignored", side_effect=RuntimeError("保存失败")):
+            with self.assertRaisesRegex(RuntimeError, "保存失败"):
+                w.ignore_project(ghost)
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertFalse(w.scheduled_engine.status().manual_busy)
+        w.ignored.discard(ghost)
+        w.update_ignored()
+        if settings_before is None:
+            w.settings.remove(w.ignored_key())
+        else:
+            w.settings.setValue(w.ignored_key(), settings_before)
+        w.settings.sync()
+
+        ghost2 = root / "ghost2"
+        with patch.object(w, "rescan", side_effect=RuntimeError("重扫失败")):
+            with self.assertRaisesRegex(RuntimeError, "重扫失败"):
+                w.ignore_project(ghost2)
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertFalse(w.scheduled_engine.status().manual_busy)
+        w.ignored.discard(ghost2)
+        w.update_ignored()
+        if settings_before is None:
+            w.settings.remove(w.ignored_key())
+        else:
+            w.settings.setValue(w.ignored_key(), settings_before)
+        w.settings.sync()
+
+        ghost3 = root / "ghost3"
+        w.ignore_project(ghost3)
+        self.wait_window(w)
+        self.assertIn(ghost3, w.ignored)
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.clock.set(w.scheduled_engine.get(plan_id).next_run_at)
+        w._scheduled_tick()
+        self.wait_tick(w)
+        self.assertEqual(w.scheduled_engine.get(plan_id).generation, 2)
+
+    def test_range_change_entrypoints_rejected_during_scheduled_lease(self):
+        root = self.make_workspace("range-lease")
+        repo, remote = self.init_repo(root, "p1")
+        other_root = self.base / "other-root"
+        other_root.mkdir()
+        ext = self.base / "external-dir"
+        ext.mkdir()
+        w = self.make_window(root)
+        w.extras.add(ext)
+        w.update_ignored()
+        before = {
+            "ignored": set(w.ignored), "extras": set(w.extras), "root": w.root,
+            "folder": w.folder.text(), "rows": dict(w.rows), "repos": set(w.repos),
+            "scan_ready": w.scan_ready, "book": w.book,
+            "settings_ignored": w.settings.value(w.ignored_key(), None),
+            "settings_extra": w.settings.value(w.extra_key(), None),
+            "settings_catalog": w.settings.value(w.catalog_key(), None),
+            "selected": list(w.selected()),
+        }
+        lease = ss.RunLease(plan_id="lease", lease_id="lease-r", generation=1,
+                            slot_id="slot-r", trigger=ss.TRIGGER_SCHEDULED,
+                            started_at=self.clock.now())
+        warnings = []
+        w.scheduled_engine._active = lease
+        try:
+            with patch.object(w, "warn", side_effect=lambda text: warnings.append(str(text))), \
+                    patch("project_ui.ignored_projects",
+                          side_effect=AssertionError("不应打开已忽略管理")), \
+                    patch("app.QFileDialog.getExistingDirectory",
+                          side_effect=AssertionError("不应打开目录选择")), \
+                    patch("app.QFileDialog.getOpenFileName",
+                          side_effect=AssertionError("不应打开文件选择")):
+                actions = [
+                    ("忽略仓库", lambda: w.ignore_project(repo)),
+                    ("恢复已忽略仓库", lambda: w.manage_ignored()),
+                    ("移除外部目录", lambda: w.remove_extra(ext)),
+                    ("新增外部目录", lambda: w.add_external_path(ext)),
+                    ("新增外部目录", lambda: w.add_external_project()),
+                    ("项目建仓", lambda: w.make_project()),
+                    ("切换地址清单", lambda: w.choose_catalog_file()),
+                    ("恢复默认地址清单", lambda: w.reset_catalog_file()),
+                    ("切换工作目录", lambda: w.open_folder(other_root)),
+                    ("选择工作目录", lambda: w.choose_root()),
+                    ("修改工作区范围", lambda: w.invalidate()),
+                    ("扫描工作区", lambda: w.rescan()),
+                    ("从清单恢复", lambda: w.load_manifest()),
+                    ("恢复仓库", lambda: w.choose_restore(None, [])),
+                ]
+                for action_name, callback in actions:
+                    callback()
+                    self.assertEqual(w._manual_guard_depth, 0, action_name)
+                    self.assertEqual(w.scheduled_engine._manual_flag, "", action_name)
+                    self.assertTrue(any(action_name in text for text in warnings),
+                                    (action_name, warnings[-3:]))
+                self.assertEqual(set(w.ignored), before["ignored"])
+                self.assertEqual(set(w.extras), before["extras"])
+                self.assertEqual(w.root, before["root"])
+                self.assertEqual(w.folder.text(), before["folder"])
+                self.assertEqual(w.rows, before["rows"])
+                self.assertEqual(set(w.repos), before["repos"])
+                self.assertEqual(w.scan_ready, before["scan_ready"])
+                self.assertEqual(w.book, before["book"])
+                self.assertEqual(w.settings.value(w.ignored_key(), None), before["settings_ignored"])
+                self.assertEqual(w.settings.value(w.extra_key(), None), before["settings_extra"])
+                self.assertEqual(w.settings.value(w.catalog_key(), None), before["settings_catalog"])
+                self.assertEqual(list(w.selected()), before["selected"])
+                # 键入 folder 文本时恢复旧值、只提示一次且不递归清空状态
+                warn_before = len(warnings)
+                w.folder.setText(str(other_root))
+                w.folder.setText(str(other_root / "again"))
+                self.assertEqual(w.folder.text(), before["folder"])
+                self.assertEqual(len(warnings), warn_before + 1)
+                self.assertIn("暂不能修改工作目录", warnings[-1])
+                self.assertEqual(w.root, before["root"])
+                self.assertEqual(w.rows, before["rows"])
+                self.assertTrue(w.scan_ready)
+        finally:
+            w.scheduled_engine._active = None
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")
+        self.assertFalse(w.scheduled_engine.status().manual_busy)
+
+        # 过期快照（存在手动守卫周期后）被 scope_for / scope_validator 拒绝
+        stale = w._scheduled_workspace_snapshot()
+        self.assertTrue(w._begin_manual_guard("测试范围变更"))
+        w._end_manual_guard()
+        self.assertNotEqual(stale.epoch, w._workspace_epoch)
+        w._scheduled_thread_context.snapshot = stale
+        try:
+            self.assertIsNone(w._scheduled_scope_for(w.root))
+            self.assertFalse(w._scheduled_scope_valid())
+        finally:
+            w._scheduled_thread_context.snapshot = None
+        fresh = w._scheduled_workspace_snapshot()
+        w._scheduled_thread_context.snapshot = fresh
+        try:
+            self.assertIsNotNone(w._scheduled_scope_for(w.root))
+            self.assertTrue(w._scheduled_scope_valid())
+        finally:
+            w._scheduled_thread_context.snapshot = None
+
+        # 租约释放后正常忽略恢复可用
+        w.ignore_project(repo)
+        self.wait_window(w)
+        self.assertIn(repo, w.ignored)
+        self.assertEqual(w._manual_guard_depth, 0)
+        self.assertEqual(w.scheduled_engine._manual_flag, "")

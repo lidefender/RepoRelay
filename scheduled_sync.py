@@ -1991,7 +1991,7 @@ class ScheduledSyncEngine:
     """计划存储 + 可注入时钟 + 单飞租约 + 执行策略的统一入口。"""
 
     def __init__(self, store, *, clock=None, local_time=None, identity_for=None,
-                 scope_for=None, manual_busy=None, runner=None):
+                 scope_for=None, manual_busy=None, runner=None, scope_validator=None):
         if store is None:
             raise ScheduleError("计划存储不能为空")
         self.store = store
@@ -1999,6 +1999,7 @@ class ScheduledSyncEngine:
         self.local_time = local_time or LocalTime()
         self.identity_for = identity_for
         self.scope_for = scope_for
+        self.scope_validator = scope_validator
         self._manual_busy = manual_busy
         self.runner = runner
         self._lock = threading.RLock()
@@ -2557,6 +2558,15 @@ class ScheduledSyncEngine:
                 return self._consume_skip_locked(
                     latest, slot, due_at, now_ts,
                     f"工作区作用域不可用：{scope_error}")
+            if self.scope_validator is not None:
+                try:
+                    scope_current = bool(self.scope_validator())
+                except Exception:
+                    scope_current = False
+                if not scope_current:
+                    return self._consume_skip_locked(
+                        latest, slot, due_at, now_ts,
+                        "工作区范围在调度检查期间已变化，未执行定时同步；已跳过本次槽位，不排队")
             generation = latest.generation + 1
             lease_id = secrets.token_hex(8)
             lease = RunLease(
