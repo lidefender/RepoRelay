@@ -1,0 +1,302 @@
+{
+  "window_logical": [
+    800,
+    600
+  ],
+  "device_pixel_ratio": 1.0,
+  "image_physical_px": [
+    800,
+    600
+  ],
+  "table_geo": [
+    14,
+    253,
+    772,
+    170
+  ],
+  "table_viewport_height": 132,
+  "table_rows": 11,
+  "table_row_heights": [
+    38,
+    40,
+    40,
+    40,
+    40,
+    40,
+    40,
+    40,
+    40,
+    38,
+    38
+  ],
+  "table_column_widths": [
+    182,
+    100,
+    130,
+    128,
+    96,
+    108
+  ],
+  "table_horizontal_scrollbar": false,
+  "visible_complete_rows_count": 3,
+  "visible_complete_rows": [
+    {
+      "row": 0,
+      "text": "根仓库  /",
+      "top": 0,
+      "height": 38
+    },
+    {
+      "row": 1,
+      "text": "业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-最终交付版",
+      "top": 38,
+      "height": 40
+    },
+    {
+      "row": 2,
+      "text": "客户订单同步服务-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档",
+      "top": 78,
+      "height": 40
+    }
+  ],
+  "long_path_row_height": 40,
+  "max_row_height": 40,
+  "long_path_tooltip": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmp58bpjrk5/代码工作区/业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-最终交付版",
+  "worst_case": true,
+  "splitter_geo": [
+    14,
+    253,
+    772,
+    341
+  ],
+  "splitter_sizes": [
+    170,
+    165
+  ],
+  "splitter_handle_width": 6,
+  "controls_height": 199,
+  "catalog_bar_visible": true,
+  "result_center_geo": [
+    14,
+    429,
+    772,
+    131
+  ],
+  "result_tree_geo": [
+    14,
+    499,
+    772,
+    61
+  ],
+  "result_tree": {
+    "height": 61,
+    "minimum_height": 61,
+    "maximum_height": 230,
+    "header_height": 28,
+    "viewport": [
+      752,
+      31
+    ],
+    "horizontal_scrollbar": [
+      false,
+      18,
+      18
+    ],
+    "vertical_scrollbar": [
+      true,
+      59
+    ],
+    "column_widths": [
+      140,
+      60,
+      72,
+      236,
+      160,
+      84
+    ],
+    "required_height": 61,
+    "top_level_rows": [
+      {
+        "index": 0,
+        "name": "失败仓库-数据同步平台",
+        "category": "失败",
+        "path": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmp58bpjrk5/代码工作区/result-failed-1",
+        "rect": [
+          20,
+          0,
+          732,
+          27
+        ],
+        "fully_visible": true,
+        "expanded": true,
+        "child_rect": [
+          40,
+          27,
+          712,
+          20
+        ],
+        "retry_button": {
+          "text": "重试",
+          "rect": [
+            668,
+            0,
+            84,
+            27
+          ],
+          "visible": true,
+          "enabled": true,
+          "inside_viewport": true
+        }
+      },
+      {
+        "index": 1,
+        "name": "失败仓库-移动端发布",
+        "category": "失败",
+        "path": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmp58bpjrk5/代码工作区/result-failed-2",
+        "rect": [
+          20,
+          47,
+          732,
+          27
+        ],
+        "fully_visible": false,
+        "expanded": true,
+        "child_rect": [
+          40,
+          74,
+          712,
+          20
+        ],
+        "retry_button": {
+          "text": "重试",
+          "rect": [
+            668,
+            47,
+            84,
+            27
+          ],
+          "visible": true,
+          "enabled": true,
+          "inside_viewport": false
+        }
+      },
+      {
+        "index": 2,
+        "name": "失败仓库-门店库存盘点系统",
+        "category": "失败",
+        "path": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmp58bpjrk5/代码工作区/result-failed-0",
+        "rect": [
+          20,
+          94,
+          732,
+          27
+        ],
+        "fully_visible": false,
+        "expanded": true,
+        "child_rect": [
+          40,
+          121,
+          712,
+          40
+        ],
+        "retry_button": {
+          "text": "重试",
+          "rect": [
+            668,
+            94,
+            84,
+            27
+          ],
+          "visible": true,
+          "enabled": true,
+          "inside_viewport": false
+        }
+      }
+    ],
+    "rows_fully_visible": 1
+  },
+  "details_geo": [
+    14,
+    562,
+    772,
+    32
+  ],
+  "buttons": {
+    "snapshot_button": [
+      393,
+      177,
+      106,
+      30
+    ],
+    "edit_rules_button": [
+      14,
+      177,
+      78,
+      30
+    ],
+    "rules_button": [
+      96,
+      177,
+      78,
+      30
+    ],
+    "sync_button": [
+      681,
+      177,
+      78,
+      30
+    ],
+    "sync_menu_button": [
+      759,
+      177,
+      27,
+      30
+    ],
+    "ignored_button": [
+      591,
+      143,
+      87,
+      30
+    ],
+    "manage": [
+      685,
+      109,
+      101,
+      30
+    ]
+  },
+  "controls_buttons_visible_and_inside": true,
+  "controls_buttons_visible": [
+    "选择目录",
+    "重新扫描",
+    "选择私钥",
+    "管理账号 (0)",
+    "已忽略 (0)",
+    "全选",
+    "清空",
+    "编辑规则",
+    "同步规则",
+    "保存当前快照",
+    "一键拉取",
+    "预览并推送",
+    "一键同步",
+    "▾",
+    "恢复缺失仓库 (2)"
+  ],
+  "row_texts": [
+    "根仓库  /",
+    "业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-最终交付版",
+    "客户订单同步服务-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档",
+    "人工智能模型推理服务-本地部署与评测脚本集合-模型权重校验与性能对比实验报告长期归档目录-多硬件平台结果",
+    "前端项目组-客户管理系统-新代版本-2026年度重构-移动端与桌面端联合交付验收归档资料完整目录-华东华东华南分公司",
+    "后端服务组-数据同步与对账平台-内部资料-跨区域多租户迁移演练与回归验证记录长期保存汇总目录-第一至第四季度",
+    "文档归档-产品需求说明书与交付验收材料汇总-跨年度版本变更审批单与客户签字确认扫描件目录-最终归档版本",
+    "硬件驱动与固件升级工具-测试验证资料目录-产线烧录批量校准记录与现场问题跟踪文档完整汇总-含签名与校验记录",
+    "移动端应用组-安卓与苹果双端发布仓库-长期维护-应用商店审核合规材料与版本发布记录归档目录-全量历史版本",
+    "missing-one",
+    "missing-two"
+  ],
+  "long_repo": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmp58bpjrk5/代码工作区/业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-最终交付版",
+  "saved_layout": null,
+  "catalog_layout_setting": null
+}

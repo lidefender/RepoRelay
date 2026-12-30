@@ -72,11 +72,13 @@ QMenuBar::item:disabled {color:#8491a6;}
 QLineEdit, QTextEdit, QTableWidget, QTreeWidget {background:white;border:1px solid #d6dfe9;border-radius:7px;padding:6px;selection-background-color:#cfe3ff;selection-color:#12385a;}
 QLineEdit {padding:4px 8px;}
 QTableWidget {padding:4px;}
+QTreeWidget {padding:0px;}
+QTextEdit {padding:2px 6px;}
 QTableWidget, QTreeWidget {alternate-background-color:#f7faff;}
 QSplitter::handle {background:#d6dfe9;}
 QSplitter::handle:hover {background:#a9c1db;}
 QTableWidget QComboBox {padding:2px 4px;}
-QHeaderView::section {background:#eaf0f7;color:#48607c;border:0;padding:6px 8px;font-weight:600;}
+QHeaderView::section {background:#eaf0f7;color:#48607c;border:0;padding:2px 8px;font-weight:600;}
 QProgressBar {border:0;background:#dbe3ed;}
 QProgressBar::chunk {background:#10836c;}
 """
@@ -713,16 +715,24 @@ class PathWrapDelegate(QStyledItemDelegate):
 class SyncResultCenter(QWidget):
     """主窗口内的同步结果中心：按仓库展示分类、阶段、原因/建议与可展开详情。"""
 
-    def __init__(self, parent=None, *, on_retry_failed=None, on_retry_item=None):
+    RESULT_COLUMN_WIDTHS = ((0, 170), (1, 78), (2, 132), (4, 200), (5, 96))
+    RESULT_COMPACT_WIDTHS = ((0, 140), (1, 60), (2, 72), (4, 160), (5, 84))
+    COMPACT_WIDTH_THRESHOLD = 1000
+
+    def __init__(self, parent=None, *, on_retry_failed=None, on_retry_item=None,
+                 on_layout_changed=None):
         super().__init__(parent)
         self.batch = None
         self.busy = False
         self.item_buttons = {}
+        self._compact_columns = None
         self.on_retry_failed = on_retry_failed
         self.on_retry_item = on_retry_item
+        self.on_layout_changed = on_layout_changed
+        self._notifying_layout = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
+        layout.setSpacing(1)
         header = QHBoxLayout()
         self.title_label = label("同步结果中心", "section")
         self.summary_label = label("尚未执行批量操作")
@@ -747,21 +757,110 @@ class SyncResultCenter(QWidget):
         self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tree.setWordWrap(True)
         header_view = self.tree.header()
-        header_view.setSectionResizeMode(0, QHeaderView.Interactive)
-        self.tree.setColumnWidth(0, 170)
-        header_view.setSectionResizeMode(1, QHeaderView.Interactive)
-        self.tree.setColumnWidth(1, 78)
-        header_view.setSectionResizeMode(2, QHeaderView.Interactive)
-        self.tree.setColumnWidth(2, 132)
+        header_view.setStretchLastSection(False)
+        for col, width in self.RESULT_COLUMN_WIDTHS:
+            header_view.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.tree.setColumnWidth(col, width)
         header_view.setSectionResizeMode(3, QHeaderView.Stretch)
-        header_view.setSectionResizeMode(4, QHeaderView.Interactive)
-        self.tree.setColumnWidth(4, 200)
-        header_view.setSectionResizeMode(5, QHeaderView.Interactive)
-        self.tree.setColumnWidth(5, 96)
         self.tree.setMinimumHeight(32)
         self.tree.setMaximumHeight(230)
         layout.addWidget(self.tree)
         self.set_batch(None)
+
+    def _notify_layout(self):
+        if self.on_layout_changed is None or self._notifying_layout:
+            return
+        self._notifying_layout = True
+        try:
+            self.on_layout_changed()
+        finally:
+            self._notifying_layout = False
+
+    def apply_column_layout(self, width=None):
+        if width is None:
+            width = self.tree.viewport().width()
+            if width <= 0:
+                width = self.width()
+        if width <= 0:
+            return False
+        compact = width < self.COMPACT_WIDTH_THRESHOLD
+        if compact == self._compact_columns:
+            return False
+        self._compact_columns = compact
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        widths = self.RESULT_COMPACT_WIDTHS if compact else self.RESULT_COLUMN_WIDTHS
+        for col, value in widths:
+            header.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.tree.setColumnWidth(col, value)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tree.doItemsLayout()
+        return True
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.apply_column_layout(event.size().width()):
+            self._notify_layout()
+
+    def _max_top_level_row_height(self):
+        self.tree.doItemsLayout()
+        metrics = QFontMetrics(self.tree.font())
+        row_height = max(1, metrics.lineSpacing())
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            rect = self.tree.visualItemRect(item)
+            hint = self.tree.sizeHintForIndex(self.tree.indexFromItem(item))
+            row_height = max(row_height, rect.height(), hint.height())
+            widget = self.tree.itemWidget(item, 5)
+            if widget is not None:
+                row_height = max(row_height, widget.sizeHint().height() + 4)
+        return int(row_height)
+
+    def tree_required_height(self):
+        """表头 + 可能需要的横向滚动条 + 至少一个完整结果行 + 控件内边距。"""
+        self.tree.doItemsLayout()
+        header = self.tree.header()
+        header_height = max(header.height(), header.sizeHint().height())
+        row_height = self._max_top_level_row_height()
+        margins = self.tree.contentsMargins()
+        chrome = margins.top() + margins.bottom()
+        if chrome <= 0:
+            chrome = self.tree.frameWidth() * 2
+        viewport_width = self.tree.viewport().width()
+        if viewport_width <= 0:
+            viewport_width = max(1, self.tree.width() - 2 * chrome)
+        fixed_width = sum(self.tree.columnWidth(col)
+                          for col in range(self.tree.columnCount()) if col != 3)
+        min_stretch = max(header.minimumSectionSize(), header.sectionSizeHint(3))
+        vscroll_width = self.tree.verticalScrollBar().sizeHint().width()
+        need_hscroll = (fixed_width + min_stretch) > max(1, viewport_width - vscroll_width)
+        hscroll_height = self.tree.horizontalScrollBar().sizeHint().height() if need_hscroll else 0
+        return int(header_height + row_height + hscroll_height + chrome)
+
+    def minimum_required_height(self):
+        tree_min = self.tree_required_height()
+        self.tree.setMinimumHeight(tree_min)
+        self.tree.setMaximumHeight(max(230, tree_min))
+        width = self.width()
+        if width <= 0:
+            width = 772
+        spacing = self.layout().spacing() if self.layout() is not None else 2
+        title_width = self.title_label.sizeHint().width()
+        summary_width = max(120, width - title_width - 8)
+        summary_height = (self.summary_label.heightForWidth(summary_width)
+                          if self.summary_label.hasHeightForWidth()
+                          else self.summary_label.sizeHint().height())
+        header_height = max(self.title_label.sizeHint().height(), summary_height)
+        button_width = self.retry_failed_button.sizeHint().width()
+        hint_width = max(120, width - button_width - 8)
+        hint_height = (self.retry_hint_label.heightForWidth(hint_width)
+                       if self.retry_hint_label.hasHeightForWidth()
+                       else self.retry_hint_label.sizeHint().height())
+        retry_height = max(self.retry_failed_button.sizeHint().height(), hint_height)
+        margins = self.layout().contentsMargins() if self.layout() is not None else None
+        top = margins.top() if margins is not None else 0
+        bottom = margins.bottom() if margins is not None else 0
+        return int(top + header_height + spacing + retry_height + spacing + tree_min + bottom)
 
     def _retry_failed_clicked(self):
         if self.on_retry_failed:
@@ -812,6 +911,7 @@ class SyncResultCenter(QWidget):
         self.retry_failed_button.setToolTip(tip)
         for button in self.item_buttons.values():
             button.setEnabled(retry_enabled)
+        self._notify_layout()
 
     def set_busy(self, busy):
         self.busy = bool(busy)
@@ -1116,10 +1216,11 @@ class Window(QMainWindow):
         self.table.viewport().installEventFilter(self)
         self.table.horizontalHeader().sectionResized.connect(self._on_catalog_section_resized)
         self.result_center = SyncResultCenter(
-            on_retry_failed=self.retry_failed_batches, on_retry_item=self.retry_failed_item)
+            on_retry_failed=self.retry_failed_batches, on_retry_item=self.retry_failed_item,
+            on_layout_changed=self._schedule_catalog_layout)
         self.details = QTextEdit()
         self.details.setReadOnly(True)
-        self.details.setMinimumHeight(18)
+        self.details.setMinimumHeight(24)
         self.details.setToolTip(
             "保存当前快照仅在本地提交；一键同步仅整合已提交内容与远端并推送，"
             "展开右侧可一键提交本地快照并同步。一键拉取只在本地提交快照和合并。")
@@ -1287,6 +1388,9 @@ class Window(QMainWindow):
         return self._catalog_chrome_height() + total
 
     def _update_catalog_minimums(self):
+        self.result_center.apply_column_layout()
+        result_min = self.result_center.minimum_required_height()
+        self.result_center.setMinimumHeight(result_min)
         self.table.setMinimumHeight(self._catalog_rows_height(self.CATALOG_MIN_ROWS))
         self.lower_panel.setMinimumHeight(self._lower_min_height())
 
@@ -1312,6 +1416,7 @@ class Window(QMainWindow):
         if available <= 0:
             return
         self._update_catalog_minimums()
+        result_min = self.result_center.minimumHeight()
         lower_min = self._lower_min_height()
         handle = max(6, self.catalog_splitter.handleWidth())
         min3 = self._catalog_rows_height(self.CATALOG_MIN_ROWS)
@@ -1336,7 +1441,8 @@ class Window(QMainWindow):
         sizes = self.catalog_splitter.sizes()
         children_total = max(sum(sizes), available - handle)
         lower_height = max(0, children_total - top)
-        self.result_center.setMaximumHeight(max(110, min(240, int(lower_height * 0.6))))
+        self.result_center.setMaximumHeight(
+            max(result_min, min(240, int(lower_height * 0.6))))
         bottom = max(0, children_total - top)
         self._applying_catalog_layout = True
         try:

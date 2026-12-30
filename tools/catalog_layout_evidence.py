@@ -99,6 +99,92 @@ def build_workspace(base: Path, *, worst_case=False):
     return root, long_repo
 
 
+def make_results_batch(root):
+    specs = (
+        ("失败仓库-门店库存盘点系统",
+         "远端拒绝推送：权限不足或分支保护，需要核对账号与分支",
+         "检查账号权限后重新预览并推送",
+         "git push 输出：rejected non-fast-forward\n请手工处理后再试",
+         app.STAGE_EXECUTE, True, False),
+        ("失败仓库-数据同步平台",
+         "预览阶段发现工作区存在未保存改动，无法生成合规快照",
+         "先保存快照或提交后再进行同步预览",
+         "变更文件列表：README.md、app.py；详情可展开查看",
+         app.STAGE_PREVIEW, False, True),
+        ("失败仓库-移动端发布",
+         "远端持续更新导致推送冲突，需要重新拉取核对",
+         "重新预览并确认后再推送，不会覆盖远端",
+         "远端分支已更新；历史提交与本地提交分叉",
+         app.STAGE_EXECUTE, True, False),
+    )
+    items = []
+    for index, (name, reason, suggestion, detail, stage, execution_failed, preview_failed) in enumerate(specs):
+        items.append(app.RepoResult(
+            path=root / f"result-failed-{index}", name=name, mode="push",
+            operation="预览并推送", stage=stage, category=app.RESULT_FAILED,
+            reason=reason, suggestion=suggestion, detail=detail,
+            preview_failed=preview_failed, execution_failed=execution_failed))
+    return app.BatchResult(operation="预览并推送", mode="push", status="completed",
+                           items=items, root=root)
+
+
+def result_tree_geometry(win):
+    center = win.result_center
+    tree = center.tree
+    tree.doItemsLayout()
+    viewport = tree.viewport()
+    rows = []
+    for index in range(tree.topLevelItemCount()):
+        item = tree.topLevelItem(index)
+        rect = tree.visualItemRect(item)
+        result = item.data(0, Qt.UserRole)
+        child = item.child(0)
+        widget = tree.itemWidget(item, 5)
+        button = None
+        if widget is not None:
+            point = widget.mapTo(viewport, widget.rect().topLeft())
+            button = {
+                "text": widget.text(),
+                "rect": [point.x(), point.y(), widget.width(), widget.height()],
+                "visible": widget.isVisible(),
+                "enabled": widget.isEnabled(),
+                "inside_viewport": (point.x() >= 0 and point.y() >= 0
+                                    and point.x() + widget.width() <= viewport.width()
+                                    and point.y() + widget.height() <= viewport.height()),
+            }
+        child_rect = None
+        if child is not None:
+            crect = tree.visualItemRect(child)
+            child_rect = [crect.x(), crect.y(), crect.width(), crect.height()]
+        rows.append({
+            "index": index,
+            "name": item.text(0),
+            "category": item.text(1),
+            "path": str(result.path) if result is not None else None,
+            "rect": [rect.x(), rect.y(), rect.width(), rect.height()],
+            "fully_visible": rect.top() >= 0 and rect.bottom() < viewport.height(),
+            "expanded": item.isExpanded(),
+            "child_rect": child_rect,
+            "retry_button": button,
+        })
+    return {
+        "height": tree.height(),
+        "minimum_height": tree.minimumHeight(),
+        "maximum_height": tree.maximumHeight(),
+        "header_height": tree.header().height(),
+        "viewport": [viewport.width(), viewport.height()],
+        "horizontal_scrollbar": [tree.horizontalScrollBar().isVisible(),
+                                 tree.horizontalScrollBar().height(),
+                                 tree.horizontalScrollBar().sizeHint().height()],
+        "vertical_scrollbar": [tree.verticalScrollBar().isVisible(),
+                               tree.verticalScrollBar().height()],
+        "column_widths": [tree.columnWidth(col) for col in range(tree.columnCount())],
+        "required_height": center.tree_required_height(),
+        "top_level_rows": rows,
+        "rows_fully_visible": sum(1 for row in rows if row["fully_visible"]),
+    }
+
+
 def visible_rows(table, gui):
     table.scrollToTop()
     gui.processEvents()
@@ -131,6 +217,8 @@ def main():
     parser.add_argument("--seed-legacy-value", default="")
     parser.add_argument("--worst-case", action="store_true",
                         help="使用 6 个连续超长中文路径的最坏数据集")
+    parser.add_argument("--with-results", action="store_true",
+                        help="注入真实失败结果批次，记录结果树首行/重试按钮/详情几何")
     args = parser.parse_args()
 
     gui = QApplication.instance() or QApplication([])
@@ -164,6 +252,11 @@ def main():
     for _ in range(40):
         gui.processEvents()
         time.sleep(.01)
+    if args.with_results:
+        win._publish_batch_result(make_results_batch(root))
+        for _ in range(40):
+            gui.processEvents()
+            time.sleep(.01)
     table = win.table
     rows = visible_rows(table, gui)
     image = win.grab()
@@ -197,6 +290,7 @@ def main():
         "catalog_bar_visible": win.catalog_bar.isVisible(),
         "result_center_geo": geometry(win.result_center, win),
         "result_tree_geo": geometry(win.result_center.tree, win),
+        "result_tree": result_tree_geometry(win),
         "details_geo": geometry(win.details, win),
         "buttons": {
             name: geometry(getattr(win, name), win)

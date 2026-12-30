@@ -3153,6 +3153,71 @@ class CatalogLayout(unittest.TestCase):
         self.assertGreater(win.result_center.height(), 0)
         self.assertGreaterEqual(win.details.height(), 18)
 
+    def assert_result_tree_shows_full_row(self, win):
+        tree = win.result_center.tree
+        tree.doItemsLayout()
+        self.assertGreaterEqual(tree.topLevelItemCount(), 1)
+        self.assertGreaterEqual(tree.viewport().height(), 1)
+        top_heights = []
+        for index in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(index)
+            rect = tree.visualItemRect(item)
+            self.assertGreater(rect.height(), 0)
+            top_heights.append(rect.height())
+        self.assertGreaterEqual(tree.viewport().height(), max(top_heights))
+        first = tree.topLevelItem(0)
+        first_rect = tree.visualItemRect(first)
+        self.assertGreaterEqual(first_rect.top(), 0)
+        self.assertLess(first_rect.bottom(), tree.viewport().height())
+        return tree
+
+    def assert_result_retry_row_usable(self, win, result_path):
+        tree = win.result_center.tree
+        target = None
+        for index in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(index)
+            result = item.data(0, Qt.UserRole)
+            if result is not None and result.path == result_path:
+                target = item
+                break
+        self.assertIsNotNone(target, result_path)
+        tree.scrollToItem(target)
+        self.settle(30)
+        viewport = tree.viewport()
+        rect = tree.visualItemRect(target)
+        self.assertGreaterEqual(rect.top(), 0)
+        self.assertLess(rect.bottom(), viewport.height())
+        button = tree.itemWidget(target, 5)
+        self.assertIsNotNone(button)
+        self.assertTrue(button.isVisible())
+        self.assertTrue(button.isEnabled())
+        point = button.mapTo(viewport, button.rect().topLeft())
+        self.assertGreaterEqual(point.x(), 0)
+        self.assertGreaterEqual(point.y(), 0)
+        self.assertLessEqual(point.x() + button.width(), viewport.width())
+        self.assertLessEqual(point.y() + button.height(), viewport.height())
+        calls = []
+        original = win.result_center.on_retry_item
+        win.result_center.on_retry_item = lambda path: calls.append(path)
+        try:
+            QTest.mouseClick(button, Qt.LeftButton)
+            self.settle(20)
+        finally:
+            win.result_center.on_retry_item = original
+        self.assertEqual(calls, [result_path])
+        child = target.child(0)
+        self.assertIsNotNone(child)
+        target.setExpanded(True)
+        self.settle(30)
+        self.assertTrue(target.isExpanded())
+        tree.scrollToItem(child)
+        self.settle(30)
+        child_rect = tree.visualItemRect(child)
+        self.assertGreater(child_rect.height(), 0)
+        self.assertGreaterEqual(child_rect.top(), 0)
+        self.assertLess(child_rect.top(), viewport.height())
+        self.assertTrue(child.text(0).startswith("详情："))
+
     def test_default_layout_visible_rows_controls_and_catalog_bar(self):
         win = self.w
         for width, height, minimum in ((1366, 768, 5), (1920, 1080, 5), (800, 600, 3)):
@@ -3193,6 +3258,59 @@ class CatalogLayout(unittest.TestCase):
             self.assertTrue(win.result_center.retry_failed_button.isVisible())
             self.assertTrue(win.result_center.retry_failed_button.isEnabled())
             self.assert_controls_usable(win)
+        win.resize(800, 600)
+        self.settle(120)
+        self.assert_result_tree_shows_full_row(win)
+        self.assert_result_retry_row_usable(win, items[0].path)
+        self.assertGreaterEqual(len(self.visible_rows(win.table)), 3)
+
+    def test_result_tree_first_row_and_retry_visible_at_800x600(self):
+        win = self.w
+        items = [
+            app.RepoResult(
+                path=win.root / "result-success", name="成功仓库-客户订单同步服务",
+                mode="push", operation="预览并推送", stage="执行阶段",
+                category=app.RESULT_SUCCESS, reason="本地与远端一致",
+                suggestion="无需操作", detail="执行成功", preview_failed=False,
+                execution_failed=False),
+            app.RepoResult(
+                path=win.root / "result-skip", name="跳过仓库-移动端发布",
+                mode="push", operation="预览并推送", stage="预览阶段",
+                category=app.RESULT_SKIPPED, reason="工作区存在未保存改动",
+                suggestion="先保存快照或提交后再同步", detail="跳过原因详情",
+                preview_failed=False, execution_failed=False),
+            app.RepoResult(
+                path=win.root / "result-conflict", name="冲突仓库-数据同步平台",
+                mode="push", operation="预览并推送", stage="执行阶段",
+                category=app.RESULT_CONFLICT, reason="合并冲突：文件 README.md 与远端冲突",
+                suggestion="在 VS Code 中打开并人工解决冲突后完成合并",
+                detail="冲突文件：README.md", preview_failed=False,
+                execution_failed=False),
+            app.RepoResult(
+                path=win.root / "result-failed", name="失败仓库-门店库存盘点系统",
+                mode="push", operation="预览并推送", stage="执行阶段",
+                category=app.RESULT_FAILED,
+                reason="远端拒绝推送：权限不足或分支保护，需要核对账号与分支",
+                suggestion="检查账号权限后重新预览并推送",
+                detail="git push 输出：rejected non-fast-forward\n请手工处理后再试",
+                preview_failed=False, execution_failed=True),
+        ]
+        win._publish_batch_result(app.BatchResult(
+            operation="预览并推送", mode="push", status="completed",
+            items=items, root=win.root))
+        win.resize(800, 600)
+        self.settle(150)
+        tree = self.assert_result_tree_shows_full_row(win)
+        self.assertFalse(tree.horizontalScrollBar().isVisible())
+        self.assertGreaterEqual(len(self.visible_rows(win.table)), 3)
+        self.assertFalse(win.table.horizontalScrollBar().isVisible())
+        self.assert_controls_usable(win)
+        self.assertTrue(win.result_center.retry_failed_button.isVisible())
+        self.assertTrue(win.result_center.retry_failed_button.isEnabled())
+        self.assert_result_retry_row_usable(win, win.root / "result-failed")
+        self.assertGreaterEqual(len(self.visible_rows(win.table)), 3)
+        self.assertGreaterEqual(win.details.viewport().height(),
+                                QFontMetrics(win.details.font()).lineSpacing())
 
     def test_splitter_drag_persist_reopen_and_clamp(self):
         win = self.w
@@ -3408,6 +3526,15 @@ class CatalogLayout(unittest.TestCase):
             self.assertFalse(table.horizontalScrollBar().isVisible(), (width, height))
             self.assertTrue(win.result_center.retry_failed_button.isVisible())
             self.assert_controls_usable(win)
+
+        win.resize(800, 600)
+        self.settle(120)
+        self.assert_result_tree_shows_full_row(win)
+        self.assert_result_retry_row_usable(win, failed.path)
+        self.assertGreaterEqual(len(self.visible_rows(win.table)), 3)
+        self.assert_controls_usable(win)
+        self.assertGreaterEqual(win.details.viewport().height(),
+                                QFontMetrics(win.details.font()).lineSpacing())
 
         folder = next(path for path in folder_paths if path in win.folders)
         folder_row = win.folders[folder]
