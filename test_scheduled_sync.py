@@ -280,6 +280,29 @@ class ModelAndTimeTests(unittest.TestCase):
         next_day = datetime(2026, 11, 2, 1, 30, tzinfo=tz, fold=0).timestamp()
         self.assertEqual(ss.next_daily_time(after_second, "01:30", local), next_day)
 
+    def test_local_time_pre_epoch_platform_error_fallback(self):
+        class WindowsEpochDatetime(datetime):
+            def timestamp(self):
+                if self.replace(tzinfo=None) < datetime(1970, 1, 2):
+                    raise OSError(22, "Invalid argument")
+                return super().timestamp()
+
+            @classmethod
+            def fromtimestamp(cls, timestamp, tz=None):
+                if timestamp < 0:
+                    raise OSError(22, "Invalid argument")
+                if tz is None:
+                    return super().fromtimestamp(timestamp)
+                return super().fromtimestamp(timestamp, tz)
+
+        with patch.object(ss, "datetime", WindowsEpochDatetime), \
+                patch.object(ss.time, "timezone", 0):
+            local = ss.LocalTime()
+            self.assertEqual(local.next_daily_timestamp(1000.0, "09:00"), 32400.0)
+            self.assertEqual(local.to_local_datetime(-3600.0), datetime(1969, 12, 31, 23, 0))
+            utc = ss.LocalTime(timezone.utc)
+            self.assertEqual(utc.next_daily_timestamp(1000.0, "09:00"), 32400.0)
+
 
 class EngineSchedulingTests(unittest.TestCase):
     def setUp(self):

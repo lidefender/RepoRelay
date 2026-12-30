@@ -65,7 +65,7 @@ class Local(unittest.TestCase):
 
     def test_inspect_fast_path_skips_git_and_falls_back_on_complex_config(self):
         p = self.a
-        # 使用不含反斜杠的远端地址，确保 Windows 与 macOS 均走快路径。
+        # 常规快路径覆盖 Windows 与 macOS；含转义反斜杠的本地路径见下一个测试。
         run(p, "remote", "set-url", "origin", "git@github.com:alice/fast.git")
         with patch("relay.run", wraps=run) as calls:
             unborn = inspect(p)
@@ -150,6 +150,29 @@ class Local(unittest.TestCase):
                 inspect(p)
         self.assertGreater(calls.call_count, 0)
         run(p, "config", "--unset", "remote.origin.pushurl")
+
+    def test_inspect_fast_path_decodes_windows_escaped_local_urls(self):
+        p = self.a
+        cfg = p / ".git" / "config"
+        original = cfg.read_text(encoding="utf-8")
+        self.addCleanup(cfg.write_text, original, encoding="utf-8")
+        url_line = next(line for line in original.splitlines()
+                        if line.strip().startswith("url = "))
+        for raw, expected in (
+            ('url = C:\\\\Users\\\\tester\\\\本地 仓库', "C:\\Users\\tester\\本地 仓库"),
+            ('url = "C:\\\\Users\\\\tester\\\\repo"', "C:\\Users\\tester\\repo"),
+        ):
+            with self.subTest(raw=raw):
+                cfg.write_text(original.replace(url_line, "\t" + raw), encoding="utf-8")
+                with patch("relay.run", wraps=run) as calls:
+                    repo = inspect(p)
+                self.assertEqual(calls.call_count, 0)
+                self.assertEqual(repo.url, expected)
+        # 未知转义仍保守回退原生 git，不会把无法解析的值交给快路径。
+        cfg.write_text(original.replace(
+            url_line, "\turl = C:\\Users\\bad\\x"), encoding="utf-8")
+        with self.assertRaisesRegex(Stop, "Git rev-parse 失败"):
+            inspect(p)
 
     def test_clean_preview_uses_live_remote_without_copying_index(self):
         self.pair()
@@ -451,7 +474,7 @@ class Local(unittest.TestCase):
             (self.b / "新忽略" / "inside.txt").write_text("ignored")
             (self.b / "build").mkdir()
             (self.b / "build" / "out.txt").write_text("build")
-            (self.b / ".git/info/exclude").write_text("新忽略/\n")
+            (self.b / ".git/info/exclude").write_text("新忽略/\n", encoding="utf-8")
             plan = preview(original, [])
             self.assertIn(("新忽略/", "Git 忽略"), plan.skipped)
             self.assertIn(("build/", "构建产物或压缩包"), plan.skipped)

@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import relay
@@ -678,6 +678,10 @@ class SystemClock:
         return time.time()
 
 
+_EPOCH_NAIVE = datetime(1970, 1, 1)
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 class LocalTime:
     """本地日历时间换算；默认系统本地时区，可注入 tzinfo 或假对象用于测试。"""
 
@@ -685,9 +689,25 @@ class LocalTime:
         self.tz = tz
 
     def to_local_datetime(self, timestamp):
-        if self.tz is not None:
-            return datetime.fromtimestamp(float(timestamp), self.tz)
-        return datetime.fromtimestamp(float(timestamp))
+        timestamp = float(timestamp)
+        try:
+            if self.tz is not None:
+                return datetime.fromtimestamp(timestamp, self.tz)
+            return datetime.fromtimestamp(timestamp)
+        except (OSError, OverflowError, ValueError):
+            # Windows 无法转换 1970 年前的负时间戳；回退用标准偏移近似，仅作为异常路径。
+            if self.tz is not None:
+                return (_EPOCH_UTC + timedelta(seconds=timestamp)).astimezone(self.tz)
+            return (_EPOCH_NAIVE + timedelta(seconds=timestamp)) - timedelta(seconds=time.timezone)
+
+    def _to_timestamp(self, value):
+        try:
+            return value.timestamp()
+        except (OSError, OverflowError, ValueError):
+            # Windows CRT 拒绝 1970 年前后的本地时间；标准偏移仅用于平台无法表示的范围。
+            if value.tzinfo is not None:
+                return (value.astimezone(timezone.utc) - _EPOCH_UTC).total_seconds()
+            return (value - _EPOCH_NAIVE).total_seconds() + time.timezone
 
     def _daily_candidates(self, day, hour, minute):
         def matches(timestamp):
@@ -698,11 +718,10 @@ class LocalTime:
         if self.tz is not None:
             c0 = datetime(day.year, day.month, day.day, hour, minute, tzinfo=self.tz, fold=0)
             c1 = datetime(day.year, day.month, day.day, hour, minute, tzinfo=self.tz, fold=1)
-            ts0, ts1 = c0.timestamp(), c1.timestamp()
         else:
-            n0 = datetime(day.year, day.month, day.day, hour, minute, fold=0)
-            n1 = datetime(day.year, day.month, day.day, hour, minute, fold=1)
-            ts0, ts1 = n0.timestamp(), n1.timestamp()
+            c0 = datetime(day.year, day.month, day.day, hour, minute, fold=0)
+            c1 = datetime(day.year, day.month, day.day, hour, minute, fold=1)
+        ts0, ts1 = self._to_timestamp(c0), self._to_timestamp(c1)
         match0, match1 = matches(ts0), matches(ts1)
         if match0 and match1 and ts0 != ts1:
             return sorted({ts0, ts1})

@@ -19,6 +19,7 @@ import app
 import catalog
 import relay
 from relay import run
+from test_helpers import remove_tree
 
 
 class ScanPerformance(unittest.TestCase):
@@ -121,7 +122,7 @@ class ScanPerformance(unittest.TestCase):
         child.rename(moved)
         self.compare(True)
         self.assertIn(moved, self.w.rows)
-        shutil.rmtree(moved)
+        remove_tree(moved)
         self.compare()
         self.assertNotIn(moved, self.w.scan_entries)
         linked = self.p / "linked"
@@ -257,6 +258,7 @@ class ScanPerformance(unittest.TestCase):
             env = os.environ.copy()
             env["QT_QPA_PLATFORM"] = "offscreen"
             env["HOME"] = home
+            env["USERPROFILE"] = home
             env.pop("GIT_CONFIG_COUNT", None)
             env.pop("GIT_CONFIG_PARAMETERS", None)
             proc = subprocess.run(

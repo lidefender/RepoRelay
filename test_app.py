@@ -1,5 +1,4 @@
 import os
-import shutil
 import tempfile
 import time
 import unittest
@@ -13,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 import app
 import rules
 from relay import run
+from test_helpers import remove_tree
 
 
 class Desktop(unittest.TestCase):
@@ -2744,8 +2744,8 @@ class Desktop(unittest.TestCase):
         self.wait()
         self.assertIn(bad2, self.w.ignored)
         self.assertNotIn(bad2, self.w.rows)
-        shutil.rmtree(bad1)
-        shutil.rmtree(bad3 / ".git")
+        remove_tree(bad1)
+        remove_tree(bad3 / ".git")
         for path, expected_reason, expected_suggestion in [
             (bad1, "不存在", "重新扫描"),
             (bad2, "已被忽略", "恢复显示"),

@@ -1,6 +1,5 @@
 """worktrees.py 单元测试：关联工作树扫描、空闲时间判定、截断保护与安全清理。"""
 import os
-import shutil
 import subprocess
 import tempfile
 import time
@@ -9,6 +8,7 @@ from pathlib import Path
 
 import worktrees
 from relay import Stop
+from test_helpers import remove_tree
 
 
 def init_repo(path: Path):
@@ -138,8 +138,8 @@ class WorktreeCleanupTests(unittest.TestCase):
         wt2 = self.base / "gone_2"
         git_cmd(self.repo, "worktree", "add", "-b", "b1", str(wt1))
         git_cmd(self.repo, "worktree", "add", "-b", "b2", str(wt2))
-        shutil.rmtree(wt1)
-        shutil.rmtree(wt2)
+        remove_tree(wt1)
+        remove_tree(wt2)
 
         entries, _ = worktrees.scan_worktrees([self.repo])
         by_name = {e.wt_path.name: e for e in entries}

@@ -664,15 +664,66 @@ def _global_config_has_rewrites():
     return False
 
 
+_GIT_CONFIG_ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "t": "\t", "b": "\b"}
+
+
+def _parse_git_value(raw):
+    """按 Git 配置值语法解码引号与转义；遇到未知转义或不安全值返回 None 交由原生 git。"""
+    text = raw.strip()
+    parts, spaces = [], []
+    quoted = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quoted:
+            if ch == '"':
+                quoted = False
+            elif ch == "\\":
+                i += 1
+                if i >= len(text) or text[i] not in _GIT_CONFIG_ESCAPES:
+                    return None
+                parts.append(_GIT_CONFIG_ESCAPES[text[i]])
+            else:
+                parts.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            parts.extend(spaces)
+            spaces = []
+            quoted = True
+        elif ch in "#;":
+            break
+        elif ch in " \t":
+            spaces.append(ch)
+        elif ch == "\\":
+            i += 1
+            if i >= len(text) or text[i] not in _GIT_CONFIG_ESCAPES:
+                return None
+            parts.extend(spaces)
+            spaces = []
+            parts.append(_GIT_CONFIG_ESCAPES[text[i]])
+        else:
+            parts.extend(spaces)
+            spaces = []
+            parts.append(ch)
+        i += 1
+    if quoted:
+        return None
+    value = "".join(parts)
+    if any(ord(c) < 0x20 for c in value):
+        return None
+    return value
+
+
 def _parse_git_config(text):
-    """解析常规 .git/config；遇到 include/insteadOf/转义/异常语法时返回 None 交由原生 git。"""
+    """解析常规 .git/config；支持 Git 引号与转义（含 Windows 路径），其他复杂语法返回 None 交由原生 git。"""
     parsed = {}
     current = None
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith(("#", ";")):
             continue
-        if line.endswith("\\"):
+        if (len(line) - len(line.rstrip("\\"))) % 2:
             return None
         if line.startswith("["):
             match = _HEADER_RE.match(line)
@@ -697,14 +748,8 @@ def _parse_git_config(text):
         if raw_val is None:
             val = "true"
         else:
-            val = raw_val.strip()
-            if "#" in val or ";" in val or "\\" in val:
-                return None
-            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-                val = val[1:-1]
-                if '"' in val:
-                    return None
-            elif '"' in val:
+            val = _parse_git_value(raw_val)
+            if val is None:
                 return None
         parsed[current].setdefault(key, []).append(val)
     return parsed
