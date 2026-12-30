@@ -589,12 +589,21 @@ def label(text, style="hint"):
 
 
 class PathWrapDelegate(QStyledItemDelegate):
-    """目录列：按列宽多行换行并返回自动行高，保留复选框与选中/禁用绘制。"""
+    """目录列：按列宽最多两行换行并省略，保留完整 tooltip/复制与复选框/选中/禁用绘制。
 
-    def __init__(self, parent=None, minimum_height=38, vertical_padding=8):
+    最多两行是为了在最坏连续超长中文路径组合下仍保证 800×600 显示 ≥3 行、
+    1366×768 显示 ≥5 行；第二行放不下时截断并加省略号，完整路径仍由
+    tooltip、右键“复制完整路径”与 Ctrl+C 提供。
+    """
+
+    MAX_LINES = 2
+
+    def __init__(self, parent=None, minimum_height=38, vertical_padding=6,
+                 max_lines=MAX_LINES):
         super().__init__(parent)
         self.minimum_height = minimum_height
         self.vertical_padding = vertical_padding
+        self.max_lines = max(1, int(max_lines))
 
     @staticmethod
     def _wrap_option():
@@ -615,8 +624,7 @@ class PathWrapDelegate(QStyledItemDelegate):
             rect = QRect(4, 0, max(1, width - 8), 100000)
         return rect
 
-    def _lines_height(self, text, font, width):
-        metrics = QFontMetrics(font)
+    def natural_lines(self, text, font, width):
         layout = QTextLayout(text, font)
         layout.setTextOption(self._wrap_option())
         layout.beginLayout()
@@ -628,6 +636,28 @@ class PathWrapDelegate(QStyledItemDelegate):
             line.setLineWidth(max(1, width))
             lines += 1
         layout.endLayout()
+        return max(1, lines)
+
+    def display_text(self, text, font, width):
+        """返回最多 max_lines 行的展示文本；超出时在末尾加省略号。"""
+        text = str(text or "")
+        if not text or self.natural_lines(text, font, width) <= self.max_lines:
+            return text
+        low, high = 0, len(text)
+        best = "…"
+        while low <= high:
+            mid = (low + high) // 2
+            candidate = text[:mid].rstrip() + "…"
+            if self.natural_lines(candidate, font, width) <= self.max_lines:
+                best = candidate
+                low = mid + 1
+            else:
+                high = mid - 1
+        return best
+
+    def _lines_height(self, text, font, width):
+        metrics = QFontMetrics(font)
+        lines = min(self.natural_lines(text, font, width), self.max_lines)
         return max(1, lines) * metrics.lineSpacing()
 
     def sizeHint(self, option, index):
@@ -649,7 +679,8 @@ class PathWrapDelegate(QStyledItemDelegate):
         rect = self._text_rect(option, index)
         rect.moveTop(option.rect.top())
         metrics = QFontMetrics(opt.font)
-        total = self._lines_height(text, opt.font, rect.width())
+        display = self.display_text(text, opt.font, rect.width())
+        total = self._lines_height(display, opt.font, rect.width())
         y = rect.top() + max(0, (option.rect.height() - total) // 2)
         if not (opt.state & QStyle.State_Enabled):
             color = opt.palette.color(QPalette.Disabled, QPalette.Text)
@@ -664,7 +695,7 @@ class PathWrapDelegate(QStyledItemDelegate):
         painter.setClipRect(option.rect)
         painter.setFont(opt.font)
         painter.setPen(QPen(color))
-        layout = QTextLayout(text, opt.font)
+        layout = QTextLayout(display, opt.font)
         layout.setTextOption(self._wrap_option())
         layout.beginLayout()
         while True:
@@ -1076,7 +1107,7 @@ class Window(QMainWindow):
         for col, width in self.COLUMN_WIDTHS:
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Interactive)
             self.table.setColumnWidth(col, width)
-        self._path_delegate = PathWrapDelegate(self.table, minimum_height=self.CATALOG_ROW_MIN)
+        self._path_delegate = PathWrapDelegate(self.table, minimum_height=self.CATALOG_ROW_MIN, vertical_padding=6)
         self.table.setItemDelegateForColumn(0, self._path_delegate)
         self.table.itemChanged.connect(self.count)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)

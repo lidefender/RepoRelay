@@ -3320,6 +3320,115 @@ class CatalogLayout(unittest.TestCase):
         self.assertIsNone(win._catalog_saved_layout)
         self.assertGreaterEqual(len(self.visible_rows(win.table)), 5)
 
+    def test_worst_case_long_paths_keep_minimum_visible_rows(self):
+        folders = (
+            "前端项目组-客户管理系统-新代版本-2026年度重构-移动端与桌面端联合交付验收归档资料完整目录-华东华东华南分公司",
+            "后端服务组-数据同步与对账平台-内部资料-跨区域多租户迁移演练与回归验证记录长期保存汇总目录-第一至第四季度",
+            "移动端应用组-安卓与苹果双端发布仓库-长期维护-应用商店审核合规材料与版本发布记录归档目录-全量历史版本",
+            "硬件驱动与固件升级工具-测试验证资料目录-产线烧录批量校准记录与现场问题跟踪文档完整汇总-含签名与校验记录",
+            "人工智能模型推理服务-本地部署与评测脚本集合-模型权重校验与性能对比实验报告长期归档目录-多硬件平台结果",
+            "文档归档-产品需求说明书与交付验收材料汇总-跨年度版本变更审批单与客户签字确认扫描件目录-最终归档版本",
+        )
+        case = self.base / "worst-case"
+        root = case / "代码工作区"
+        root.mkdir(parents=True)
+        run(root, "init", "-b", "main")
+        run(root, "config", "user.name", "测试")
+        run(root, "config", "user.email", "gui@example.invalid")
+        run(root, "remote", "add", "origin", "ssh://git@github.com/lidefender/code.git")
+        (root / "README.md").write_text("workspace", encoding="utf-8")
+        run(root, "add", "README.md")
+        run(root, "commit", "-m", "基础")
+        nested = (root / "业务线" /
+                  "门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-最终交付版")
+        nested.mkdir(parents=True)
+        (root / "业务线" / ".keep").write_text("x", encoding="utf-8")
+        run(root, "add", "业务线/.keep")
+        run(root, "commit", "-m", "业务线")
+        for repo in (nested, root / "客户订单同步服务-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档"):
+            repo.mkdir(parents=True, exist_ok=True)
+            run(repo, "init", "-b", "main")
+            run(repo, "config", "user.name", "测试")
+            run(repo, "config", "user.email", "gui@example.invalid")
+            (repo / "a.txt").write_text("a", encoding="utf-8")
+            run(repo, "add", "a.txt")
+            run(repo, "commit", "-m", "init")
+        folder_paths = []
+        for name in folders:
+            folder = root / name
+            folder.mkdir()
+            (folder / "占位.txt").write_text("x", encoding="utf-8")
+            folder_paths.append(folder)
+
+        win = self.make_window(1366, 768, ini=case / "ui.ini", initial=str(root))
+        table = win.table
+        metrics = QFontMetrics(table.font())
+        folder_rows = sorted(win.folders[path] for path in folder_paths if path in win.folders)
+        self.assertGreaterEqual(len(folder_rows), 6)
+        longest_run = current_run = 1
+        for previous, current in zip(folder_rows, folder_rows[1:]):
+            current_run = current_run + 1 if current == previous + 1 else 1
+            longest_run = max(longest_run, current_run)
+        self.assertGreaterEqual(longest_run, 4)
+        for row in folder_rows:
+            self.assertGreaterEqual(table.rowHeight(row), 2 * metrics.lineSpacing())
+            self.assertLessEqual(table.rowHeight(row), 2 * metrics.lineSpacing() + 8)
+        text = table.item(folder_rows[0], 0).text()
+        self.assertGreater(win._path_delegate.natural_lines(text, table.font(), 300), 2)
+
+        for width, height, minimum in ((1366, 768, 5), (1920, 1080, 5), (800, 600, 3)):
+            win.resize(width, height)
+            self.settle(120)
+            rows = self.visible_rows(table)
+            self.assertGreaterEqual(len(rows), minimum, (width, height, rows))
+            self.assertFalse(table.horizontalScrollBar().isVisible(), (width, height))
+            self.assert_controls_usable(win)
+
+        (root / "github-仓库地址.json").write_text(json.dumps({
+            "alice": {"repositories": {
+                "missing-one": "https://github.com/alice/missing-one",
+            }}
+        }, ensure_ascii=False), encoding="utf-8")
+        win.rescan()
+        self.wait_window(win)
+        self.assertTrue(win.catalog_bar.isVisible())
+        failed = app.RepoResult(
+            path=root / "失败仓库", name="很长名字的失败仓库", mode="push",
+            operation="预览并推送", stage=app.STAGE_EXECUTE, category=app.RESULT_FAILED,
+            reason="远端拒绝推送：权限不足或分支保护", suggestion="检查账号权限后重试",
+            detail="详细原因", preview_failed=False, execution_failed=True)
+        win._publish_batch_result(app.BatchResult(
+            operation="预览并推送", mode="push", status="completed", items=[failed], root=root))
+        self.settle(100)
+        for width, height, minimum in ((1366, 768, 5), (800, 600, 3)):
+            win.resize(width, height)
+            self.settle(120)
+            rows = self.visible_rows(table)
+            self.assertGreaterEqual(len(rows), minimum, (width, height, rows))
+            self.assertFalse(table.horizontalScrollBar().isVisible(), (width, height))
+            self.assertTrue(win.result_center.retry_failed_button.isVisible())
+            self.assert_controls_usable(win)
+
+        folder = next(path for path in folder_paths if path in win.folders)
+        folder_row = win.folders[folder]
+        self.assertEqual(table.item(folder_row, 0).toolTip(), str(folder))
+        shown = win._path_delegate.display_text(table.item(folder_row, 0).text(), table.font(), 120)
+        self.assertTrue(shown.endswith("…"))
+        self.assertLess(len(shown), len(folder.name))
+        menu = win._build_row_menu(folder_row)
+        actions = {action.text(): action for action in menu.actions() if action.text()}
+        self.assertTrue(actions["复制完整路径"].isEnabled())
+        self.gui.clipboard().clear()
+        actions["复制完整路径"].trigger()
+        self.assertEqual(self.gui.clipboard().text(), str(folder))
+        menu.deleteLater()
+        table.selectRow(folder_row)
+        table.setCurrentCell(folder_row, 0)
+        self.settle(20)
+        QTest.keyClick(table, Qt.Key_C, Qt.ControlModifier)
+        self.settle(20)
+        self.assertEqual(self.gui.clipboard().text(), str(folder))
+
     def test_multiline_chinese_paths_tooltip_and_full_copy(self):
         win = self.w
         win.resize(1366, 768)
@@ -3361,11 +3470,19 @@ class CatalogLayout(unittest.TestCase):
         self.settle(20)
         self.assertEqual(self.gui.clipboard().text(), "原文本")
 
+        delegate = win._path_delegate
+        long_text = table.item(long_row, 0).text()
+        shown = delegate.display_text(long_text, table.font(), 120)
+        self.assertTrue(shown.endswith("…"))
+        self.assertLess(len(shown), len(long_text))
+        self.assertLessEqual(delegate.natural_lines(shown, table.font(), 120), 2)
+
         header = table.horizontalHeader()
         header.setSectionResizeMode(0, app.QHeaderView.Interactive)
         table.setColumnWidth(0, 140)
         self.settle(100)
-        self.assertGreater(table.rowHeight(long_row), 42)
+        self.assertGreaterEqual(table.rowHeight(long_row), 2 * metrics.lineSpacing())
+        self.assertLessEqual(table.rowHeight(long_row), 2 * metrics.lineSpacing() + 8)
         header.setSectionResizeMode(0, app.QHeaderView.Stretch)
         header.setSectionResizeMode(4, app.QHeaderView.Stretch)
         self.settle(100)

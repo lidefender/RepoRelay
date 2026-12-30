@@ -18,8 +18,8 @@
   "table_rows": 12,
   "table_row_heights": [
     38,
-    42,
     38,
+    40,
     38,
     38,
     38,
@@ -49,30 +49,33 @@
     },
     {
       "row": 1,
-      "text": "业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
+      "text": "客户订单同步服务",
       "top": 38,
-      "height": 42
-    },
-    {
-      "row": 2,
-      "text": "本地数据归档工具",
-      "top": 80,
       "height": 38
     },
     {
+      "row": 2,
+      "text": "业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
+      "top": 76,
+      "height": 40
+    },
+    {
       "row": 3,
-      "text": "客户订单同步服务",
-      "top": 118,
+      "text": "本地数据归档工具",
+      "top": 116,
       "height": 38
     },
     {
       "row": 4,
       "text": "业务线",
-      "top": 156,
+      "top": 154,
       "height": 38
     }
   ],
-  "long_path_row_height": 42,
+  "long_path_row_height": 40,
+  "max_row_height": 40,
+  "long_path_tooltip": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmp2jllhuo3/代码工作区/业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
+  "worst_case": false,
   "splitter_geo": [
     14,
     219,
@@ -167,9 +170,9 @@
   ],
   "row_texts": [
     "根仓库  /",
+    "客户订单同步服务",
     "业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
     "本地数据归档工具",
-    "客户订单同步服务",
     "业务线",
     "人工智能模型推理服务-本地部署与评测脚本集合",
     "前端项目组-客户管理系统-新代版本-2026年度重构",
@@ -179,7 +182,7 @@
     "硬件驱动与固件升级工具-测试验证资料目录",
     "移动端应用组-安卓与苹果双端发布仓库-长期维护"
   ],
-  "long_repo": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmpkrlczt0p/代码工作区/业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
+  "long_repo": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmp2jllhuo3/代码工作区/业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
   "saved_layout": null,
   "catalog_layout_setting": null
 }

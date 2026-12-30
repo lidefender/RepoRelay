@@ -35,6 +35,16 @@ LONG_FOLDERS = (
     "文档归档-产品需求说明书与交付验收材料汇总",
 )
 
+# 最坏场景：6 个连续超长中文目录，在 1366 列宽下自然换行 3+ 行、800 列宽下 5+ 行。
+WORST_FOLDERS = (
+    "前端项目组-客户管理系统-新代版本-2026年度重构-移动端与桌面端联合交付验收归档资料完整目录-华东华东华南分公司",
+    "后端服务组-数据同步与对账平台-内部资料-跨区域多租户迁移演练与回归验证记录长期保存汇总目录-第一至第四季度",
+    "移动端应用组-安卓与苹果双端发布仓库-长期维护-应用商店审核合规材料与版本发布记录归档目录-全量历史版本",
+    "硬件驱动与固件升级工具-测试验证资料目录-产线烧录批量校准记录与现场问题跟踪文档完整汇总-含签名与校验记录",
+    "人工智能模型推理服务-本地部署与评测脚本集合-模型权重校验与性能对比实验报告长期归档目录-多硬件平台结果",
+    "文档归档-产品需求说明书与交付验收材料汇总-跨年度版本变更审批单与客户签字确认扫描件目录-最终归档版本",
+)
+
 
 def _init_repo(path, *, branch="main", file_name="a.txt"):
     run(path, "init", "-b", branch)
@@ -45,30 +55,47 @@ def _init_repo(path, *, branch="main", file_name="a.txt"):
     run(path, "commit", "-m", "init")
 
 
-def build_workspace(base: Path):
+def build_workspace(base: Path, *, worst_case=False):
     root = base / "代码工作区"
     root.mkdir(parents=True)
     run(root, "init", "-b", "main")
     run(root, "config", "user.name", "测试")
     run(root, "config", "user.email", "gui@example.invalid")
     run(root, "remote", "add", "origin", "ssh://git@github.com/lidefender/code.git")
-    (root / ".gitignore").write_text("/归档资料/\n", encoding="utf-8")
+    if not worst_case:
+        (root / ".gitignore").write_text("/归档资料/\n", encoding="utf-8")
     (root / "README.md").write_text("workspace", encoding="utf-8")
-    run(root, "add", "README.md", ".gitignore")
+    run(root, "add", "README.md", *([] if worst_case else [".gitignore"]))
     run(root, "commit", "-m", "基础")
-    for name in ("客户订单同步服务", "本地数据归档工具"):
-        path = root / name
-        path.mkdir()
-        _init_repo(path)
-    long_repo = root / "业务线" / "门店库存盘点系统-华东区域-2026年度升级迁移项目"
+    if not worst_case:
+        for name in ("客户订单同步服务", "本地数据归档工具"):
+            path = root / name
+            path.mkdir()
+            _init_repo(path)
+        long_repo = root / "业务线" / "门店库存盘点系统-华东区域-2026年度升级迁移项目"
+        long_repo.mkdir(parents=True)
+        _init_repo(long_repo, file_name="b.txt")
+        for name in LONG_FOLDERS:
+            folder = root / name
+            folder.mkdir()
+            (folder / "占位.txt").write_text("x", encoding="utf-8")
+        (root / "归档资料").mkdir()
+        (root / "归档资料" / "历史说明.txt").write_text("x", encoding="utf-8")
+        return root, long_repo
+    long_repo = (root / "业务线" /
+                 "门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-最终交付版")
     long_repo.mkdir(parents=True)
+    (root / "业务线" / ".keep").write_text("x", encoding="utf-8")
+    run(root, "add", "业务线/.keep")
+    run(root, "commit", "-m", "业务线")
     _init_repo(long_repo, file_name="b.txt")
-    for name in LONG_FOLDERS:
+    child_repo = root / "客户订单同步服务-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档"
+    child_repo.mkdir()
+    _init_repo(child_repo)
+    for name in WORST_FOLDERS:
         folder = root / name
         folder.mkdir()
         (folder / "占位.txt").write_text("x", encoding="utf-8")
-    (root / "归档资料").mkdir()
-    (root / "归档资料" / "历史说明.txt").write_text("x", encoding="utf-8")
     return root, long_repo
 
 
@@ -102,6 +129,8 @@ def main():
     parser.add_argument("--seed-layout", default="", help="预置 catalog_layout_v1 JSON")
     parser.add_argument("--seed-legacy-key", default="")
     parser.add_argument("--seed-legacy-value", default="")
+    parser.add_argument("--worst-case", action="store_true",
+                        help="使用 6 个连续超长中文路径的最坏数据集")
     args = parser.parse_args()
 
     gui = QApplication.instance() or QApplication([])
@@ -109,7 +138,7 @@ def main():
     gui.setStyleSheet(app.CSS)
     tmp = tempfile.TemporaryDirectory()
     base = Path(tmp.name).resolve()
-    root, long_repo = build_workspace(base)
+    root, long_repo = build_workspace(base, worst_case=args.worst_case)
     if args.with_catalog:
         (root / "github-仓库地址.json").write_text(json.dumps({
             "alice": {"repositories": {
@@ -157,6 +186,10 @@ def main():
         "visible_complete_rows": rows,
         "long_path_row_height": next((table.rowHeight(r) for r in range(table.rowCount())
                                       if "华东区域" in (table.item(r, 0).text() if table.item(r, 0) else "")), None),
+        "max_row_height": max((table.rowHeight(r) for r in range(table.rowCount())), default=None),
+        "long_path_tooltip": next((table.item(r, 0).toolTip() for r in range(table.rowCount())
+                                   if table.item(r, 0) and "华东区域" in table.item(r, 0).text()), None),
+        "worst_case": bool(args.worst_case),
         "splitter_geo": geometry(splitter, win) if splitter is not None else None,
         "splitter_sizes": splitter.sizes() if splitter is not None else None,
         "splitter_handle_width": splitter.handleWidth() if splitter is not None else None,
