@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import time
@@ -7,7 +8,9 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QPoint, QSettings, Qt, QTimer
+from PySide6.QtGui import QFontMetrics
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 import app
 import rules
@@ -1260,21 +1263,21 @@ class Desktop(unittest.TestCase):
         self.w.add_external_path(ext_plain)
         self.wait()
 
-        # 1) 仓库行右键菜单：打开文件管理器、VS Code、复制路径、重扫、忽略均可用
+        # 1) 仓库行右键菜单：打开文件管理器、VS Code、复制完整路径、重扫、忽略均可用
         repo_menu = self.w._build_row_menu(self.w.rows[self.p])
         actions = {a.text(): a for a in repo_menu.actions() if a.text()}
         fm_label = self.w._file_manager_label()
         self.assertIn(fm_label, actions)
         self.assertTrue(actions[fm_label].isEnabled())
         self.assertTrue(actions["在 VS Code 中打开"].isEnabled())
-        self.assertTrue(actions["复制路径"].isEnabled())
+        self.assertTrue(actions["复制完整路径"].isEnabled())
         self.assertIn("重新扫描此仓库", actions)
         with patch("app.open_in_file_manager") as mock_fm, patch("app.open_in_vscode") as mock_code:
             actions[fm_label].trigger()
             actions["在 VS Code 中打开"].trigger()
             mock_fm.assert_called_once_with(self.p)
             mock_code.assert_called_once_with(self.p)
-        actions["复制路径"].trigger()
+        actions["复制完整路径"].trigger()
         self.assertEqual(self.gui.clipboard().text(), str(self.p))
         repo_menu.deleteLater()
 
@@ -1291,7 +1294,7 @@ class Desktop(unittest.TestCase):
         mc_actions = {a.text(): a for a in mc_menu.actions() if a.text()}
         self.assertFalse(mc_actions[fm_label].isEnabled())
         self.assertFalse(mc_actions["在 VS Code 中打开"].isEnabled())
-        self.assertTrue(mc_actions["复制路径"].isEnabled())
+        self.assertTrue(mc_actions["复制完整路径"].isEnabled())
         self.assertIn("克隆此仓库…", mc_actions)
         mc_menu.deleteLater()
 
@@ -1300,7 +1303,7 @@ class Desktop(unittest.TestCase):
         me_actions = {a.text(): a for a in me_menu.actions() if a.text()}
         self.assertFalse(me_actions[fm_label].isEnabled())
         self.assertFalse(me_actions["在 VS Code 中打开"].isEnabled())
-        self.assertFalse(me_actions["复制路径"].isEnabled())
+        self.assertFalse(me_actions["复制完整路径"].isEnabled())
         self.assertIn("克隆此仓库…", me_actions)
         self.assertNotIn("忽略（本机隐藏）", me_actions)
         me_menu.deleteLater()
@@ -3026,3 +3029,374 @@ class Desktop(unittest.TestCase):
         self.assertEqual(run(push, "rev-parse", "HEAD"), push_head)
         self.assertEqual(run(push, "rev-list", "--count", "HEAD"), push_count)
         self.assertEqual(run(case2 / "推送 仓.git", "rev-parse", "main"), push_remote)
+
+
+class CatalogLayout(unittest.TestCase):
+    """目录显示区排版、分隔条记忆、旧布局恢复与多行路径复制测试。"""
+
+    LONG_FOLDERS = (
+        "前端项目组-客户管理系统-新代版本-2026年度重构",
+        "后端服务组-数据同步与对账平台-内部资料",
+        "移动端应用组-安卓与苹果双端发布仓库-长期维护",
+        "硬件驱动与固件升级工具-测试验证资料目录",
+        "人工智能模型推理服务-本地部署与评测脚本集合",
+        "文档归档-产品需求说明书与交付验收材料汇总",
+    )
+
+    def setUp(self):
+        self.gui = QApplication.instance() or QApplication([])
+        self.gui.setStyle("Fusion")
+        self.gui.setStyleSheet(app.CSS)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "代码工作区"
+        self.root.mkdir()
+        run(self.root, "init", "-b", "main")
+        run(self.root, "config", "user.name", "测试")
+        run(self.root, "config", "user.email", "gui@example.invalid")
+        run(self.root, "remote", "add", "origin", "ssh://git@github.com/lidefender/code.git")
+        (self.root / ".gitignore").write_text("/归档资料/\n", encoding="utf-8")
+        (self.root / "README.md").write_text("workspace", encoding="utf-8")
+        run(self.root, "add", "README.md", ".gitignore")
+        run(self.root, "commit", "-m", "基础")
+        for name in ("客户订单同步服务", "本地数据归档工具"):
+            repo = self.root / name
+            repo.mkdir()
+            run(repo, "init", "-b", "main")
+            run(repo, "config", "user.name", "测试")
+            run(repo, "config", "user.email", "gui@example.invalid")
+            (repo / "a.txt").write_text("a", encoding="utf-8")
+            run(repo, "add", "a.txt")
+            run(repo, "commit", "-m", "init")
+        self.long_repo = (self.root / "业务线" /
+                          "门店库存盘点系统-华东区域-2026年度升级迁移项目")
+        self.long_repo.mkdir(parents=True)
+        run(self.long_repo, "init", "-b", "main")
+        run(self.long_repo, "config", "user.name", "测试")
+        run(self.long_repo, "config", "user.email", "gui@example.invalid")
+        (self.long_repo / "b.txt").write_text("b", encoding="utf-8")
+        run(self.long_repo, "add", "b.txt")
+        run(self.long_repo, "commit", "-m", "init")
+        self.long_folders = []
+        for name in self.LONG_FOLDERS:
+            folder = self.root / name
+            folder.mkdir()
+            (folder / "占位.txt").write_text("x", encoding="utf-8")
+            self.long_folders.append(folder)
+        (self.root / "归档资料").mkdir()
+        (self.root / "归档资料" / "历史说明.txt").write_text("x", encoding="utf-8")
+        self.settings_path = self.base / "ui.ini"
+        self.w = self.make_window()
+
+    def settle(self, ms=60):
+        deadline = time.monotonic() + ms / 1000.0
+        while time.monotonic() < deadline:
+            self.gui.processEvents()
+            time.sleep(.005)
+
+    def wait_window(self, win):
+        deadline = time.monotonic() + 40
+        while win.worker is not None and time.monotonic() < deadline:
+            self.gui.processEvents()
+            time.sleep(.005)
+        self.assertIsNone(win.worker)
+        self.settle(120)
+
+    def make_window(self, width=1366, height=768, ini=None, initial=None):
+        settings = QSettings(str(ini or self.settings_path), QSettings.IniFormat)
+        if initial is None:
+            initial = str(self.root)
+        win = app.Window(initial, settings, plan_path=self.base / "scheduled.json",
+                         scheduled_tick_ms=0)
+        self.addCleanup(lambda: win.close() if win.isVisible() else None)
+        win.resize(width, height)
+        win.show()
+        self.wait_window(win)
+        return win
+
+    def visible_rows(self, table):
+        table.scrollToTop()
+        self.gui.processEvents()
+        height = table.viewport().height()
+        rows = []
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            if item is None:
+                continue
+            rect = table.visualItemRect(item)
+            if rect.top() >= 0 and rect.bottom() < height:
+                rows.append(row)
+        return rows
+
+    def assert_controls_usable(self, win):
+        names = ("snapshot_button", "edit_rules_button", "rules_button", "sync_button",
+                 "sync_menu_button", "ignored_button", "manage")
+        for name in names:
+            widget = getattr(win, name)
+            self.assertTrue(widget.isVisible(), name)
+            self.assertGreaterEqual(widget.height(), widget.sizeHint().height(), name)
+            point = widget.mapTo(win, widget.rect().topLeft())
+            self.assertGreaterEqual(point.x(), 0, name)
+            self.assertGreaterEqual(point.y(), 0, name)
+            self.assertLessEqual(point.x() + widget.width(), win.width(), name)
+            self.assertLessEqual(point.y() + widget.height(), win.height(), name)
+        for widget in win.controls.findChildren(QPushButton):
+            if not widget.isVisible():
+                continue
+            self.assertGreaterEqual(widget.height(), widget.sizeHint().height() - 1, widget.text())
+            point = widget.mapTo(win, widget.rect().topLeft())
+            self.assertGreaterEqual(point.x(), 0, widget.text())
+            self.assertGreaterEqual(point.y(), 0, widget.text())
+            self.assertLessEqual(point.x() + widget.width(), win.width(), widget.text())
+            self.assertLessEqual(point.y() + widget.height(), win.height(), widget.text())
+        self.assertGreater(win.result_center.height(), 0)
+        self.assertGreaterEqual(win.details.height(), 18)
+
+    def test_default_layout_visible_rows_controls_and_catalog_bar(self):
+        win = self.w
+        for width, height, minimum in ((1366, 768, 5), (1920, 1080, 5), (800, 600, 3)):
+            win.resize(width, height)
+            self.settle(100)
+            rows = self.visible_rows(win.table)
+            self.assertGreaterEqual(len(rows), minimum, (width, height, rows))
+            self.assertFalse(win.table.horizontalScrollBar().isVisible(), (width, height))
+            self.assertGreaterEqual(win.catalog_splitter.handleWidth(), 6)
+            self.assert_controls_usable(win)
+
+        (self.root / "github-仓库地址.json").write_text(json.dumps({
+            "alice": {"repositories": {
+                "missing-one": "https://github.com/alice/missing-one",
+                "missing-two": "https://github.com/alice/missing-two",
+            }}
+        }, ensure_ascii=False), encoding="utf-8")
+        win.rescan()
+        self.wait_window(win)
+        self.assertTrue(win.catalog_bar.isVisible())
+        items = []
+        for index in range(3):
+            items.append(app.RepoResult(
+                path=win.root / f"失败仓库{index}", name=f"很长名字的失败仓库{index}",
+                mode="push", operation="预览并推送", stage=app.STAGE_EXECUTE,
+                category=app.RESULT_FAILED,
+                reason="远端拒绝推送：权限不足或分支保护", suggestion="检查账号权限后重试",
+                detail="详细原因", preview_failed=False, execution_failed=True))
+        win._publish_batch_result(app.BatchResult(
+            operation="预览并推送", mode="push", status="completed", items=items, root=win.root))
+        self.settle(80)
+        for width, height, minimum in ((1366, 768, 5), (800, 600, 3)):
+            win.resize(width, height)
+            self.settle(100)
+            rows = self.visible_rows(win.table)
+            self.assertGreaterEqual(len(rows), minimum, (width, height, rows))
+            self.assertFalse(win.table.horizontalScrollBar().isVisible(), (width, height))
+            self.assertTrue(win.result_center.retry_failed_button.isVisible())
+            self.assertTrue(win.result_center.retry_failed_button.isEnabled())
+            self.assert_controls_usable(win)
+
+    def test_splitter_drag_persist_reopen_and_clamp(self):
+        win = self.w
+        win.resize(1366, 768)
+        self.settle(100)
+        splitter = win.catalog_splitter
+        before = splitter.sizes()
+        handle = splitter.handle(1)
+        start = handle.rect().center()
+        QTest.mousePress(handle, Qt.LeftButton, Qt.NoModifier, start)
+        QTest.mouseMove(handle, start + QPoint(0, 60), 40)
+        QTest.mouseRelease(handle, Qt.LeftButton, Qt.NoModifier, start + QPoint(0, 60))
+        self.settle(320)
+        after = splitter.sizes()
+        self.assertGreater(after[0], before[0] + 20)
+        raw = QSettings(str(self.settings_path), QSettings.IniFormat).value("catalog_layout_v1")
+        self.assertIsNotNone(raw)
+        saved = json.loads(raw)
+        self.assertLessEqual(abs(saved["catalog_height"] - after[0]), 2)
+        win.settings.setValue("key", "保持设置")
+        win.settings.setValue("ignored_v1/自定义", "[\"/tmp/工具\"]")
+        win.settings.sync()
+        win.close()
+        self.settle(50)
+
+        reopened = self.make_window(1366, 768)
+        self.assertLessEqual(abs(reopened.catalog_splitter.sizes()[0] - after[0]), 2)
+        self.assertEqual(reopened.settings.value("key"), "保持设置")
+        self.assertEqual(reopened.settings.value("ignored_v1/自定义"), "[\"/tmp/工具\"]")
+        reopened.resize(1920, 1080)
+        self.settle(120)
+        self.assertLessEqual(abs(reopened.catalog_splitter.sizes()[0] - saved["catalog_height"]), 2)
+        reopened.resize(800, 600)
+        self.settle(120)
+        self.assertGreaterEqual(len(self.visible_rows(reopened.table)), 3)
+        self.assertGreaterEqual(reopened.lower_panel.height(), reopened.lower_panel.minimumHeight())
+        reopened.resize(1366, 768)
+        self.settle(120)
+        self.assertLessEqual(abs(reopened.catalog_splitter.sizes()[0] - saved["catalog_height"]), 2)
+
+        target = min(220, reopened.catalog_splitter.height() // 2)
+        sizes = reopened.catalog_splitter.sizes()
+        reopened.catalog_splitter.setSizes([target, max(1, sum(sizes) - target)])
+        reopened._on_catalog_splitter_moved(0, 1)
+        self.settle(320)
+        shrunk = reopened.catalog_splitter.sizes()[0]
+        reopened.close()
+        self.settle(50)
+        again = self.make_window(1366, 768)
+        self.assertLessEqual(abs(again.catalog_splitter.sizes()[0] - shrunk), 4)
+
+    def test_old_tiny_saved_layout_auto_recovers_default(self):
+        one_row = json.dumps({"version": 1, "catalog_height": 60,
+                              "row_height": 38, "dpi_scale": 1.0})
+        cases = [
+            ("invalid_json", {"catalog_layout_v1": "{not json"}),
+            ("zero", {"catalog_layout_v1": json.dumps(
+                {"version": 1, "catalog_height": 0, "row_height": 38, "dpi_scale": 1.0})}),
+            ("negative", {"catalog_layout_v1": json.dumps(
+                {"version": 1, "catalog_height": -80, "row_height": 38, "dpi_scale": 1.0})}),
+            ("bool", {"catalog_layout_v1": json.dumps(
+                {"version": 1, "catalog_height": True, "row_height": 38, "dpi_scale": 1.0})}),
+            ("huge", {"catalog_layout_v1": json.dumps(
+                {"version": 1, "catalog_height": 100000, "row_height": 38, "dpi_scale": 1.0})}),
+            ("missing_fields", {"catalog_layout_v1": json.dumps(
+                {"version": 1, "catalog_height": 300, "dpi_scale": 1.0})}),
+            ("row_height_zero", {"catalog_layout_v1": json.dumps(
+                {"version": 1, "catalog_height": 300, "row_height": 0, "dpi_scale": 1.0})}),
+            ("one_row_new", {"catalog_layout_v1": one_row}),
+            ("legacy_one", {"catalog_height": "1"}),
+            ("legacy_negative", {"catalog_height": "-20"}),
+            ("legacy_bad", {"catalog_height": "bad"}),
+            ("legacy_list", {"catalog_height": "[1, 100]"}),
+            ("old_dpi_small", {"catalog_layout_v1": json.dumps(
+                {"catalog_height": 300, "dpi_scale": 2.0})}),
+        ]
+        for name, values in cases:
+            ini = self.base / f"case-{name}.ini"
+            settings = QSettings(str(ini), QSettings.IniFormat)
+            settings.setValue("root", str(self.root))
+            settings.setValue("key", "保留密钥")
+            for key, value in values.items():
+                settings.setValue(key, value)
+            settings.sync()
+            win = self.make_window(1366, 768, ini=ini, initial="")
+            self.assertIsNone(win._catalog_saved_layout, name)
+            self.assertGreaterEqual(len(self.visible_rows(win.table)), 5, name)
+            win.close()
+            self.settle(30)
+            after = QSettings(str(ini), QSettings.IniFormat)
+            self.assertEqual(after.value("root"), str(self.root), name)
+            self.assertEqual(after.value("key"), "保留密钥", name)
+
+        self.assertIsNotNone(self.w._parse_saved_catalog_layout(
+            json.dumps({"version": 1, "catalog_height": 300,
+                        "row_height": 38, "dpi_scale": 1.0})))
+        for raw in ("NaN", "[]", "{}", '{"version":1,"catalog_height":NaN,'
+                    '"row_height":38,"dpi_scale":1.0}', None, 123, True):
+            self.assertIsNone(self.w._parse_saved_catalog_layout(raw))
+
+    def test_saved_layout_scales_with_row_height_and_dpi(self):
+        scaled = self.base / "scaled.ini"
+        settings = QSettings(str(scaled), QSettings.IniFormat)
+        settings.setValue("root", str(self.root))
+        settings.setValue("catalog_layout_v1", json.dumps({
+            "version": 1, "catalog_height": 150, "row_height": 19, "dpi_scale": 1.0}))
+        settings.sync()
+        win = self.make_window(1366, 768, ini=scaled, initial="")
+        self.assertGreaterEqual(win.catalog_splitter.sizes()[0], 290)
+        self.assertGreaterEqual(len(self.visible_rows(win.table)), 5)
+        win.resize(800, 600)
+        self.settle(120)
+        self.assertGreaterEqual(len(self.visible_rows(win.table)), 3)
+        self.assertGreaterEqual(win.lower_panel.height(), win.lower_panel.minimumHeight())
+        win.close()
+        self.settle(30)
+
+        tiny_dpi = self.base / "tiny-dpi.ini"
+        settings = QSettings(str(tiny_dpi), QSettings.IniFormat)
+        settings.setValue("root", str(self.root))
+        settings.setValue("catalog_layout_v1", json.dumps({
+            "version": 1, "catalog_height": 150, "row_height": 76, "dpi_scale": 2.0}))
+        settings.sync()
+        win = self.make_window(1366, 768, ini=tiny_dpi, initial="")
+        self.assertIsNone(win._catalog_saved_layout)
+        self.assertGreaterEqual(len(self.visible_rows(win.table)), 5)
+
+    def test_multiline_chinese_paths_tooltip_and_full_copy(self):
+        win = self.w
+        win.resize(1366, 768)
+        self.settle(100)
+        table = win.table
+        long_row = next(row for row in range(table.rowCount())
+                        if self.long_repo.name in table.item(row, 0).text())
+        self.assertGreater(table.rowHeight(long_row), 38)
+        metrics = QFontMetrics(table.font())
+        self.assertGreaterEqual(table.rowHeight(long_row), 2 * metrics.lineSpacing())
+        self.assertEqual(table.item(long_row, 0).text(), "业务线/" + self.long_repo.name)
+        self.assertEqual(table.item(long_row, 0).toolTip(), str(self.long_repo))
+        self.assertEqual(table.item(win.rows[win.root], 0).toolTip(), str(win.root))
+        folder = next(path for path in self.long_folders if path in win.folders)
+        self.assertEqual(table.item(win.folders[folder], 0).toolTip(), str(folder))
+
+        for row, path in ((long_row, self.long_repo),
+                          (win.rows[win.root], win.root),
+                          (win.folders[folder], folder)):
+            menu = win._build_row_menu(row)
+            actions = {action.text(): action for action in menu.actions() if action.text()}
+            self.assertTrue(actions["复制完整路径"].isEnabled())
+            self.gui.clipboard().clear()
+            actions["复制完整路径"].trigger()
+            self.assertEqual(self.gui.clipboard().text(), str(path))
+            menu.deleteLater()
+
+        table.selectRow(long_row)
+        table.setCurrentCell(long_row, 0)
+        self.settle(20)
+        QTest.keyClick(table, Qt.Key_C, Qt.ControlModifier)
+        self.settle(20)
+        self.assertEqual(self.gui.clipboard().text(), str(self.long_repo))
+
+        win.key.setText("原文本")
+        win.key.selectAll()
+        self.settle(20)
+        QTest.keyClick(win.key, Qt.Key_C, Qt.ControlModifier)
+        self.settle(20)
+        self.assertEqual(self.gui.clipboard().text(), "原文本")
+
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, app.QHeaderView.Interactive)
+        table.setColumnWidth(0, 140)
+        self.settle(100)
+        self.assertGreater(table.rowHeight(long_row), 42)
+        header.setSectionResizeMode(0, app.QHeaderView.Stretch)
+        header.setSectionResizeMode(4, app.QHeaderView.Stretch)
+        self.settle(100)
+
+        (self.root / "github-仓库地址.json").write_text(json.dumps({
+            "alice": {
+                "repositories": {"missing_child": "https://github.com/alice/missing_child",
+                                 "missing_ext": "https://github.com/alice/missing_ext"},
+                "locations": {"missing_ext": "external"},
+            }
+        }), encoding="utf-8")
+        win.rescan()
+        self.wait_window(win)
+        child_path = self.root / "missing_child"
+        child_menu = win._build_row_menu(win.catalog_rows[child_path])
+        child_actions = {action.text(): action for action in child_menu.actions() if action.text()}
+        self.assertTrue(child_actions["复制完整路径"].isEnabled())
+        self.gui.clipboard().clear()
+        child_actions["复制完整路径"].trigger()
+        self.assertEqual(self.gui.clipboard().text(), str(child_path))
+        child_menu.deleteLater()
+        missing_entry = next(key for key in win.catalog_rows if not isinstance(key, Path))
+        entry_menu = win._build_row_menu(win.catalog_rows[missing_entry])
+        entry_actions = {action.text(): action for action in entry_menu.actions() if action.text()}
+        self.assertFalse(entry_actions["复制完整路径"].isEnabled())
+        entry_menu.deleteLater()
+
+        root_item = table.item(win.rows[win.root], 0)
+        before_state = root_item.checkState()
+        rect = table.visualItemRect(root_item)
+        QTest.mouseClick(table.viewport(), Qt.LeftButton, Qt.NoModifier,
+                         QPoint(rect.left() + 10, rect.center().y()))
+        self.settle(30)
+        self.assertNotEqual(root_item.checkState(), before_state)
