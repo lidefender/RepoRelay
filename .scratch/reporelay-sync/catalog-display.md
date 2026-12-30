@@ -216,3 +216,17 @@
   - 测试修复：不改宿主 DPI（避免 patch Qt Window 类方法引发 PySide 崩溃），改用确定性旧极小数据 `catalog_height=60, dpi_scale=2.0`（宿主 DPR 1x→30、2x→60，均远小于实际 `win._catalog_rows_height(3)` 约 148–152），并在用例中按窗口实际最小 3 行高度断言 1x/2x 宿主 DPR 下均属旧极小；其余旧键/损坏/0/负/NaN/超大/缺字段/`row_height=0`/1 行新高度保留，均恢复默认 ≥5 行并保留 root/key 设置。
   - 审计：`CatalogLayout` 其余断言已无写死 38/固定平台行高；`test_saved_layout_scales_with_row_height_and_dpi` 使用产品基准行高 38 与 row_height 比例，Windows 语义一致。
 - 验证：`py_compile *.py tools/scan_bench.py tools/catalog_layout_evidence.py`、`git -c core.whitespace=cr-at-eol diff --check` 通过；macOS 全量离屏 unittest 295 项中 294 通过、1 项 Windows 原地替换脚本实测跳过，419.562 秒，OK、无 QThread 告警（0.24/0.25/0.26 回归通过；`CatalogLayout` 7 项通过；`test_push_rejection_retries_and_same_device_conflict` 本次通过）。桌面显示与证据几何不变（macOS 复核 after-1366/800/results 仅扫描顺序导致的同行高重排与临时路径差异，布局数值一致），既有 `evidence/catalog-layout/` 保留。实际 Windows 非发布 CI 复跑待协调者用 `publish_release=false` 触发验证；未改 README/docs 开发状态、同步逻辑、version.py 或工作流。
+
+### 8.8 横向滚动时目录文本单元格水平偏移修复（PR #15 P2 审查 r5096042934，2026-12-30）
+
+- 复现（修改前代码 head `02a6326`）：`PathWrapDelegate.paint` 中 `_text_rect()` 返回以 x=0 为基准的局部矩形，仅执行 `rect.moveTop(option.rect.top())`；单元格背景/复选框由 `QStyle.CE_ItemViewItem` 按 `option.rect` 正确绘制，但 `QTextLayout` 行位置使用局部 `rect.left()`，在 viewport 坐标中绘制。以 QTableWidget + `PathWrapDelegate` 真实渲染到 QImage 复现（260px 目录列、长中文多行路径、勾选框）：
+  - 单元格矩形 `(0,5,260,44)`：文字/复选框前景暗像素包围盒 x=[7,253]、776 px；
+  - 单元格矩形 `(200,5,260,44)`（模拟向右滚动后的可见单元偏移）：错误渲染的包围盒 x=[200,253]、仅 172 px（文字停留在局部 x 位置，只剩被 clipRect 截出的右端碎片；正确应整体右移 +200 至 [207,453]）；
+  - 单元格矩形 `(-60,5,260,44)`（模拟横向滚动后左移的单元格）：错误包围盒 x=[25,199]、605 px（文字偏右 60px）。
+  - 主表实际拉宽列出现横向滚动条（如列 1 拉宽至 1600px、ScrollPerPixel max≈1480）并滚动后，单元格 visualRect 左移而路径文字不随单元格左移，显示错误片段。
+- 修复：`PathWrapDelegate.paint` 在保留 `_text_rect()`/`sizeHint`/换行/行高计算使用局部坐标的前提下，绘制矩形改为 `QRect(option.rect.left() + local_rect.left(), option.rect.top(), local_rect.width(), local_rect.height())`，文本行位置直接使用 viewport 坐标（即同时应用 `option.rect.left()` 与 `option.rect.top()`）；`clipRect(option.rect)`、背景/复选框/焦点（`style.drawControl`）、文本色（启用/选中/禁用/`ForegroundRole`）、省略号与最多 2 行文本共享同一偏移后的绘制矩形，无横向滚动（`option.rect.left()==0` 或首列左界 0）时显示与修改前完全一致。
+- 修复后验证（同渲染条件）：单元格偏移 +200 的暗像素包围盒变为 [207,453]（776 px，与基础包围盒 [7,253] 精确相差 +200）；`option.rect.left=-60` 包围盒 [0,193]、628 px（正确随单元格左移并被 viewport 左界裁剪）；启用/选中/禁用/悬停/焦点五种状态在正整数偏移（180px）与负偏移（-60px）下，将单元格裁剪区域按偏移平移后与原渲染逐像素比较，容差仅 24/255（消除样式抗锯齿 1–2 级差异），差异均为 0。独立 QTableWidget（ScrollPerPixel，列宽 280/900/300，视口 490）横向滚动条可见、max=990，滚动 0→60 时 visualRect.x 0→-60、可见目录单元格按 -60 平移后像素差异为 0，且滚动到中间（495）与最大（990）值正确。真实 `Window` 主表在 1366×768 将列 1 拉宽后横向滚动条可见、`ScrollPerPixel` 下滚动条中间/最大定位正确、长路径 tooltip 保持完整，随后恢复列宽/滚动模式。
+- 测试：`test_app.CatalogLayout.test_path_delegate_paint_applies_horizontal_cell_offset_and_hscroll` 覆盖上述 QImage 逐像素偏移（5 种状态、正/负偏移、`sizeHint` 不受偏移影响）、独立 QTableWidget 真实横向滚动像素平移、真实 Window 主表拉宽列横向滚动场景；不依赖绝对字体像素位置或 antialias 精确相等，Windows/macOS 稳健；原有 8 项 `CatalogLayout` 中其余 7 项（正常无滚动、2 行省略/复制、结果树、拖动记忆、旧布局恢复、DPI 缩放、最坏路径）全部保持通过。
+- 证据：修复只改变单元格左偏移非零时（横向滚动）的文本坐标，正常宽度显示不变；复核 `after-1366x768` 几何/像素相关 JSON 字段全部一致，既有 `evidence/catalog-layout/` 与 `/tmp/reporelay-catalog-layout-evidence/` 保持未改。
+
+- 回归：`~/.venvs/reporelay/bin/python -m py_compile *.py tools/scan_bench.py tools/catalog_layout_evidence.py` 与 `git -c core.whitespace=cr-at-eol diff --check` 通过；macOS 全量离屏 unittest 296 项（基线 288 + `CatalogLayout` 8 项）中 295 项通过、1 项 Windows 原地替换脚本实测跳过，434.182 秒，OK、无 QThread 告警（0.24/0.25/0.26 回归通过；`CatalogLayout` 8 项通过）。未改同步逻辑/`version.py`/工作流/README/docs 开发状态；证据与 `/tmp/reporelay-catalog-layout-evidence/` 未改；Windows 非发布 CI 复跑与 DSH 盲验待协调者。

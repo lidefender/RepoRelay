@@ -686,8 +686,11 @@ class PathWrapDelegate(QStyledItemDelegate):
         style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
         if not text:
             return
-        rect = self._text_rect(option, index)
-        rect.moveTop(option.rect.top())
+        # _text_rect 返回局部坐标用于尺寸/换行计算；绘制时需同时应用单元格
+        # 左上角偏移（含横向滚动产生的负 left），否则滚动后文本停留在 viewport 原位。
+        local_rect = self._text_rect(option, index)
+        rect = QRect(option.rect.left() + local_rect.left(), option.rect.top(),
+                     local_rect.width(), local_rect.height())
         metrics = QFontMetrics(opt.font)
         display = self.display_text(text, opt.font, rect.width())
         total = self._lines_height(display, opt.font, rect.width())

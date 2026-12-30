@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QSettings, Qt, QTimer
+from PySide6.QtCore import QPoint, QRect, QSettings, Qt, QTimer
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QPushButton
@@ -3361,6 +3361,152 @@ class CatalogLayout(unittest.TestCase):
         self.settle(50)
         again = self.make_window(1366, 768)
         self.assertLessEqual(abs(again.catalog_splitter.sizes()[0] - shrunk), 4)
+
+    def test_path_delegate_paint_applies_horizontal_cell_offset_and_hscroll(self):
+        from PySide6.QtGui import QColor, QImage, QPainter
+        from PySide6.QtWidgets import (QAbstractItemView, QStyle, QStyleOptionViewItem,
+                                       QTableWidget, QTableWidgetItem)
+        long_text = "业务线/" + self.long_repo.name
+
+        def differs(first, second):
+            return (abs(((first >> 16) & 0xFF) - ((second >> 16) & 0xFF)) > 24
+                    or abs(((first >> 8) & 0xFF) - ((second >> 8) & 0xFF)) > 24
+                    or abs((first & 0xFF) - (second & 0xFF)) > 24)
+
+        def render_cell(delegate, table, index, rect, state):
+            image = QImage(560, 120, QImage.Format_RGB32)
+            image.fill(QColor(255, 255, 255))
+            painter = QPainter(image)
+            option = QStyleOptionViewItem()
+            option.rect = rect
+            option.state = state
+            option.font = table.font()
+            option.palette = table.palette()
+            option.widget = table
+            delegate.paint(painter, option, index)
+            painter.end()
+            return image
+
+        table = QTableWidget(1, 1)
+        self.addCleanup(table.close)
+        table.setShowGrid(False)
+        table.setSelectionMode(QAbstractItemView.NoSelection)
+        table.horizontalHeader().hide()
+        table.verticalHeader().hide()
+        table.horizontalHeader().setSectionResizeMode(0, app.QHeaderView.Interactive)
+        table.setColumnWidth(0, 280)
+        item = QTableWidgetItem(long_text)
+        item.setCheckState(Qt.Checked)
+        table.setItem(0, 0, item)
+        delegate = app.PathWrapDelegate(table, minimum_height=38, vertical_padding=6)
+        table.setItemDelegateForColumn(0, delegate)
+        table.resize(360, 110)
+        table.show()
+        self.settle(60)
+        index = table.model().index(0, 0)
+        width, height, offset = 280, 44, 180
+        option0 = QStyleOptionViewItem()
+        option0.rect = QRect(0, 5, width, height)
+        option0.font = table.font()
+        option0.widget = table
+        option1 = QStyleOptionViewItem(option0)
+        option1.rect = QRect(offset, 5, width, height)
+        self.assertEqual(delegate.sizeHint(option1, index), delegate.sizeHint(option0, index))
+        states = (
+            ("enabled", QStyle.State_Enabled),
+            ("selected", QStyle.State_Enabled | QStyle.State_Selected),
+            ("disabled", QStyle.State_None),
+            ("hover", QStyle.State_Enabled | QStyle.State_MouseOver),
+            ("focus", QStyle.State_Enabled | QStyle.State_HasFocus),
+        )
+        for name, state in states:
+            base = render_cell(delegate, table, index, QRect(0, 5, width, height), state)
+            shifted = render_cell(delegate, table, index, QRect(offset, 5, width, height), state)
+            diff = sum(1 for y in range(5, 5 + height) for x in range(width)
+                       if differs(base.pixel(x, y), shifted.pixel(x + offset, y)))
+            self.assertEqual(diff, 0, name)
+            scrolled = render_cell(delegate, table, index, QRect(-60, 5, width, height), state)
+            diff = sum(1 for y in range(5, 5 + height) for x in range(width - 60)
+                       if differs(base.pixel(x + 60, y), scrolled.pixel(x, y)))
+            self.assertEqual(diff, 0, name)
+        table.close()
+
+        scroll_table = QTableWidget(1, 3)
+        self.addCleanup(scroll_table.close)
+        scroll_table.setShowGrid(False)
+        scroll_table.setSelectionMode(QAbstractItemView.NoSelection)
+        scroll_table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        scroll_table.horizontalHeader().hide()
+        scroll_table.verticalHeader().hide()
+        for column, column_width in ((0, 280), (1, 900), (2, 300)):
+            scroll_table.horizontalHeader().setSectionResizeMode(
+                column, app.QHeaderView.Interactive)
+            scroll_table.setColumnWidth(column, column_width)
+        scroll_item = QTableWidgetItem(long_text)
+        scroll_item.setCheckState(Qt.Checked)
+        scroll_table.setItem(0, 0, scroll_item)
+        scroll_table.setItem(0, 1, QTableWidgetItem("分支 / 操作"))
+        scroll_table.setItem(0, 2, QTableWidgetItem("其他"))
+        scroll_table.setItemDelegateForColumn(
+            0, app.PathWrapDelegate(scroll_table, minimum_height=38, vertical_padding=6))
+        scroll_table.setRowHeight(0, 40)
+        scroll_table.resize(500, 120)
+        scroll_table.show()
+        self.settle(60)
+        scrollbar = scroll_table.horizontalScrollBar()
+        self.assertTrue(scrollbar.isVisible())
+        self.assertGreater(scrollbar.maximum(), 0)
+        scrollbar.setValue(0)
+        self.settle(30)
+        base_image = scroll_table.viewport().grab().toImage()
+        base_rect = scroll_table.visualRect(scroll_table.model().index(0, 0))
+        scrollbar.setValue(60)
+        self.settle(30)
+        scrolled_image = scroll_table.viewport().grab().toImage()
+        scrolled_rect = scroll_table.visualRect(scroll_table.model().index(0, 0))
+        self.assertEqual(scrolled_rect.x(), base_rect.x() - 60)
+        visible_width = min(scrolled_rect.x() + scrolled_rect.width(),
+                            scrolled_image.width(), base_rect.width() - 60)
+        self.assertGreater(visible_width, 0)
+        row_height = min(base_rect.height(), scrolled_image.height())
+        diff = sum(1 for y in range(row_height) for x in range(visible_width)
+                   if differs(base_image.pixel(base_rect.x() + 60 + x, y),
+                              scrolled_image.pixel(x, y)))
+        self.assertEqual(diff, 0)
+        scrollbar.setValue(scrollbar.maximum() // 2)
+        self.settle(20)
+        self.assertEqual(scrollbar.value(), scrollbar.maximum() // 2)
+        scrollbar.setValue(scrollbar.maximum())
+        self.settle(20)
+        self.assertEqual(scrollbar.value(), scrollbar.maximum())
+        scroll_table.close()
+
+        win = self.w
+        win.resize(1366, 768)
+        self.settle(120)
+        app_table = win.table
+        long_row = next(row for row in range(app_table.rowCount())
+                        if self.long_repo.name in app_table.item(row, 0).text())
+        original_mode = app_table.horizontalScrollMode()
+        original_width = app_table.columnWidth(1)
+        app_table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        app_table.horizontalHeader().setSectionResizeMode(1, app.QHeaderView.Interactive)
+        app_table.setColumnWidth(1, original_width + app_table.viewport().width() + 160)
+        self.settle(120)
+        app_scrollbar = app_table.horizontalScrollBar()
+        self.assertTrue(app_scrollbar.isVisible())
+        self.assertGreater(app_scrollbar.maximum(), 0)
+        app_scrollbar.setValue(app_scrollbar.maximum() // 2)
+        self.settle(60)
+        self.assertEqual(app_scrollbar.value(), app_scrollbar.maximum() // 2)
+        app_scrollbar.setValue(app_scrollbar.maximum())
+        self.settle(60)
+        self.assertEqual(app_scrollbar.value(), app_scrollbar.maximum())
+        self.assertEqual(app_table.item(long_row, 0).toolTip(), str(self.long_repo))
+        app_scrollbar.setValue(0)
+        app_table.setColumnWidth(1, original_width)
+        app_table.setHorizontalScrollMode(original_mode)
+        self.settle(120)
 
     def test_old_tiny_saved_layout_auto_recovers_default(self):
         one_row = json.dumps({"version": 1, "catalog_height": 60,
