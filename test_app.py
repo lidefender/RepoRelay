@@ -3070,7 +3070,7 @@ class CatalogLayout(unittest.TestCase):
             run(repo, "add", "a.txt")
             run(repo, "commit", "-m", "init")
         self.long_repo = (self.root / "业务线" /
-                          "门店库存盘点系统-华东区域-2026年度升级迁移项目")
+                          "门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-华东华东华南分公司")
         self.long_repo.mkdir(parents=True)
         run(self.long_repo, "init", "-b", "main")
         run(self.long_repo, "config", "user.name", "测试")
@@ -3384,8 +3384,10 @@ class CatalogLayout(unittest.TestCase):
             ("legacy_negative", {"catalog_height": "-20"}),
             ("legacy_bad", {"catalog_height": "bad"}),
             ("legacy_list", {"catalog_height": "[1, 100]"}),
+            # 旧版 2x DPI 下仅 1 行高度（60px 物理→30–60px 逻辑，远小于各平台
+            # 最小 3 行高度），避免依赖离屏宿主 DPR 恰好为 1 或 2。
             ("old_dpi_small", {"catalog_layout_v1": json.dumps(
-                {"catalog_height": 300, "dpi_scale": 2.0})}),
+                {"catalog_height": 60, "dpi_scale": 2.0})}),
         ]
         for name, values in cases:
             ini = self.base / f"case-{name}.ini"
@@ -3396,6 +3398,10 @@ class CatalogLayout(unittest.TestCase):
                 settings.setValue(key, value)
             settings.sync()
             win = self.make_window(1366, 768, ini=ini, initial="")
+            if name == "old_dpi_small":
+                min_rows = win._catalog_rows_height(win.CATALOG_MIN_ROWS)
+                self.assertLess(60 * 1.0 / 2.0, min_rows)
+                self.assertLess(60 * 2.0 / 2.0, min_rows)
             self.assertIsNone(win._catalog_saved_layout, name)
             self.assertGreaterEqual(len(self.visible_rows(win.table)), 5, name)
             win.close()
@@ -3481,6 +3487,8 @@ class CatalogLayout(unittest.TestCase):
         win = self.make_window(1366, 768, ini=case / "ui.ini", initial=str(root))
         table = win.table
         metrics = QFontMetrics(table.font())
+        single_baseline = table.rowHeight(win.rows[win.root])
+        max_two_line = max(single_baseline + 2, 2 * metrics.lineSpacing() + 8)
         folder_rows = sorted(win.folders[path] for path in folder_paths if path in win.folders)
         self.assertGreaterEqual(len(folder_rows), 6)
         longest_run = current_run = 1
@@ -3489,10 +3497,12 @@ class CatalogLayout(unittest.TestCase):
             longest_run = max(longest_run, current_run)
         self.assertGreaterEqual(longest_run, 4)
         for row in folder_rows:
+            self.assertGreater(table.rowHeight(row), single_baseline)
             self.assertGreaterEqual(table.rowHeight(row), 2 * metrics.lineSpacing())
-            self.assertLessEqual(table.rowHeight(row), 2 * metrics.lineSpacing() + 8)
+            self.assertLessEqual(table.rowHeight(row), max_two_line)
         text = table.item(folder_rows[0], 0).text()
-        self.assertGreater(win._path_delegate.natural_lines(text, table.font(), 300), 2)
+        width = max(80, table.columnWidth(0) - 40)
+        self.assertGreater(win._path_delegate.natural_lines(text, table.font(), width), 2)
 
         for width, height, minimum in ((1366, 768, 5), (1920, 1080, 5), (800, 600, 3)):
             win.resize(width, height)
@@ -3563,9 +3573,29 @@ class CatalogLayout(unittest.TestCase):
         table = win.table
         long_row = next(row for row in range(table.rowCount())
                         if self.long_repo.name in table.item(row, 0).text())
-        self.assertGreater(table.rowHeight(long_row), 38)
         metrics = QFontMetrics(table.font())
+        single_baseline = table.rowHeight(win.rows[win.root])
+        max_two_line = max(single_baseline + 2, 2 * metrics.lineSpacing() + 8)
+        long_text = table.item(long_row, 0).text()
+        width = max(80, table.columnWidth(0) - 40)
+        self.assertGreaterEqual(win._path_delegate.natural_lines(long_text, table.font(), width), 2)
+        self.assertGreater(table.rowHeight(long_row), single_baseline)
         self.assertGreaterEqual(table.rowHeight(long_row), 2 * metrics.lineSpacing())
+        self.assertLessEqual(table.rowHeight(long_row), max_two_line)
+        # 模拟 Windows 等行距较小字体：两行换行行高仍必须大于单行基准。
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QStyleOptionViewItem
+        index = table.model().index(long_row, 0)
+        option = QStyleOptionViewItem()
+        option.font = QFont(table.font())
+        option.font.setPixelSize(8)
+        option.rect = table.visualRect(index)
+        path_delegate = win._path_delegate
+        compact_hint = path_delegate.sizeHint(option, index)
+        compact_metrics = QFontMetrics(option.font)
+        compact_single = max(path_delegate.minimum_height,
+                             compact_metrics.lineSpacing() + path_delegate.vertical_padding)
+        self.assertGreater(compact_hint.height(), compact_single)
         self.assertEqual(table.item(long_row, 0).text(), "业务线/" + self.long_repo.name)
         self.assertEqual(table.item(long_row, 0).toolTip(), str(self.long_repo))
         self.assertEqual(table.item(win.rows[win.root], 0).toolTip(), str(win.root))
@@ -3598,7 +3628,6 @@ class CatalogLayout(unittest.TestCase):
         self.assertEqual(self.gui.clipboard().text(), "原文本")
 
         delegate = win._path_delegate
-        long_text = table.item(long_row, 0).text()
         shown = delegate.display_text(long_text, table.font(), 120)
         self.assertTrue(shown.endswith("…"))
         self.assertLess(len(shown), len(long_text))
@@ -3608,8 +3637,9 @@ class CatalogLayout(unittest.TestCase):
         header.setSectionResizeMode(0, app.QHeaderView.Interactive)
         table.setColumnWidth(0, 140)
         self.settle(100)
+        self.assertGreater(table.rowHeight(long_row), single_baseline)
         self.assertGreaterEqual(table.rowHeight(long_row), 2 * metrics.lineSpacing())
-        self.assertLessEqual(table.rowHeight(long_row), 2 * metrics.lineSpacing() + 8)
+        self.assertLessEqual(table.rowHeight(long_row), max_two_line)
         header.setSectionResizeMode(0, app.QHeaderView.Stretch)
         header.setSectionResizeMode(4, app.QHeaderView.Stretch)
         self.settle(100)

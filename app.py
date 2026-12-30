@@ -665,8 +665,16 @@ class PathWrapDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         text = str(index.data(Qt.DisplayRole) or "")
         rect = self._text_rect(option, index)
-        height = self._lines_height(text, option.font, rect.width())
-        return QSize(rect.width() + 8, max(self.minimum_height, height + self.vertical_padding))
+        metrics = QFontMetrics(option.font)
+        lines = min(self.natural_lines(text, option.font, rect.width()), self.max_lines)
+        single_height = max(self.minimum_height,
+                            metrics.lineSpacing() + self.vertical_padding)
+        if lines <= 1:
+            height = single_height
+        else:
+            height = max(single_height + 2,
+                         lines * metrics.lineSpacing() + self.vertical_padding)
+        return QSize(rect.width() + 8, int(height))
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)

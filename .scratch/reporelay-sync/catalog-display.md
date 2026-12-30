@@ -203,3 +203,16 @@
   - 其余尺寸复测：1366×768 正常 6 行/最坏 5 行（主表 272/视口 234，结果树 104/表头 28/viewport 74，记录 104）；1920×1080 正常 10 行/最坏 9 行（主表 428/视口 390，结果树 185，记录 179）；高 DPI 2x（1366×768 逻辑，物理 2732×1536）正常 6/最坏 5；1.5x（1920×1080 逻辑，物理 2880×1620）正常 10/最坏 9；所有场景无横向滚动、按钮可用。
 - 测试：新增 `test_app.CatalogLayout.test_result_tree_first_row_and_retry_visible_at_800x600`（4 类混合结果 + 失败行滚动重试/button 点击回调/QTree 行选择/展开详情/操作记录视口≥行高/目录≥3），扩展 `test_default_layout_visible_rows_controls_and_catalog_bar`（`catalog_bar` 下 800 结果树首行与重试按钮、目录≥3）与 `test_worst_case_long_paths_keep_minimum_visible_rows`（最坏路径+`catalog_bar`+失败结果下结果树首行/重试/详情/操作记录/目录≥3）；共 7 项 `CatalogLayout` 测试通过；全量回归结果见 §8.4。
 - 残余限制：结果树按“至少一个完整结果行（含行内重试按钮）”预留高度，展开后的详情行若较高/较长需滚动查看；800×600 下 `catalog_bar` + 最坏路径 + 结果同时存在时操作记录为最小可用高度 32（仍完整显示一行并可滚动）；Windows 实机字体/DPI 与真实 GUI 待现场验证。
+
+### 8.7 Windows 非发布 CI 两项 CatalogLayout 失败兼容修复（run 52714948003，2026-12-30）
+
+- CI 基线：PR #15 head `c7dc740`，`release.yml` + `publish_release=false` 非发布运行 `52714948003`：全量 295 项中 293 通过、2 失败（均为新增 `test_app.CatalogLayout`）、3 跳过；其余测试（含结果树首行/最坏路径/全部旧功能与 updater）通过；Build/Publish skipped，未发布/未打 tag。
+- 失败 1 `test_multiline_chinese_paths_tooltip_and_full_copy`（`table.rowHeight(long_row) > 38` 在 Windows 得到 38）：
+  - 根因：测试硬编码 POSIX 行距假设 `> 38`。Windows 14px 字体行距更小，2 行展示高度 `max(38, 2*lineSpacing+6)` 可等于单行基准 38，`PathWrapDelegate` 仍按列宽换行并绘制两行；测试断言未按平台实际单行基准判定。
+  - 产品最小修复：`PathWrapDelegate.sizeHint` 在自然行数 ≥2 时使用 `max(single_height + 2, lines*lineSpacing + vertical_padding)`（`single_height = max(minimum_height, lineSpacing + vertical_padding)`），保证任何字体/平台下多行行高严格大于单行基准；macOS 17px 行距下原值已是 40，几何不变，证据无需改动。
+  - 测试强化：`CatalogLayout.setUp` 的长嵌套路径加长为「…-客户现场实施与验收资料归档-华东华东华南分公司」，确保各平台在 1366 列宽下至少换行 2 行；测试改为动态基线 `single_baseline = 行高(根仓库单行)`、`max_two_line = max(single_baseline+2, 2*lineSpacing+8)`，断言 `natural_lines >= 2`、`rowHeight > single_baseline`、`>= 2*lineSpacing` 且 `<= max_two_line`（列宽缩到 140 后同断言）；新增小字号字体（8px，模拟 Windows 较小行距）`PathWrapDelegate.sizeHint` 仍严格大于单行基准的断言；保留省略号、tooltip、右键/Ctrl+C 完整路径断言（最坏场景测试同步改为基于实际单行基准/行距的动态上下界）。
+- 失败 2 `test_old_tiny_saved_layout_auto_recovers_default`（`old_dpi_small` 未被清除）：
+  - 根因：旧用例 `catalog_height=300, dpi_scale=2.0` 在宿主 DPR=1 时换算为 150px 逻辑高度，恰好贴近 3 行最小高度（macOS 约 152，Windows 表头/边框略小约 148–150）；Windows 上 150 ≥ min3 被合法保留，macOS 上 <152 被清除，测试依赖平台最小高度边界且假设宿主 DPR=1。产品 DPI 换算逻辑本身正确（按当前 DPR/保存 DPI 缩放，换算后不足 3 行才判旧极小）。
+  - 测试修复：不改宿主 DPI（避免 patch Qt Window 类方法引发 PySide 崩溃），改用确定性旧极小数据 `catalog_height=60, dpi_scale=2.0`（宿主 DPR 1x→30、2x→60，均远小于实际 `win._catalog_rows_height(3)` 约 148–152），并在用例中按窗口实际最小 3 行高度断言 1x/2x 宿主 DPR 下均属旧极小；其余旧键/损坏/0/负/NaN/超大/缺字段/`row_height=0`/1 行新高度保留，均恢复默认 ≥5 行并保留 root/key 设置。
+  - 审计：`CatalogLayout` 其余断言已无写死 38/固定平台行高；`test_saved_layout_scales_with_row_height_and_dpi` 使用产品基准行高 38 与 row_height 比例，Windows 语义一致。
+- 验证：`py_compile *.py tools/scan_bench.py tools/catalog_layout_evidence.py`、`git -c core.whitespace=cr-at-eol diff --check` 通过；macOS 全量离屏 unittest 295 项中 294 通过、1 项 Windows 原地替换脚本实测跳过，419.562 秒，OK、无 QThread 告警（0.24/0.25/0.26 回归通过；`CatalogLayout` 7 项通过；`test_push_rejection_retries_and_same_device_conflict` 本次通过）。桌面显示与证据几何不变（macOS 复核 after-1366/800/results 仅扫描顺序导致的同行高重排与临时路径差异，布局数值一致），既有 `evidence/catalog-layout/` 保留。实际 Windows 非发布 CI 复跑待协调者用 `publish_release=false` 触发验证；未改 README/docs 开发状态、同步逻辑、version.py 或工作流。
