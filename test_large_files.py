@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from large_files import check_committed_large_files
 from relay import MAX_SIZE, Repo, Stop, run
+from test_helpers import remove_file
 
 
 class CommittedLargeFiles(unittest.TestCase):
@@ -123,7 +124,7 @@ class CommittedLargeFiles(unittest.TestCase):
         self.file("lost", 2)
         self.commit()
         oid = run(self.path, "rev-parse", "HEAD:lost")
-        (self.path / ".git/objects" / oid[:2] / oid[2:]).unlink()
+        remove_file(self.path / ".git/objects" / oid[:2] / oid[2:])
         with self.assertRaisesRegex(Stop, "无法读取文件对象.*" + oid):
             check_committed_large_files(self.repo)
 
