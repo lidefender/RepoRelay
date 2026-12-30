@@ -1,6 +1,7 @@
 """RepoRelay 桌面入口。"""
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -13,13 +14,16 @@ from functools import wraps
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSettings, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QTextCursor
+from PySide6.QtCore import QEvent, QPointF, QRect, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QDesktopServices, QFontMetrics, QPalette, QPen, QTextCursor, QTextLayout, QTextOption,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-    QMessageBox, QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QMessageBox, QProgressBar, QPushButton, QSpinBox, QSplitter, QStyle, QStyledItemDelegate,
+    QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QTextEdit, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 import catalog
@@ -46,17 +50,17 @@ from version import APP_VERSION, RELEASES_PAGE_URL
 
 CSS = """
 QWidget {background:#f4f6fa;color:#182d45;font-size:14px;}
-QLabel#title {font-size:26px;font-weight:700;}
+QLabel#title {font-size:24px;font-weight:700;}
 QLabel#hint {color:#52677f;font-size:13px;}
 QLabel#section {font-size:16px;font-weight:700;}
-QPushButton {padding:8px 14px;background:white;border:1px solid #ced9e6;border-radius:6px;}
+QPushButton {padding:4px 10px;background:white;border:1px solid #ced9e6;border-radius:6px;}
 QPushButton:hover {background:#e5eefb;}
 QPushButton#row_btn {padding:3px 8px;font-size:13px;border-radius:5px;}
 QPushButton#row_btn:hover {background:#e5eefb;}
 QPushButton#primary,QPushButton#primary_left,QPushButton#primary_menu {background:#1763cb;color:white;border:1px solid #1763cb;font-weight:bold;}
 QPushButton#primary:hover,QPushButton#primary_left:hover,QPushButton#primary_menu:hover {background:#0e50a9;}
 QPushButton#primary_left {border-right:1px solid #4d8ce0;border-top-right-radius:0;border-bottom-right-radius:0;}
-QPushButton#primary_menu {border-left:0;border-top-left-radius:0;border-bottom-left-radius:0;padding:8px 0;min-width:26px;max-width:26px;}
+QPushButton#primary_menu {border-left:0;border-top-left-radius:0;border-bottom-left-radius:0;padding:4px 0;min-width:26px;max-width:26px;}
 QPushButton:disabled,QPushButton#primary:disabled,QPushButton#primary_left:disabled,QPushButton#primary_menu:disabled {background:#e5eaf1;color:#8491a6;border-color:#dde4ee;}
 QMenu {background:white;border:1px solid #ced9e6;padding:4px;}
 QMenu::item {padding:7px 14px;border-radius:4px;}
@@ -66,8 +70,15 @@ QMenuBar::item {padding:6px 12px;border-radius:4px;background:transparent;}
 QMenuBar::item:selected {background:#e5eefb;color:#182d45;}
 QMenuBar::item:disabled {color:#8491a6;}
 QLineEdit, QTextEdit, QTableWidget, QTreeWidget {background:white;border:1px solid #d6dfe9;border-radius:7px;padding:6px;selection-background-color:#cfe3ff;selection-color:#12385a;}
+QLineEdit {padding:4px 8px;}
+QTableWidget {padding:4px;}
+QTreeWidget {padding:0px;}
+QTextEdit {padding:2px 6px;}
 QTableWidget, QTreeWidget {alternate-background-color:#f7faff;}
-QHeaderView::section {background:#eaf0f7;color:#48607c;border:0;padding:9px;font-weight:600;}
+QSplitter::handle {background:#d6dfe9;}
+QSplitter::handle:hover {background:#a9c1db;}
+QTableWidget QComboBox {padding:2px 4px;}
+QHeaderView::section {background:#eaf0f7;color:#48607c;border:0;padding:2px 8px;font-weight:600;}
 QProgressBar {border:0;background:#dbe3ed;}
 QProgressBar::chunk {background:#10836c;}
 """
@@ -579,19 +590,160 @@ def label(text, style="hint"):
     return w
 
 
+class PathWrapDelegate(QStyledItemDelegate):
+    """目录列：按列宽最多两行换行并省略，保留完整 tooltip/复制与复选框/选中/禁用绘制。
+
+    最多两行是为了在最坏连续超长中文路径组合下仍保证 800×600 显示 ≥3 行、
+    1366×768 显示 ≥5 行；第二行放不下时截断并加省略号，完整路径仍由
+    tooltip、右键“复制完整路径”与 Ctrl+C 提供。
+    """
+
+    MAX_LINES = 2
+
+    def __init__(self, parent=None, minimum_height=38, vertical_padding=6,
+                 max_lines=MAX_LINES):
+        super().__init__(parent)
+        self.minimum_height = minimum_height
+        self.vertical_padding = vertical_padding
+        self.max_lines = max(1, int(max_lines))
+
+    @staticmethod
+    def _wrap_option():
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        return option
+
+    def _text_rect(self, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        view = self.parent()
+        width = (view.columnWidth(index.column()) if isinstance(view, QTableWidget)
+                 else option.rect.width())
+        opt.rect = QRect(0, 0, max(1, width), 100000)
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+        rect = style.subElementRect(QStyle.SE_ItemViewItemText, opt, opt.widget)
+        if rect.width() <= 0:
+            rect = QRect(4, 0, max(1, width - 8), 100000)
+        return rect
+
+    def natural_lines(self, text, font, width):
+        layout = QTextLayout(text, font)
+        layout.setTextOption(self._wrap_option())
+        layout.beginLayout()
+        lines = 0
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(max(1, width))
+            lines += 1
+        layout.endLayout()
+        return max(1, lines)
+
+    def display_text(self, text, font, width):
+        """返回最多 max_lines 行的展示文本；超出时在末尾加省略号。"""
+        text = str(text or "")
+        if not text or self.natural_lines(text, font, width) <= self.max_lines:
+            return text
+        low, high = 0, len(text)
+        best = "…"
+        while low <= high:
+            mid = (low + high) // 2
+            candidate = text[:mid].rstrip() + "…"
+            if self.natural_lines(candidate, font, width) <= self.max_lines:
+                best = candidate
+                low = mid + 1
+            else:
+                high = mid - 1
+        return best
+
+    def _lines_height(self, text, font, width):
+        metrics = QFontMetrics(font)
+        lines = min(self.natural_lines(text, font, width), self.max_lines)
+        return max(1, lines) * metrics.lineSpacing()
+
+    def sizeHint(self, option, index):
+        text = str(index.data(Qt.DisplayRole) or "")
+        rect = self._text_rect(option, index)
+        metrics = QFontMetrics(option.font)
+        lines = min(self.natural_lines(text, option.font, rect.width()), self.max_lines)
+        single_height = max(self.minimum_height,
+                            metrics.lineSpacing() + self.vertical_padding)
+        if lines <= 1:
+            height = single_height
+        else:
+            height = max(single_height + 2,
+                         lines * metrics.lineSpacing() + self.vertical_padding)
+        return QSize(rect.width() + 8, int(height))
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ""
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
+        if not text:
+            return
+        # _text_rect 返回局部坐标用于尺寸/换行计算；绘制时需同时应用单元格
+        # 左上角偏移（含横向滚动产生的负 left），否则滚动后文本停留在 viewport 原位。
+        local_rect = self._text_rect(option, index)
+        rect = QRect(option.rect.left() + local_rect.left(), option.rect.top(),
+                     local_rect.width(), local_rect.height())
+        metrics = QFontMetrics(opt.font)
+        display = self.display_text(text, opt.font, rect.width())
+        total = self._lines_height(display, opt.font, rect.width())
+        y = rect.top() + max(0, (option.rect.height() - total) // 2)
+        if not (opt.state & QStyle.State_Enabled):
+            color = opt.palette.color(QPalette.Disabled, QPalette.Text)
+        elif opt.state & QStyle.State_Selected:
+            color = opt.palette.color(QPalette.HighlightedText)
+        else:
+            color = opt.palette.color(QPalette.Text)
+        foreground = index.data(Qt.ForegroundRole)
+        if foreground is not None:
+            color = foreground.color() if hasattr(foreground, "color") else foreground
+        painter.save()
+        painter.setClipRect(option.rect)
+        painter.setFont(opt.font)
+        painter.setPen(QPen(color))
+        layout = QTextLayout(display, opt.font)
+        layout.setTextOption(self._wrap_option())
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(max(1, rect.width()))
+            line.setPosition(QPointF(rect.left(), y))
+            y += metrics.lineSpacing()
+        layout.endLayout()
+        layout.draw(painter, QPointF(0, 0))
+        painter.restore()
+
+
 class SyncResultCenter(QWidget):
     """主窗口内的同步结果中心：按仓库展示分类、阶段、原因/建议与可展开详情。"""
 
-    def __init__(self, parent=None, *, on_retry_failed=None, on_retry_item=None):
+    RESULT_COLUMN_WIDTHS = ((0, 170), (1, 78), (2, 132), (4, 200), (5, 96))
+    RESULT_COMPACT_WIDTHS = ((0, 140), (1, 60), (2, 72), (4, 160), (5, 84))
+    COMPACT_WIDTH_THRESHOLD = 1000
+
+    def __init__(self, parent=None, *, on_retry_failed=None, on_retry_item=None,
+                 on_layout_changed=None):
         super().__init__(parent)
         self.batch = None
         self.busy = False
         self.item_buttons = {}
+        self._compact_columns = None
         self.on_retry_failed = on_retry_failed
         self.on_retry_item = on_retry_item
+        self.on_layout_changed = on_layout_changed
+        self._notifying_layout = False
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 6, 0, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(1)
         header = QHBoxLayout()
         self.title_label = label("同步结果中心", "section")
         self.summary_label = label("尚未执行批量操作")
@@ -616,21 +768,110 @@ class SyncResultCenter(QWidget):
         self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tree.setWordWrap(True)
         header_view = self.tree.header()
-        header_view.setSectionResizeMode(0, QHeaderView.Interactive)
-        self.tree.setColumnWidth(0, 170)
-        header_view.setSectionResizeMode(1, QHeaderView.Interactive)
-        self.tree.setColumnWidth(1, 78)
-        header_view.setSectionResizeMode(2, QHeaderView.Interactive)
-        self.tree.setColumnWidth(2, 132)
+        header_view.setStretchLastSection(False)
+        for col, width in self.RESULT_COLUMN_WIDTHS:
+            header_view.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.tree.setColumnWidth(col, width)
         header_view.setSectionResizeMode(3, QHeaderView.Stretch)
-        header_view.setSectionResizeMode(4, QHeaderView.Interactive)
-        self.tree.setColumnWidth(4, 200)
-        header_view.setSectionResizeMode(5, QHeaderView.Interactive)
-        self.tree.setColumnWidth(5, 96)
-        self.tree.setMinimumHeight(96)
+        self.tree.setMinimumHeight(32)
         self.tree.setMaximumHeight(230)
         layout.addWidget(self.tree)
         self.set_batch(None)
+
+    def _notify_layout(self):
+        if self.on_layout_changed is None or self._notifying_layout:
+            return
+        self._notifying_layout = True
+        try:
+            self.on_layout_changed()
+        finally:
+            self._notifying_layout = False
+
+    def apply_column_layout(self, width=None):
+        if width is None:
+            width = self.tree.viewport().width()
+            if width <= 0:
+                width = self.width()
+        if width <= 0:
+            return False
+        compact = width < self.COMPACT_WIDTH_THRESHOLD
+        if compact == self._compact_columns:
+            return False
+        self._compact_columns = compact
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        widths = self.RESULT_COMPACT_WIDTHS if compact else self.RESULT_COLUMN_WIDTHS
+        for col, value in widths:
+            header.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.tree.setColumnWidth(col, value)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tree.doItemsLayout()
+        return True
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.apply_column_layout(event.size().width()):
+            self._notify_layout()
+
+    def _max_top_level_row_height(self):
+        self.tree.doItemsLayout()
+        metrics = QFontMetrics(self.tree.font())
+        row_height = max(1, metrics.lineSpacing())
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            rect = self.tree.visualItemRect(item)
+            hint = self.tree.sizeHintForIndex(self.tree.indexFromItem(item))
+            row_height = max(row_height, rect.height(), hint.height())
+            widget = self.tree.itemWidget(item, 5)
+            if widget is not None:
+                row_height = max(row_height, widget.sizeHint().height() + 4)
+        return int(row_height)
+
+    def tree_required_height(self):
+        """表头 + 可能需要的横向滚动条 + 至少一个完整结果行 + 控件内边距。"""
+        self.tree.doItemsLayout()
+        header = self.tree.header()
+        header_height = max(header.height(), header.sizeHint().height())
+        row_height = self._max_top_level_row_height()
+        margins = self.tree.contentsMargins()
+        chrome = margins.top() + margins.bottom()
+        if chrome <= 0:
+            chrome = self.tree.frameWidth() * 2
+        viewport_width = self.tree.viewport().width()
+        if viewport_width <= 0:
+            viewport_width = max(1, self.tree.width() - 2 * chrome)
+        fixed_width = sum(self.tree.columnWidth(col)
+                          for col in range(self.tree.columnCount()) if col != 3)
+        min_stretch = max(header.minimumSectionSize(), header.sectionSizeHint(3))
+        vscroll_width = self.tree.verticalScrollBar().sizeHint().width()
+        need_hscroll = (fixed_width + min_stretch) > max(1, viewport_width - vscroll_width)
+        hscroll_height = self.tree.horizontalScrollBar().sizeHint().height() if need_hscroll else 0
+        return int(header_height + row_height + hscroll_height + chrome)
+
+    def minimum_required_height(self):
+        tree_min = self.tree_required_height()
+        self.tree.setMinimumHeight(tree_min)
+        self.tree.setMaximumHeight(max(230, tree_min))
+        width = self.width()
+        if width <= 0:
+            width = 772
+        spacing = self.layout().spacing() if self.layout() is not None else 2
+        title_width = self.title_label.sizeHint().width()
+        summary_width = max(120, width - title_width - 8)
+        summary_height = (self.summary_label.heightForWidth(summary_width)
+                          if self.summary_label.hasHeightForWidth()
+                          else self.summary_label.sizeHint().height())
+        header_height = max(self.title_label.sizeHint().height(), summary_height)
+        button_width = self.retry_failed_button.sizeHint().width()
+        hint_width = max(120, width - button_width - 8)
+        hint_height = (self.retry_hint_label.heightForWidth(hint_width)
+                       if self.retry_hint_label.hasHeightForWidth()
+                       else self.retry_hint_label.sizeHint().height())
+        retry_height = max(self.retry_failed_button.sizeHint().height(), hint_height)
+        margins = self.layout().contentsMargins() if self.layout() is not None else None
+        top = margins.top() if margins is not None else 0
+        bottom = margins.bottom() if margins is not None else 0
+        return int(top + header_height + spacing + retry_height + spacing + tree_min + bottom)
 
     def _retry_failed_clicked(self):
         if self.on_retry_failed:
@@ -681,6 +922,7 @@ class SyncResultCenter(QWidget):
         self.retry_failed_button.setToolTip(tip)
         for button in self.item_buttons.values():
             button.setEnabled(retry_enabled)
+        self._notify_layout()
 
     def set_busy(self, busy):
         self.busy = bool(busy)
@@ -793,14 +1035,36 @@ def _manual_guard(action):
 
 
 class Window(QMainWindow):
+    CATALOG_ROW_MIN = 38
+    CATALOG_MIN_ROWS = 3
+    CATALOG_TARGET_ROWS = 5
+    CATALOG_LAYOUT_KEY = "catalog_layout_v1"
+    CATALOG_LEGACY_KEYS = ("catalog_height", "catalog_panel_height", "catalog_view_height")
+    LOWER_PANEL_MIN_HEIGHT = 100
+    COLUMN_WIDTHS = ((1, 120), (2, 145), (3, 185), (5, 132))
+    COMPACT_COLUMN_WIDTHS = ((1, 100), (2, 130), (3, 128), (5, 108))
+    COMPACT_COLUMN4_WIDTH = 96
+
     def __init__(self, initial="", settings=None, *, check_updates=None, device_store_dir=None,
                  plan_path=None, scheduled_store=None, scheduled_clock=None,
                  scheduled_local_time=None, scheduled_tick_ms=30000):
         super().__init__()
         self.setWindowTitle("RepoRelay  ·  多仓库同步")
         self.resize(1190, 800)
-        self.setMinimumSize(810, 540)
+        self.setMinimumSize(800, 600)
         self.settings = settings or QSettings("RepoRelay", "RepoRelay")
+        self._applying_catalog_layout = False
+        self._compact_columns = None
+        self._catalog_layout_timer = QTimer(self)
+        self._catalog_layout_timer.setSingleShot(True)
+        self._catalog_layout_timer.timeout.connect(self._apply_catalog_layout)
+        self._catalog_rows_timer = QTimer(self)
+        self._catalog_rows_timer.setSingleShot(True)
+        self._catalog_rows_timer.timeout.connect(self._relayout_catalog_rows)
+        self._catalog_save_timer = QTimer(self)
+        self._catalog_save_timer.setSingleShot(True)
+        self._catalog_save_timer.timeout.connect(self._save_catalog_layout)
+        self._catalog_saved_layout = self._load_saved_catalog_layout()
         self.accounts = Accounts(self.settings)
         self.device_store_dir = Path(device_store_dir) if device_store_dir is not None else None
         self.device_dialog = None
@@ -865,14 +1129,14 @@ class Window(QMainWindow):
         self.panel = QWidget()
         self.setCentralWidget(self.panel)
         layout = QVBoxLayout(self.panel)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(12)
+        layout.setContentsMargins(14, 6, 14, 6)
+        layout.setSpacing(4)
         outer = layout
         self.controls = QWidget()
         outer.addWidget(self.controls)
         layout = QVBoxLayout(self.controls)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(4)
         self.update_button = button("更新", lambda: self.check_updates(silent=False))
         self.update_button.hide()
         line(layout, label("RepoRelay", "title"), label(f"多仓库同步  /  {APP_VERSION}"), None,
@@ -949,23 +1213,50 @@ class Window(QMainWindow):
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(38)
+        self.table.verticalHeader().setDefaultSectionSize(self.CATALOG_ROW_MIN)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        for col, width in [(1, 120), (2, 145), (3, 185), (5, 132)]:
+        for col, width in self.COLUMN_WIDTHS:
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Interactive)
             self.table.setColumnWidth(col, width)
+        self._path_delegate = PathWrapDelegate(self.table, minimum_height=self.CATALOG_ROW_MIN, vertical_padding=6)
+        self.table.setItemDelegateForColumn(0, self._path_delegate)
         self.table.itemChanged.connect(self.count)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_row_context_menu)
-        layout.addWidget(self.table, 3)
+        self.table.installEventFilter(self)
+        self.table.viewport().installEventFilter(self)
+        self.table.horizontalHeader().sectionResized.connect(self._on_catalog_section_resized)
         self.result_center = SyncResultCenter(
-            on_retry_failed=self.retry_failed_batches, on_retry_item=self.retry_failed_item)
-        layout.addWidget(self.result_center)
+            on_retry_failed=self.retry_failed_batches, on_retry_item=self.retry_failed_item,
+            on_layout_changed=self._schedule_catalog_layout)
         self.details = QTextEdit()
         self.details.setReadOnly(True)
-        layout.addWidget(label("保存当前快照仅在本地提交；一键同步仅整合已提交内容与远端并推送，展开右侧可一键提交本地快照并同步。一键拉取只在本地提交快照和合并。"))
-        self.details.setPlaceholderText("操作记录会显示在这里。遇到合并冲突时，仅暂停对应仓库。")
-        layout.addWidget(self.details, 1)
+        self.details.setMinimumHeight(24)
+        self.details.setToolTip(
+            "保存当前快照仅在本地提交；一键同步仅整合已提交内容与远端并推送，"
+            "展开右侧可一键提交本地快照并同步。一键拉取只在本地提交快照和合并。")
+        self.details.setPlaceholderText(
+            "保存快照仅本地提交；一键同步整合远端并推送；一键拉取整合远端。\n"
+            "操作记录会显示在这里。遇到合并冲突时，仅暂停对应仓库。")
+        self.lower_panel = QWidget()
+        lower_layout = QVBoxLayout(self.lower_panel)
+        lower_layout.setContentsMargins(0, 0, 0, 0)
+        lower_layout.setSpacing(2)
+        lower_layout.addWidget(self.result_center)
+        lower_layout.addWidget(self.details, 1)
+        self.lower_panel.setMinimumHeight(self.LOWER_PANEL_MIN_HEIGHT)
+        self.catalog_splitter = QSplitter(Qt.Vertical)
+        self.catalog_splitter.setObjectName("catalog_splitter")
+        self.catalog_splitter.setChildrenCollapsible(False)
+        self.catalog_splitter.setHandleWidth(6)
+        self.catalog_splitter.addWidget(self.table)
+        self.catalog_splitter.addWidget(self.lower_panel)
+        self.catalog_splitter.setStretchFactor(0, 3)
+        self.catalog_splitter.setStretchFactor(1, 2)
+        self.catalog_splitter.splitterMoved.connect(self._on_catalog_splitter_moved)
+        self.catalog_splitter.installEventFilter(self)
+        self._update_catalog_minimums()
+        outer.addWidget(self.catalog_splitter, 1)
         self.setup_menubar()
         self._init_scheduled_sync()
         if self.folder.text() and Path(self.folder.text()).is_dir():
@@ -975,6 +1266,346 @@ class Window(QMainWindow):
                              and not os.environ.get("REPORELAY_NO_UPDATE_CHECK"))
         if check_updates:
             QTimer.singleShot(800, lambda: self.check_updates(silent=True))
+
+    # ---------- 目录显示区布局、拖动记忆与路径显示 ----------
+
+    @staticmethod
+    def _valid_catalog_int(value, maximum):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                return None
+            value = int(value)
+        if value <= 0 or value > maximum:
+            return None
+        return value
+
+    @staticmethod
+    def _valid_catalog_float(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        if not math.isfinite(number) or number <= 0 or number > 100:
+            return None
+        return number
+
+    def _parse_legacy_catalog_height(self, value):
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (bytes, bytearray)):
+            try:
+                value = value.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                number = float(text)
+            except ValueError:
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    return None
+                return self._parse_legacy_catalog_height(parsed)
+        elif isinstance(value, (int, float)):
+            number = float(value)
+        elif isinstance(value, (list, tuple)):
+            if not value:
+                return None
+            return self._parse_legacy_catalog_height(value[0])
+        else:
+            return None
+        if not math.isfinite(number) or number <= 0 or number > 10000:
+            return None
+        return int(round(number))
+
+    def _parse_saved_catalog_layout(self, raw):
+        try:
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8")
+            if isinstance(raw, str):
+                if not raw.strip():
+                    return None
+                data = json.loads(raw)
+            elif isinstance(raw, dict):
+                data = raw
+            else:
+                return None
+        except (ValueError, TypeError, UnicodeDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        height = self._valid_catalog_int(data.get("catalog_height"), 10000)
+        if height is None:
+            return None
+        if data.get("version") == 1:
+            row_height = self._valid_catalog_int(data.get("row_height"), 500)
+            dpi_scale = self._valid_catalog_float(data.get("dpi_scale"))
+            if row_height is None or dpi_scale is None:
+                return None
+            return {"height": height, "row_height": row_height, "dpi_scale": dpi_scale}
+        dpi_scale = self._valid_catalog_float(data.get("dpi_scale"))
+        if dpi_scale is not None:
+            return {"height": height, "row_height": None, "dpi_scale": dpi_scale, "legacy": True}
+        row_height = self._valid_catalog_int(data.get("row_height"), 500)
+        if row_height is not None and "dpi_scale" not in data:
+            return {"height": height, "row_height": row_height, "dpi_scale": None}
+        return None
+
+    def _load_saved_catalog_layout(self):
+        raw = self.settings.value(self.CATALOG_LAYOUT_KEY, None)
+        if raw not in (None, ""):
+            return self._parse_saved_catalog_layout(raw)
+        for key in self.CATALOG_LEGACY_KEYS:
+            value = self.settings.value(key, None)
+            if value is None:
+                continue
+            height = self._parse_legacy_catalog_height(value)
+            if height is None:
+                return None
+            return {"height": height, "row_height": None, "dpi_scale": None, "legacy": True}
+        return None
+
+    def _current_base_row_height(self):
+        return max(1, int(self.table.verticalHeader().defaultSectionSize()))
+
+    def _current_dpi_scale(self):
+        try:
+            scale = float(self.devicePixelRatioF())
+        except (AttributeError, TypeError, ValueError):
+            scale = 1.0
+        return scale if math.isfinite(scale) and scale > 0 else 1.0
+
+    def _catalog_chrome_height(self):
+        height, viewport = self.table.height(), self.table.viewport().height()
+        if viewport > 0 and height > viewport:
+            return height - viewport
+        return 52
+
+    def _lower_min_height(self):
+        layout = self.lower_panel.layout()
+        layout_min = layout.minimumSize().height() if layout is not None else 0
+        return max(self.LOWER_PANEL_MIN_HEIGHT, int(layout_min))
+
+    def _catalog_rows_height(self, count):
+        total = 0
+        for row in range(count):
+            height = (self.table.rowHeight(row) if row < self.table.rowCount()
+                      else self.CATALOG_ROW_MIN)
+            total += max(self.CATALOG_ROW_MIN, min(int(height), 59))
+        return self._catalog_chrome_height() + total
+
+    def _update_catalog_minimums(self):
+        self.result_center.apply_column_layout()
+        result_min = self.result_center.minimum_required_height()
+        self.result_center.setMinimumHeight(result_min)
+        self.table.setMinimumHeight(self._catalog_rows_height(self.CATALOG_MIN_ROWS))
+        self.lower_panel.setMinimumHeight(self._lower_min_height())
+
+    def _default_catalog_top(self, available, lower_min, handle):
+        min3 = self._catalog_rows_height(self.CATALOG_MIN_ROWS)
+        target5 = self._catalog_rows_height(self.CATALOG_TARGET_ROWS)
+        max_top = available - handle - lower_min
+        if max_top <= 0:
+            return max(0, available - handle - lower_min)
+        half = round(available * 0.50)
+        if available >= 420 and target5 <= max_top:
+            top = min(max(half, target5), max_top)
+        else:
+            top = max(min3, min(half, max_top))
+        if max_top < min3:
+            top = max_top
+        return max(0, top)
+
+    def _apply_catalog_layout(self):
+        if self._applying_catalog_layout or not self.isVisible():
+            return
+        available = self.catalog_splitter.height()
+        if available <= 0:
+            return
+        self._update_catalog_minimums()
+        result_min = self.result_center.minimumHeight()
+        lower_min = self._lower_min_height()
+        handle = max(6, self.catalog_splitter.handleWidth())
+        min3 = self._catalog_rows_height(self.CATALOG_MIN_ROWS)
+        max_top = available - handle - lower_min
+        top = None
+        saved = self._catalog_saved_layout
+        if saved is not None:
+            height = float(saved["height"])
+            saved_row = saved.get("row_height")
+            saved_dpi = saved.get("dpi_scale")
+            if saved_row:
+                height *= self._current_base_row_height() / float(saved_row)
+            elif saved_dpi:
+                height *= self._current_dpi_scale() / float(saved_dpi)
+            candidate = int(round(height))
+            if candidate < min3:
+                self._catalog_saved_layout = None
+            else:
+                top = max(min3, min(candidate, max_top))
+        if top is None:
+            top = self._default_catalog_top(available, lower_min, handle)
+        sizes = self.catalog_splitter.sizes()
+        children_total = max(sum(sizes), available - handle)
+        lower_height = max(0, children_total - top)
+        self.result_center.setMaximumHeight(
+            max(result_min, min(240, int(lower_height * 0.6))))
+        bottom = max(0, children_total - top)
+        self._applying_catalog_layout = True
+        try:
+            self.catalog_splitter.setSizes([top, bottom])
+        finally:
+            self._applying_catalog_layout = False
+
+    def _schedule_catalog_layout(self):
+        if hasattr(self, "catalog_splitter"):
+            self._catalog_layout_timer.start(0)
+
+    def _on_catalog_splitter_moved(self, pos, index):
+        if self._applying_catalog_layout:
+            return
+        sizes = self.catalog_splitter.sizes()
+        if len(sizes) < 2 or sizes[0] <= 0:
+            return
+        self._catalog_saved_layout = {
+            "height": int(sizes[0]),
+            "row_height": self._current_base_row_height(),
+            "dpi_scale": self._current_dpi_scale(),
+        }
+        self._catalog_save_timer.start(200)
+
+    def _save_catalog_layout(self):
+        saved = self._catalog_saved_layout
+        if saved is None:
+            return
+        if not self.isVisible() or self.catalog_splitter.height() <= 0:
+            return
+        height = float(saved["height"])
+        saved_row = saved.get("row_height")
+        saved_dpi = saved.get("dpi_scale")
+        if saved_row:
+            height *= self._current_base_row_height() / float(saved_row)
+        elif saved_dpi:
+            height *= self._current_dpi_scale() / float(saved_dpi)
+        height = int(round(height))
+        if height <= 0 or height > 10000:
+            return
+        if height < self._catalog_rows_height(self.CATALOG_MIN_ROWS):
+            return
+        data = {
+            "version": 1,
+            "catalog_height": height,
+            "row_height": self._current_base_row_height(),
+            "dpi_scale": self._current_dpi_scale(),
+        }
+        self.settings.setValue(self.CATALOG_LAYOUT_KEY, json.dumps(data, ensure_ascii=False))
+        self.settings.sync()
+        self._catalog_saved_layout = {
+            "height": data["catalog_height"],
+            "row_height": data["row_height"],
+            "dpi_scale": data["dpi_scale"],
+        }
+
+    def _schedule_catalog_rows(self):
+        if self.scan_token is not None:
+            return
+        self._catalog_rows_timer.start(0)
+
+    def _relayout_catalog_rows(self):
+        if self.table.rowCount() > 0:
+            self.table.resizeRowsToContents()
+            for row in range(self.table.rowCount()):
+                height = self.table.rowHeight(row)
+                if height < self.CATALOG_ROW_MIN:
+                    self.table.setRowHeight(row, self.CATALOG_ROW_MIN)
+        self._update_catalog_minimums()
+
+    def _on_catalog_section_resized(self, index, old, new):
+        if index == 0:
+            self._schedule_catalog_rows()
+
+    def _apply_column_layout(self):
+        width = self.table.viewport().width()
+        if width <= 0:
+            width = self.table.width() - 2
+        if width <= 0:
+            return
+        compact = width < 1000
+        if compact == self._compact_columns:
+            return
+        self._compact_columns = compact
+        header = self.table.horizontalHeader()
+        widths = self.COMPACT_COLUMN_WIDTHS if compact else self.COLUMN_WIDTHS
+        for col, value in widths:
+            header.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.table.setColumnWidth(col, value)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        if compact:
+            header.setSectionResizeMode(4, QHeaderView.Interactive)
+            self.table.setColumnWidth(4, self.COMPACT_COLUMN4_WIDTH)
+        else:
+            header.setSectionResizeMode(4, QHeaderView.Stretch)
+        self._schedule_catalog_rows()
+
+    def _row_target_path(self, kind, key):
+        if isinstance(key, Path):
+            return key
+        if kind == "catalog" and key is not None and self.root is not None:
+            target = getattr(key, "target", None)
+            if callable(target):
+                try:
+                    return target(self.root, self.catalog_overrides)
+                except (Stop, OSError, ValueError, TypeError):
+                    return None
+        return None
+
+    def _row_full_path(self, row):
+        kind, key, _ = self._row_target(row)
+        return self._row_target_path(kind, key)
+
+    def _copy_current_row_path(self):
+        row = self.table.currentRow()
+        if row < 0:
+            rows = sorted({index.row() for index in self.table.selectedIndexes()})
+            row = rows[0] if rows else -1
+        if row < 0:
+            return False
+        path = self._row_full_path(row)
+        if path is None:
+            return False
+        self.copy_path_for(path)
+        return True
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "catalog_splitter", None) and event.type() == QEvent.Resize:
+            self._schedule_catalog_layout()
+        if (event.type() == QEvent.KeyPress and event.key() == Qt.Key_C
+                and (event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier))
+                and obj in (self.table, self.table.viewport())):
+            if self._copy_current_row_path():
+                return True
+        return super().eventFilter(obj, event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_button.ensurePolished()
+        self.sync_menu_button.ensurePolished()
+        button_height = max(self.sync_button.sizeHint().height(),
+                            self.sync_menu_button.sizeHint().height())
+        self.sync_button.setFixedHeight(button_height)
+        self.sync_menu_button.setFixedHeight(button_height)
+        self._apply_column_layout()
+        self._schedule_catalog_layout()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "catalog_splitter"):
+            self._apply_column_layout()
+            self._schedule_catalog_layout()
 
     def setup_menubar(self):
         bar = self.menuBar()
@@ -1977,6 +2608,9 @@ class Window(QMainWindow):
             dialog.close()
         if self.update_worker and self.update_worker.isRunning():
             self.update_worker.wait(3000)
+        if self._catalog_save_timer.isActive():
+            self._catalog_save_timer.stop()
+        self._save_catalog_layout()
         self._close_after_device_refresh = False
         self._scheduled_timer_paused_for_close = False
         event.accept()
@@ -2015,6 +2649,8 @@ class Window(QMainWindow):
         self.repos.clear()
         self.table.setRowCount(0)
         self.summary.setText("请重新扫描工作目录")
+        self._relayout_catalog_rows()
+        self._schedule_catalog_layout()
 
     def ignored_key(self):
         return "ignored_v1/" + hashlib.sha256(str(self.root).encode()).hexdigest()
@@ -2201,6 +2837,7 @@ class Window(QMainWindow):
 
     def _populate_row_menu(self, menu, kind, key, *, ext_owner=None):
         local_path = key if isinstance(key, Path) else None
+        full_path = self._row_target_path(kind, key)
         can_open = bool(local_path and local_path.is_dir() and not linked(local_path))
 
         fm_action = menu.addAction(
@@ -2216,10 +2853,10 @@ class Window(QMainWindow):
         code_action.setEnabled(can_open)
 
         copy_action = menu.addAction(
-            "复制路径",
-            lambda _=False, p=local_path: self.copy_path_for(p),
+            "复制完整路径",
+            lambda _=False, p=full_path: self.copy_path_for(p),
         )
-        copy_action.setEnabled(local_path is not None)
+        copy_action.setEnabled(full_path is not None)
 
         if kind == "repo" and local_path is not None:
             menu.addSeparator()
@@ -2309,7 +2946,7 @@ class Window(QMainWindow):
         if cb is not None:
             cb.setText(str(path))
         repo_name = self.name(path) if self.root else path.name
-        self.log(f"【{repo_name}】已复制路径 · {path}")
+        self.log(f"【{repo_name}】已复制完整路径 · {path}")
 
     def open_vscode_for(self, path):
         repo_name = self.name(path) if self.root else path.name
@@ -2669,7 +3306,7 @@ class Window(QMainWindow):
             self.row_states[path] = value
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
-                item.setToolTip(str(path) if col == 0 and ext_owner else text)
+                item.setToolTip(str(path) if col == 0 else text)
                 if col == 0:
                     if error:
                         item.setFlags(Qt.ItemIsEnabled)
@@ -2807,6 +3444,9 @@ class Window(QMainWindow):
                 self._publish_batch_result(batch)
         if self.after:
             self.after()
+        if self.title == "扫描":
+            self._relayout_catalog_rows()
+            self._apply_catalog_layout()
         if self.title in ("扫描", "保存快照", "推送", "同步", "拉取"):
             self._refresh_device_status_if_open()
 
@@ -3113,6 +3753,7 @@ class Window(QMainWindow):
         self.book = book
         self.catalog_overrides = dict(overrides or {})
         self.catalog_bar.show()
+        self._schedule_catalog_layout()
         self.restore_button.setVisible(False)
         active_file = self.catalog_file()
         display_file = active_file.name if active_file else catalog.FILENAME
@@ -3123,6 +3764,7 @@ class Window(QMainWindow):
             self.catalog_label.setText(f"{display_file}  ·  {reason}，请查看操作记录")
             self.catalog_label.setToolTip(str(active_file) if active_file else "")
             self.log(f"未加载 {active_file} · {statuses}")
+            self._schedule_catalog_rows()
             return
         self.match_action.setVisible(False)
         matched, conflicts = 0, 0
@@ -3165,7 +3807,10 @@ class Window(QMainWindow):
                                             entry.slug.split("/", 1)[0], state]):
                     item = QTableWidgetItem(text)
                     item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                    item.setToolTip(tip_path if col == 0 else entry.url)
+                    if col == 0:
+                        item.setToolTip(str(path) if path is not None else tip_path)
+                    else:
+                        item.setToolTip(entry.url)
                     self.table.setItem(row, col, item)
                 if state == catalog.MISSING:
                     self.missing[row_key] = entry
@@ -3192,6 +3837,7 @@ class Window(QMainWindow):
         self.restore_button.setText(f"恢复缺失仓库 ({len(self.missing)})")
         self.restore_action.setEnabled(bool(self.missing))
         self.count()
+        self._schedule_catalog_rows()
 
     @_manual_guard("切换工作目录")
     def open_folder(self, path):

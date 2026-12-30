@@ -1,0 +1,150 @@
+{
+  "window_logical": [
+    1366,
+    768
+  ],
+  "device_pixel_ratio": 2.0,
+  "image_physical_px": [
+    2732,
+    1536
+  ],
+  "table_geo": [
+    24,
+    287,
+    1318,
+    102
+  ],
+  "table_viewport_height": 46,
+  "table_rows": 9,
+  "table_row_heights": [
+    38,
+    38,
+    38,
+    38,
+    38,
+    38,
+    38,
+    38,
+    38
+  ],
+  "table_column_widths": [
+    352,
+    120,
+    145,
+    185,
+    352,
+    132
+  ],
+  "table_horizontal_scrollbar": false,
+  "visible_complete_rows_count": 1,
+  "visible_complete_rows": [
+    {
+      "row": 0,
+      "text": "根仓库  /",
+      "top": 0,
+      "height": 38
+    }
+  ],
+  "long_path_row_height": 38,
+  "max_row_height": 38,
+  "long_path_tooltip": "业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-最终交付版",
+  "worst_case": true,
+  "splitter_geo": null,
+  "splitter_sizes": null,
+  "splitter_handle_width": null,
+  "controls_height": 203,
+  "catalog_bar_visible": false,
+  "result_center_geo": [
+    24,
+    401,
+    1318,
+    202
+  ],
+  "result_tree_geo": [
+    24,
+    480,
+    1318,
+    123
+  ],
+  "details_geo": [
+    24,
+    646,
+    1318,
+    102
+  ],
+  "buttons": {
+    "snapshot_button": [
+      893,
+      228,
+      114,
+      31
+    ],
+    "edit_rules_button": [
+      24,
+      228,
+      86,
+      31
+    ],
+    "rules_button": [
+      122,
+      228,
+      86,
+      31
+    ],
+    "sync_button": [
+      1229,
+      228,
+      86,
+      31
+    ],
+    "sync_menu_button": [
+      1315,
+      228,
+      27,
+      38
+    ],
+    "ignored_button": [
+      1107,
+      185,
+      95,
+      31
+    ],
+    "manage": [
+      1233,
+      142,
+      109,
+      31
+    ]
+  },
+  "controls_buttons_visible_and_inside": true,
+  "controls_buttons_visible": [
+    "选择目录",
+    "重新扫描",
+    "选择私钥",
+    "管理账号 (0)",
+    "已忽略 (0)",
+    "全选",
+    "清空",
+    "编辑规则",
+    "同步规则",
+    "保存当前快照",
+    "一键拉取",
+    "预览并推送",
+    "一键同步",
+    "▾"
+  ],
+  "row_texts": [
+    "根仓库  /",
+    "业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-最终交付版",
+    "客户订单同步服务-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档",
+    "人工智能模型推理服务-本地部署与评测脚本集合-模型权重校验与性能对比实验报告长期归档目录-多硬件平台结果",
+    "前端项目组-客户管理系统-新代版本-2026年度重构-移动端与桌面端联合交付验收归档资料完整目录-华东华东华南分公司",
+    "后端服务组-数据同步与对账平台-内部资料-跨区域多租户迁移演练与回归验证记录长期保存汇总目录-第一至第四季度",
+    "文档归档-产品需求说明书与交付验收材料汇总-跨年度版本变更审批单与客户签字确认扫描件目录-最终归档版本",
+    "硬件驱动与固件升级工具-测试验证资料目录-产线烧录批量校准记录与现场问题跟踪文档完整汇总-含签名与校验记录",
+    "移动端应用组-安卓与苹果双端发布仓库-长期维护-应用商店审核合规材料与版本发布记录归档目录-全量历史版本"
+  ],
+  "long_repo": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmpq_uigapm/代码工作区/业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目-客户现场实施与验收资料归档-最终交付版",
+  "saved_layout": null,
+  "catalog_layout_setting": null
+}

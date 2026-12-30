@@ -1,0 +1,265 @@
+{
+  "window_logical": [
+    1920,
+    1080
+  ],
+  "device_pixel_ratio": 1.5,
+  "image_physical_px": [
+    2880,
+    1620
+  ],
+  "table_geo": [
+    14,
+    219,
+    1892,
+    428
+  ],
+  "table_viewport_height": 390,
+  "table_rows": 12,
+  "table_row_heights": [
+    38,
+    38,
+    38,
+    38,
+    38,
+    38,
+    38,
+    38,
+    38,
+    38,
+    38,
+    38
+  ],
+  "table_column_widths": [
+    641,
+    120,
+    145,
+    185,
+    641,
+    132
+  ],
+  "table_horizontal_scrollbar": false,
+  "visible_complete_rows_count": 10,
+  "visible_complete_rows": [
+    {
+      "row": 0,
+      "text": "根仓库  /",
+      "top": 0,
+      "height": 38
+    },
+    {
+      "row": 1,
+      "text": "本地数据归档工具",
+      "top": 38,
+      "height": 38
+    },
+    {
+      "row": 2,
+      "text": "客户订单同步服务",
+      "top": 76,
+      "height": 38
+    },
+    {
+      "row": 3,
+      "text": "业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
+      "top": 114,
+      "height": 38
+    },
+    {
+      "row": 4,
+      "text": "业务线",
+      "top": 152,
+      "height": 38
+    },
+    {
+      "row": 5,
+      "text": "人工智能模型推理服务-本地部署与评测脚本集合",
+      "top": 190,
+      "height": 38
+    },
+    {
+      "row": 6,
+      "text": "前端项目组-客户管理系统-新代版本-2026年度重构",
+      "top": 228,
+      "height": 38
+    },
+    {
+      "row": 7,
+      "text": "后端服务组-数据同步与对账平台-内部资料",
+      "top": 266,
+      "height": 38
+    },
+    {
+      "row": 8,
+      "text": "归档资料",
+      "top": 304,
+      "height": 38
+    },
+    {
+      "row": 9,
+      "text": "文档归档-产品需求说明书与交付验收材料汇总",
+      "top": 342,
+      "height": 38
+    }
+  ],
+  "long_path_row_height": 38,
+  "max_row_height": 38,
+  "long_path_tooltip": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmp8czlt0ua/代码工作区/业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
+  "worst_case": false,
+  "splitter_geo": [
+    14,
+    219,
+    1892,
+    855
+  ],
+  "splitter_sizes": [
+    428,
+    421
+  ],
+  "splitter_handle_width": 6,
+  "controls_height": 165,
+  "catalog_bar_visible": false,
+  "result_center_geo": [
+    14,
+    653,
+    1892,
+    240
+  ],
+  "result_tree_geo": [
+    14,
+    708,
+    1892,
+    185
+  ],
+  "result_tree": {
+    "height": 185,
+    "minimum_height": 50,
+    "maximum_height": 230,
+    "header_height": 28,
+    "viewport": [
+      1890,
+      155
+    ],
+    "horizontal_scrollbar": [
+      false,
+      18,
+      18
+    ],
+    "vertical_scrollbar": [
+      false,
+      30
+    ],
+    "column_widths": [
+      170,
+      78,
+      132,
+      1214,
+      200,
+      96
+    ],
+    "required_height": 50,
+    "top_level_rows": [
+      {
+        "index": 0,
+        "name": "暂无同步结果",
+        "category": "",
+        "path": null,
+        "rect": [
+          20,
+          0,
+          1870,
+          20
+        ],
+        "fully_visible": true,
+        "expanded": false,
+        "child_rect": null,
+        "retry_button": null
+      }
+    ],
+    "rows_fully_visible": 1
+  },
+  "details_geo": [
+    14,
+    895,
+    1892,
+    179
+  ],
+  "buttons": {
+    "snapshot_button": [
+      1513,
+      177,
+      106,
+      30
+    ],
+    "edit_rules_button": [
+      14,
+      177,
+      78,
+      30
+    ],
+    "rules_button": [
+      96,
+      177,
+      78,
+      30
+    ],
+    "sync_button": [
+      1801,
+      177,
+      78,
+      30
+    ],
+    "sync_menu_button": [
+      1879,
+      177,
+      27,
+      30
+    ],
+    "ignored_button": [
+      1711,
+      143,
+      87,
+      30
+    ],
+    "manage": [
+      1805,
+      109,
+      101,
+      30
+    ]
+  },
+  "controls_buttons_visible_and_inside": true,
+  "controls_buttons_visible": [
+    "选择目录",
+    "重新扫描",
+    "选择私钥",
+    "管理账号 (0)",
+    "已忽略 (0)",
+    "全选",
+    "清空",
+    "编辑规则",
+    "同步规则",
+    "保存当前快照",
+    "一键拉取",
+    "预览并推送",
+    "一键同步",
+    "▾"
+  ],
+  "row_texts": [
+    "根仓库  /",
+    "本地数据归档工具",
+    "客户订单同步服务",
+    "业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
+    "业务线",
+    "人工智能模型推理服务-本地部署与评测脚本集合",
+    "前端项目组-客户管理系统-新代版本-2026年度重构",
+    "后端服务组-数据同步与对账平台-内部资料",
+    "归档资料",
+    "文档归档-产品需求说明书与交付验收材料汇总",
+    "硬件驱动与固件升级工具-测试验证资料目录",
+    "移动端应用组-安卓与苹果双端发布仓库-长期维护"
+  ],
+  "long_repo": "/private/var/folders/kc/6hym4p3s7rl39mjz1f2gkh5m0000gn/T/tmp8czlt0ua/代码工作区/业务线/门店库存盘点系统-华东区域-2026年度升级迁移项目",
+  "saved_layout": null,
+  "catalog_layout_setting": null
+}
